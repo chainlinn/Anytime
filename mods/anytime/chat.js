@@ -1308,6 +1308,7 @@ export class DispatchChat {
       .overflow_hidden()
       .text_color(t.foreground)
       .text_size(12.5)
+      .on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); run("anytime.back"); })
       .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       // 1. Minimal header matching Files / Changes (`32px` in bare mode)
       .child(h_flex()

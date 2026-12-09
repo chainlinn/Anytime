@@ -3,5 +3,12 @@
   "cloned_from": {
     "name": "sheet-side",
     "version": "0.1.21"
-  }
+  },
+  "palette": [
+    {
+      "title": "Go back (previous screen)",
+      "command": "anytime.back",
+      "words": "back return stack history previous screen"
+    }
+  ]
 }

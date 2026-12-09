@@ -2,12 +2,14 @@
 // next to `Files` and `Changes` that stays open across Space switches.
 import { div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, spaces, panes, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings } from "herdr";
+import { agents, spaces, panes, focused, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
+import { markFill } from "./spaces.js";
 
 const MOD = "anytime";
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
+const MAX_BACK_STACK = 16;
 
 function label(tab, lead) {
   const prog = lead?.program?.name;
@@ -47,7 +49,12 @@ function savedPanels() {
 }
 
 export class AnytimeTabs {
-  constructor(cx, hiddenIds = null) {
+  constructor(cx, hiddenIds = null, backStackPopup = false) {
+    if (backStackPopup) {
+      this.stackMenu = { at: 0, focus: cx.focus_handle(), scroll: ScrollHandle.new() };
+      this.stackMenu.focus.focus();
+      return;
+    }
     if (hiddenIds) {
       this.menu = { ids: hiddenIds, at: 0, focus: cx.focus_handle(), scroll: ScrollHandle.new() };
       this.menu.focus.focus();
@@ -59,13 +66,224 @@ export class AnytimeTabs {
     this.shown = [];
     this.widths = new Map();
     this.edges = { left: [], right: [] };
+
+    // Android-style deduplicated LIFO Back Stack (FLAG_ACTIVITY_REORDER_TO_FRONT + finish() pruning + CLEAR_TOP)
+    this.backStack = [];
+    this.poppingTarget = null;
+    this.lastPopToSeq = Number(shared("nav.popTo")?.seq ?? 0);
     if (!checking()) {
+      try {
+        const saved = JSON.parse(localStorage.getItem("nav.backStack.v1") ?? "[]");
+        if (Array.isArray(saved)) {
+          this.backStack = saved.filter((e) => e && typeof e.pane === "string").slice(-MAX_BACK_STACK);
+        }
+      } catch {}
+
       const root = layout();
       const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
       if (shownPanel(panel, body) !== "chat" && shared("chat.badge") !== null) {
         setShared("chat.badge", null);
       }
+
+      // Single authoritative listener for `anytime.back` (keybinding, command palette, mouse side button)
+      cx.spawn(async (cx) => {
+        for (;;) {
+          const cmd = await nextCommand();
+          if (cmd === "back") this.goBack(cx);
+        }
+      });
     }
+  }
+
+  saveBackStack() {
+    if (checking()) return;
+    const trimmed = this.backStack.slice(-MAX_BACK_STACK);
+    this.backStack = trimmed;
+    localStorage.setItem("nav.backStack.v1", JSON.stringify(trimmed));
+    const prev = shared("nav.backStack");
+    const same = Array.isArray(prev) && prev.length === trimmed.length
+      && prev.every((e, i) => e?.pane === trimmed[i]?.pane && e?.label === trimmed[i]?.label && e?.spaceName === trimmed[i]?.spaceName);
+    if (!same) setShared("nav.backStack", trimmed);
+  }
+
+  buildStackEntry(paneObj, allPanes, allSpaces) {
+    let tabObj = null;
+    let spaceObj = null;
+    for (const s of allSpaces) {
+      const tb = (s.tabs ?? []).find((c) => c.id === paneObj.tab);
+      if (tb) { tabObj = tb; spaceObj = s; break; }
+    }
+    const tabPanes = allPanes.filter((p) => p.tab === paneObj.tab);
+    const title = tabPanes.length > 1
+      ? (paneObj.name || paneObj.program?.name || (tabObj ? label(tabObj, paneObj) : "Pane"))
+      : (tabObj ? label(tabObj, paneObj) : (paneObj.name || paneObj.program?.name || "Terminal"));
+    return {
+      pane: paneObj.pane,
+      terminal: paneObj.terminal ?? null,
+      tab: paneObj.tab,
+      space: spaceObj?.id ?? null,
+      label: title,
+      spaceName: spaceObj?.name ?? "",
+      machine: spaceObj?.machine ?? null,
+      program: paneObj.program ? { icon: paneObj.program.icon, tint: paneObj.program.tint, name: paneObj.program.name } : null,
+    };
+  }
+
+  syncBackStack(allSpaces, allPanes, cx) {
+    if (checking()) return;
+    // Handle CLEAR_TOP jump request from right-click BackStackMenu overlay
+    const popReq = shared("nav.popTo");
+    if (popReq && typeof popReq.seq === "number" && popReq.seq > this.lastPopToSeq) {
+      this.lastPopToSeq = popReq.seq;
+      if (typeof popReq.pane === "string") this.popTo(popReq.pane, cx);
+    }
+
+    const paneById = new Map(allPanes.map((p) => [p.pane, p]));
+    let dirty = false;
+
+    // 1. Auto-prune closed panes (Android finish() semantics) & refresh live titles
+    if (allPanes.length > 0 && this.backStack.length > 0) {
+      const next = [];
+      for (const entry of this.backStack) {
+        const live = paneById.get(entry.pane);
+        if (!live) { dirty = true; continue; }
+        const fresh = this.buildStackEntry(live, allPanes, allSpaces);
+        if (fresh.label !== entry.label || fresh.spaceName !== entry.spaceName || fresh.space !== entry.space) {
+          dirty = true;
+        }
+        next.push(fresh);
+      }
+      if (next.length !== this.backStack.length || dirty) {
+        this.backStack = next;
+        dirty = true;
+      }
+    }
+
+    const foc = focused();
+    const curPane = foc?.pane ? paneById.get(foc.pane) : null;
+    if (!curPane) {
+      if (dirty) this.saveBackStack();
+      return;
+    }
+
+    // 2. Pop settle guard: ignore focus frames while our own Back/CLEAR_TOP navigation is landing
+    if (this.poppingTarget) {
+      if (curPane.pane === this.poppingTarget.pane) {
+        this.poppingTarget = null;
+        if (dirty) this.saveBackStack();
+        return;
+      }
+      if (Date.now() < this.poppingTarget.until) {
+        if (dirty) this.saveBackStack();
+        return;
+      }
+      this.poppingTarget = null;
+    }
+
+    // 3. Push with FLAG_ACTIVITY_REORDER_TO_FRONT deduplication (each Pane exists at most once)
+    const top = this.backStack[this.backStack.length - 1];
+    if (top?.pane !== curPane.pane) {
+      const entry = this.buildStackEntry(curPane, allPanes, allSpaces);
+      this.backStack = this.backStack.filter((e) => e.pane !== curPane.pane);
+      this.backStack.push(entry);
+      if (this.backStack.length > MAX_BACK_STACK) {
+        this.backStack = this.backStack.slice(-MAX_BACK_STACK);
+      }
+      dirty = true;
+    }
+
+    if (dirty) this.saveBackStack();
+  }
+
+  // Android onBackPressed(): strict LIFO pop(), no Forward stack
+  goBack(cx) {
+    const liveIds = new Set(panes().map((p) => p.pane));
+    if (liveIds.size > 0) {
+      this.backStack = this.backStack.filter((e) => liveIds.has(e.pane));
+    }
+    if (this.backStack.length <= 1) return;
+    this.backStack.pop();
+    const target = this.backStack[this.backStack.length - 1];
+    if (!target) return;
+    this.poppingTarget = { pane: target.pane, until: Date.now() + 500 };
+    this.saveBackStack();
+    run("pane.focus", { pane: target.pane });
+    cx?.notify?.();
+  }
+
+  // Android CLEAR_TOP: jump straight to any ancestor in the stack and pop all detours above it
+  popTo(paneId, cx) {
+    const liveIds = new Set(panes().map((p) => p.pane));
+    if (liveIds.size > 0) {
+      this.backStack = this.backStack.filter((e) => liveIds.has(e.pane));
+    }
+    const idx = this.backStack.findIndex((e) => e.pane === paneId);
+    if (idx === -1) return;
+    this.backStack = this.backStack.slice(0, idx + 1);
+    const target = this.backStack[idx];
+    this.poppingTarget = { pane: target.pane, until: Date.now() + 500 };
+    this.saveBackStack();
+    run("pane.focus", { pane: target.pane });
+    cx?.notify?.();
+  }
+
+  renderStackMenu(t) {
+    const close = () => closeOverlay(props().overlay);
+    const colors = shared("space.colors") ?? {};
+    const raw = Array.isArray(shared("nav.backStack")) ? shared("nav.backStack") : [];
+    // Show stack entries below current top (newest first, root at bottom)
+    const items = raw.length > 1 ? [...raw.slice(0, -1)].reverse() : [];
+    const pick = (entry) => {
+      close();
+      setShared("nav.popTo", { pane: entry.pane, seq: Date.now() });
+    };
+    if (this.stackMenu.at >= items.length && items.length > 0) this.stackMenu.at = 0;
+
+    return v_flex().id("back-stack-menu").track_focus(this.stackMenu.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.5)
+      .when(items.length > 8, (el) => el.h(310).overflow_y_scrollbar().mode("hover").track_scroll(this.stackMenu.scroll))
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") close();
+        else if ((e.key === "up" || e.key === "down") && items.length) {
+          this.stackMenu.at = (this.stackMenu.at + (e.key === "down" ? 1 : items.length - 1)) % items.length;
+          if (items.length > 8) this.stackMenu.scroll.scroll_to_item(this.stackMenu.at);
+        } else if (e.key === "enter") { if (items[this.stackMenu.at]) pick(items[this.stackMenu.at]); }
+        else return;
+        cx.stop_propagation();
+        cx.notify();
+      })
+      .child(h_flex().h(22).px(8).items_center().justify_between().flex_none()
+        .child(div().text_size(10.5).font_medium().text_color(t.dim).child(`返回栈 · ${items.length} 层`))
+        .child(div().text_size(10).text_color(t.dim).opacity(0.75).child("CLEAR_TOP")))
+      .when(!items.length, (el) => el.child(div().px(8).py(10).text_size(11.5).text_color(t.dim).child("当前已是栈底，无上一屏")))
+      .children(items.map((entry, i) => {
+        const loc = [entry.machine, entry.spaceName].filter(Boolean).join(" · ");
+        const fill = markFill(t, colors[entry.space]);
+        const isRoot = i === items.length - 1 && items.length > 1;
+        return h_flex()
+          .id(`stack-entry-${entry.pane}`)
+          .h(36)
+          .px(8)
+          .gap(8)
+          .rounded(7)
+          .items_center()
+          .flex_none()
+          .cursor_pointer()
+          .text_color(t.foreground)
+          .when(i === this.stackMenu.at, (el) => el.bg(t.selected))
+          .hover((s) => s.bg(t.hover))
+          .on_click(() => pick(entry))
+          .child(div().size(14).flex_none().flex().items_center().justify_center()
+            .when(Boolean(entry.program?.icon), (el) => el.child(entry.program.tint ? svg(entry.program.icon).size(13.5).text_color(t.muted) : image(entry.program.icon).size(13.5)))
+            .when(!entry.program?.icon, (el) => el.child(svg("mods/workspace-chrome/terminal.svg").size(12.5).text_color(t.muted))))
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(h_flex().gap(5).items_center()
+              .child(div().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(entry.label))
+              .when(isRoot, (el) => el.child(div().flex_none().px(4).h(14).rounded(3.5).bg(t.foreground.slice(0, 7) + "0D")
+                .flex().items_center().text_size(9).text_color(t.dim).child("起点"))))
+            .when(Boolean(loc), (el) => el.child(h_flex().gap(4).items_center()
+              .child(div().size(5).rounded_full().flex_none().bg(fill).opacity(0.8))
+              .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(loc)))));
+      }));
   }
 
   measure(cx) {
@@ -209,12 +427,15 @@ export class AnytimeTabs {
   }
 
   render(t, cx) {
+    if (this.stackMenu) return this.renderStackMenu(t);
     if (this.menu) return this.renderMenu(t);
-    const space = spaces().find((p) => p.active);
+    const allSpaces = spaces();
+    const allPanes = panes();
+    this.syncBackStack(allSpaces, allPanes, cx);
+    const space = allSpaces.find((p) => p.active);
     const shown = space?.tabs ?? [];
     const active = shown.findIndex((tab) => tab.active);
     const selected = shown[active]?.id;
-    const allPanes = panes();
     const root = layout(), sidebar = findNode(root, SIDEBAR.id), w = window();
     rememberWidth(root, sidebar);
     this.syncSidebar(sidebar);
@@ -235,10 +456,11 @@ export class AnytimeTabs {
     const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;
     const restore = sidebar?.hidden ? 28 : 0;
     const compact = rowWidth - Math.max(11, lightsPadding) - 12 - captions - restore - 28 < 90;
+    const backWidth = compact ? 0 : 30;
     const left = Math.max(compact ? 4 : 11, lightsPadding);
     const right = compact ? 4 : 12;
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
-    const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
+    const tabRoom = rowWidth - left - right - restore - backWidth - captionWidth - 28;
     const panelWidths = 68 + (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
     const iconWidths = (1 + enabled.filter((panel) => panel === "files" || panel === "changes").length) * 32;
     const panelLabels = tabRoom >= 110 + panelWidths;
@@ -350,6 +572,43 @@ export class AnytimeTabs {
     const windowIcon = (name) => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
 
+    const backDepth = Math.max(0, this.backStack.length - 1);
+    const backPrev = backDepth > 0 ? this.backStack[this.backStack.length - 2] : null;
+    const backLoc = backPrev ? [backPrev.machine, backPrev.spaceName].filter(Boolean).join(" · ") : "";
+    const backTip = backPrev
+      ? `返回：${backPrev.label}${backLoc ? `（${backLoc}）` : ""}${backDepth > 1 ? ` · 右键查看 ${backDepth} 层返回栈` : ""}`
+      : "返回上一屏（当前已在栈底）";
+    const openStackMenu = () => {
+      if (backDepth <= 0) return;
+      openOverlay({
+        mod: MOD,
+        kind: "popup",
+        width: 248,
+        height: Math.min(320, backDepth * 36 + 34),
+        props: { backStack: true },
+      });
+    };
+    const backBtn = h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center().mr(4)
+      .child(div()
+        .id("nav-back")
+        .size(26)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(6)
+        .accessibility_label("Go back")
+        .tooltip(backTip)
+        .when(backDepth > 0, (el) => el
+          .cursor_pointer()
+          .text_color(t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => { cx.stop_propagation(); this.goBack(cx); })
+          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openStackMenu(); }))
+        .when(backDepth === 0, (el) => el.text_color(t.dim).opacity(0.32).on_mouse_down("left", stop))
+        .child(svg(`mods/${MOD}/icons/arrow-left.svg`).size(13.5)));
+
     return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)
       .on_size_change(({ width }, cx) => {
         if (width === this.rowWidth) return;
@@ -358,12 +617,14 @@ export class AnytimeTabs {
       })
       .on_window_mouse_move((e) => { if (e.pressed_button !== "left") this.pressed = null; })
       .on_mouse_up("left", () => { this.pressed = null; })
+      .on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); this.goBack(cx); })
       .on_scroll_wheel((e, cx) => { this.wheel(e); this.measure(cx); })
       .when(Boolean(sidebar?.hidden), (el) => el.child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         .child(Button.new("restore-sidebar").size(28).flex_none().flex().items_center().justify_center().rounded(6)
           .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).focus((s) => s.bg(t.selected))
           .accessibility_label("Show sidebar").tooltip("Show sidebar").on_mouse_down("left", stop)
           .on_click(toggleSidebar).child(svg("mods/workspace-chrome/sidebar.svg").size(15)))))
+      .when(!compact, (el) => el.child(backBtn))
       .when(hiddenLeft.length > 0, (el) => el.child(more("left", hiddenLeft)))
       .child(div().relative().flex_initial().min_w(0).h_full()
         .child(h_flex().id("tab-scroll").h_full().items_end().overflow_x_scroll().track_scroll(this.scroll)

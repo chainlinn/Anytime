@@ -15,6 +15,7 @@ export default class SheetSide extends View {
     if (options?.subMenu) { this.subMenuData = options.subMenu; return; }
     if (options?.spacesSettings) { this.spacesSettings = new SpacesSettingsMenu(options.overlay, cx); return; }
     if (options?.machineShelf) { this.machineShelf = new MachineShelfMenu(options.overlay, cx); return; }
+    if (options?.backStack) { this.tabs = new AnytimeTabs(cx, null, true); return; }
     if (options?.hidden) { this.tabs = new AnytimeTabs(cx, options.hidden); return; }
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
     // Layout-level `"toast": "anytime"` takeover: intercept Herdr's built-in in-app popups.
@@ -23,7 +24,7 @@ export default class SheetSide extends View {
     const isToast = Boolean(
       options?.overlay
       && !options.part && !options.menu && !options.machineMenu && !options.subMenu
-      && !options.spacesSettings && !options.machineShelf && !options.hidden
+      && !options.spacesSettings && !options.machineShelf && !options.hidden && !options.backStack
       && ("title" in options || "body" in options || "level" in options),
     );
     if (isToast) {
@@ -277,6 +278,10 @@ export default class SheetSide extends View {
       })
       .on_window_mouse_up("left", (_e, cx) => {
         this.spaces.onWindowMouseUp(cx);
+      })
+      .on_mouse_down("back", (_e, cx) => {
+        cx.stop_propagation();
+        run("anytime.back");
       })
       .when(searchRow, el => el.child(h_flex().flex_none().px(6).child(this.search(t, mac, width))))
       .child(this.heading(t, narrow ? "" : "Spaces").mt(2).mx(narrow ? 0 : 6)
