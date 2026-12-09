@@ -150,8 +150,8 @@ export default class SheetSide extends View {
       return h_flex()
         .id(`sheet-filter-${id}`)
         .h(20)
-        .px(7)
-        .gap(4.5)
+        .px(6)
+        .gap(3.5)
         .rounded(5.5)
         .flex_none()
         .items_center()
@@ -175,11 +175,12 @@ export default class SheetSide extends View {
       .flex_none()
       .px(6)
       .pb(5)
-      .gap(3)
+      .gap(2.5)
       .items_center()
       .child(pill("all", "全部", null, 0))
       .child(pill("pending", "待处理", hasBlocked ? t.blocked : t.done, counts.pending ?? 0, hasBlocked))
-      .child(pill("working", "执行中", t.working, counts.working ?? 0));
+      .child(pill("working", "执行中", t.working, counts.working ?? 0))
+      .child(pill("recent", "近期", null, 0));
   }
 
   spaceList(t, narrow, mac, width) {

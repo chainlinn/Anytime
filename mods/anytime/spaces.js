@@ -45,6 +45,8 @@ function spaceLocations(sp, ps) {
 const RAIL_CELL = 32;
 const SIDE_MIN = 48;
 const ATTENTION_CAP = 3;
+const RECENT_CAP = 5;
+const RECENT_STORE_MAX = 12;
 const railCell = (el) => h_flex().flex_none().justify_center().child(el);
 const base = (path) => (path ?? "").replace(/\/+$/, "").split("/").pop() || "";
 const repoName = (common) => {
@@ -473,6 +475,7 @@ const waitMs = (cx, ms) => new Promise((resolve) => cx.timer.after(ms, () => res
 // Headless card summary engine (runs strictly outside herdr-core via exec, zero `hc ls` pollution)
 export const SUMMARY_MODEL_DEFAULT = "cpa/deepseek-flash";
 const SUMMARY_WORKING_COOLDOWN_MS = 25000;
+const SUMMARY_PINNED_SHELL_COOLDOWN_MS = 60000;
 const SUMMARY_ERR_COOLDOWN_MS = 60000;
 const SUMMARY_CONCURRENCY = 2;
 
@@ -932,6 +935,14 @@ export class SpaceList {
     this.pendingPins = new Map();
     this.writingPins = new Set();
     this.restoringPins = new Set();
+    this.prevAgentStatus = new Map();
+
+    try {
+      const saved = JSON.parse(localStorage.getItem("recent.completed.v1") ?? "[]");
+      this.recentCompleted = Array.isArray(saved)
+        ? saved.filter((e) => e && typeof e.addr === "string" && typeof e.at === "number")
+        : [];
+    } catch { this.recentCompleted = []; }
 
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
@@ -1002,10 +1013,23 @@ export class SpaceList {
       cx.notify();
     }
     const modelId = activeSummaryModel();
-    const { pendingItems, workingItems } = this.lastSummarySnap;
-    const targets = [...pendingItems, ...workingItems];
+    const { pendingItems, workingItems, pinnedItems = [], recentItems = [] } = this.lastSummarySnap;
+    const seen = new Set();
+    const targets = [];
+    const pushTarget = (item, slowCooldown) => {
+      const addr = item.pane?.terminal;
+      if (!addr || seen.has(addr)) return;
+      seen.add(addr);
+      targets.push({ item, slowCooldown });
+    };
+    for (const it of pendingItems) pushTarget(it, false);
+    for (const it of workingItems) pushTarget(it, false);
+    for (const it of [...pinnedItems, ...recentItems]) {
+      const cached = this.summaries[it.pane?.terminal];
+      if (this.filterMode === "recent" || !cached?.text) pushTarget(it, true);
+    }
     const now = Date.now();
-    for (const item of targets) {
+    for (const { item, slowCooldown } of targets) {
       if (this.summaryInFlight.size >= SUMMARY_CONCURRENCY) break;
       const addr = item.pane?.terminal;
       if (!addr || this.summaryInFlight.has(addr)) continue;
@@ -1014,7 +1038,12 @@ export class SpaceList {
       const sameModel = !cached?.requestedModel || cached.requestedModel === modelId;
       if (item.status === "working") {
         if (cached && sameModel && now - cached.at < SUMMARY_WORKING_COOLDOWN_MS) continue;
-      } else if (cached && sameModel && cached.text && cached.turn === item.turn && cached.status === item.status) {
+      } else if (slowCooldown && !item.isAgent) {
+        if (cached && sameModel && cached.text && (this.filterMode !== "recent" || now - cached.at < SUMMARY_PINNED_SHELL_COOLDOWN_MS)) continue;
+      } else if (
+        cached && sameModel && cached.text && cached.turn === item.turn
+        && (cached.status === item.status || (cached.status === "done" && item.status === "idle"))
+      ) {
         continue;
       }
       this.summarizeTerminal(item, modelId, cx);
@@ -1047,7 +1076,7 @@ export class SpaceList {
         }
 
         const script = `${appHome()}/mods/${MOD}/summarize.py`;
-        const pyRes = await exec("python3", [script, modelId, status, title, cleaned], { timeout: 15000 });
+        const pyRes = await exec("python3", [script, String(modelId || ""), String(status || "shell"), String(title || ""), cleaned], { timeout: 15000 });
         if (pyRes.code !== 0) {
           this.summaryCooldown.set(addr, Date.now() + SUMMARY_ERR_COOLDOWN_MS);
           return;
@@ -1491,9 +1520,26 @@ export class SpaceList {
     if (pending.length !== pins.length) localStorage.setItem("agents.pendingPins", JSON.stringify(pending));
   }
 
+  isTerminalPinned(addr, coreTerm, ag) {
+    if (!addr) return false;
+    const raw = Boolean(ag?.pinned || coreTerm?.labels?.["herdr.pinned"]);
+    const req = this.pendingPins.get(addr);
+    if (!req?.visible) return raw;
+    if (req.accepted && raw === req.pinned) {
+      this.pendingPins.delete(addr);
+      return raw;
+    }
+    return req.pinned;
+  }
+
+  toggleTerminalPin(addr, currentlyPinned, cx) {
+    if (!addr) return;
+    const req = this.pendingPins.get(addr);
+    this.writePin(addr, !(req?.visible ? req.pinned : currentlyPinned), cx);
+  }
+
   togglePin(agent, cx) {
-    const request = this.pendingPins.get(agent.address);
-    this.writePin(agent.address, !(request?.visible ? request.pinned : agent.pinned), cx);
+    this.toggleTerminalPin(agent.address, agent.pinned, cx);
   }
 
   writePin(address, pinned, cx) {
@@ -1549,6 +1595,55 @@ export class SpaceList {
       const stale = Object.keys(choices).filter((a) => !addresses.has(a) && !liveTerms.has(a) && !(a in this.changed));
       if (stale.length) { for (const a of stale) delete choices[a]; saveHelperChoices(choices); }
       localStorage.setItem("agents.changed", JSON.stringify(this.changed));
+    }
+  }
+
+  trackRecentCompletions(agentList, topLevelTermAddrs, termByAddr, now) {
+    let dirty = false;
+    const record = (addr, at, turn) => {
+      const existing = this.recentCompleted.find((e) => e.addr === addr);
+      if (existing) {
+        if (at > existing.at || (turn && turn !== existing.turn)) {
+          existing.at = Math.max(existing.at, at);
+          if (turn) existing.turn = turn;
+          dirty = true;
+        }
+      } else {
+        this.recentCompleted.push({ addr, at, turn: turn ?? 0 });
+        dirty = true;
+      }
+    };
+
+    const liveAgentAddrs = new Set();
+    for (const a of agentList) {
+      liveAgentAddrs.add(a.address);
+      const prev = this.prevAgentStatus.get(a.address);
+      const cur = a.status;
+      if (topLevelTermAddrs.has(a.address)) {
+        const turn = termByAddr.get(a.address)?.turn ?? 0;
+        if (cur === "done" && prev !== "done") {
+          record(a.address, a.since ?? now, turn);
+        } else if ((prev === "done" || prev === "working") && cur === "idle") {
+          record(a.address, now, turn);
+        }
+      }
+      this.prevAgentStatus.set(a.address, cur);
+    }
+    for (const addr of [...this.prevAgentStatus.keys()]) {
+      if (!liveAgentAddrs.has(addr)) this.prevAgentStatus.delete(addr);
+    }
+
+    if (topLevelTermAddrs.size > 0) {
+      const before = this.recentCompleted.length;
+      this.recentCompleted = this.recentCompleted.filter((e) => topLevelTermAddrs.has(e.addr));
+      if (this.recentCompleted.length !== before) dirty = true;
+    }
+    if (dirty) {
+      this.recentCompleted.sort((a, b) => b.at - a.at);
+      if (this.recentCompleted.length > RECENT_STORE_MAX) {
+        this.recentCompleted = this.recentCompleted.slice(0, RECENT_STORE_MAX);
+      }
+      this.save("recent.completed.v1", this.recentCompleted);
     }
   }
 
@@ -2188,7 +2283,8 @@ export class SpaceList {
       spaceStatusMap.set(s.id, sBest);
     }
 
-    // Attention strip items (pinned + blocked agents + blocked panless sub-agents + unread done)
+    // Attention strip items (hard interrupts only: blocked agents + blocked panless sub-agents;
+    // user-pinned panes now live cleanly at the top of `近期` with full 3-line cards)
     const attention = [];
     const seenAttn = new Set();
     const pushAttn = (item) => {
@@ -2205,9 +2301,7 @@ export class SpaceList {
 
     for (const { agent: a } of navOrder) {
       const spObj = spaceById.get(a.space);
-      // Keep All-mode Attention strip strictly for hard interrupts (blocked) + user-pinned favorites;
-      // unread `done` items live in the dedicated `待处理` inbox pill right above the tree.
-      if (a.pinned || a.status === "blocked") {
+      if (a.status === "blocked") {
         pushAttn({
           kind: "agent",
           address: a.address,
@@ -2220,9 +2314,9 @@ export class SpaceList {
           status: a.status,
           pinned: a.pinned,
           focused: a.focused,
-          ageText: a.status === "idle" ? "" : this.agentAge(a, now),
+          ageText: this.agentAge(a, now),
           agent: a,
-          sortKey: (a.status === "blocked" ? 30 : 20) * 1e13 + (this.changed[a.address]?.at ?? 0),
+          sortKey: 30 * 1e13 + (this.changed[a.address]?.at ?? 0),
         });
       }
       // Surface blocked panless sub-agents even if their parent isn't blocked!
@@ -2275,8 +2369,17 @@ export class SpaceList {
       }
     }
 
+    const topLevelTermAddrs = new Set();
+    for (const p of ps) {
+      if (!childPaneIdsGlobal.has(p.pane) && p.terminal) topLevelTermAddrs.add(p.terminal);
+    }
+    this.trackRecentCompletions(agentList, topLevelTermAddrs, termByAddr, now);
+    const recentOrder = new Map(this.recentCompleted.map((e, idx) => [e.addr, { at: e.at, idx }]));
+
     const pendingItems = [];
     const workingItems = [];
+    const pinnedItems = [];
+    const recentCandidates = [];
     for (const p of ps) {
       if (childPaneIdsGlobal.has(p.pane)) continue;
       const tab = tabById.get(p.tab);
@@ -2285,6 +2388,8 @@ export class SpaceList {
 
       const ag = agentByPane.get(p.pane);
       const coreTerm = p.terminal ? termByAddr.get(p.terminal) : null;
+      const isAgent = Boolean(ag || p.program?.agent);
+      const pinned = this.isTerminalPinned(p.terminal, coreTerm, ag);
       const subs = p.terminal ? descendantsOf(p.terminal) : [];
       const tabTopCount = (panesByTab.get(tab.id) ?? []).filter((x) => !childPaneIdsGlobal.has(x.pane)).length;
       const inSplit = tabTopCount > 1;
@@ -2329,6 +2434,8 @@ export class SpaceList {
           inSplit,
           title,
           program: p.program,
+          isAgent,
+          pinned,
           status: isBlocked ? "blocked" : "done",
           blockKind: isBlocked ? (blockKind || (blockedSubs.length > 0 && ownStatus !== "blocked" ? "sub blocked" : null)) : null,
           progress: null,
@@ -2354,6 +2461,8 @@ export class SpaceList {
           inSplit,
           title,
           program: p.program,
+          isAgent,
+          pinned,
           status: "working",
           blockKind: null,
           progress,
@@ -2366,10 +2475,73 @@ export class SpaceList {
           sortKey: (ownWorking ? 2 : 1) * 1e14 + (sinceMs ?? 0) + (ag?.seq ?? 0),
         });
       }
+
+      // Live card status for Pinned & Recent (null for plain idle shells)
+      const isBlockedAny = ownStatus === "blocked" || isError || blockedSubs.length > 0;
+      const liveStatus = isBlockedAny
+        ? "blocked"
+        : (ownStatus === "done"
+          ? "done"
+          : ((ownStatus === "working" || workingSubs.length > 0)
+            ? "working"
+            : (isAgent ? "idle" : null)));
+      const liveLeadSub = isBlockedAny ? formatSubHint(blockedSubs) : formatSubHint(workingSubs);
+
+      // Pinned top-level terminal panes (Agent OR regular shell — scope B)
+      if (pinned && p.terminal) {
+        pinnedItems.push({
+          id: `inbox-pinned-${p.pane}`,
+          pane: p,
+          tab,
+          space: spObj,
+          inSplit,
+          title,
+          program: p.program,
+          isAgent,
+          pinned: true,
+          status: liveStatus,
+          blockKind: isBlockedAny ? (blockKind || (blockedSubs.length > 0 && ownStatus !== "blocked" ? "sub blocked" : null)) : null,
+          progress: liveStatus === "working" ? progress : null,
+          ageText: liveStatus && liveStatus !== "idle" ? ageText : "",
+          turn,
+          reportMsg,
+          longRunning: liveStatus === "working" && elapsedMs >= 15 * 60000,
+          isFocused,
+          leadSub: liveLeadSub,
+          sortKey: urgency(liveStatus) * 1e14 + (sinceMs ?? 0) + (ag?.seq ?? 0),
+        });
+      } else if (p.terminal && recentOrder.has(p.terminal)) {
+        const rec = recentOrder.get(p.terminal);
+        const completedAge = age(Math.max(0, now - rec.at));
+        recentCandidates.push({
+          id: `inbox-recent-${p.pane}`,
+          pane: p,
+          tab,
+          space: spObj,
+          inSplit,
+          title,
+          program: p.program,
+          isAgent,
+          pinned: false,
+          status: liveStatus,
+          blockKind: isBlockedAny ? (blockKind || (blockedSubs.length > 0 && ownStatus !== "blocked" ? "sub blocked" : null)) : null,
+          progress: liveStatus === "working" ? progress : null,
+          ageText: liveStatus === "working" ? ageText : completedAge,
+          turn,
+          reportMsg,
+          longRunning: liveStatus === "working" && elapsedMs >= 15 * 60000,
+          isFocused,
+          leadSub: liveLeadSub,
+          sortKey: rec.at,
+        });
+      }
     }
     pendingItems.sort((a, b) => b.sortKey - a.sortKey);
     workingItems.sort((a, b) => b.sortKey - a.sortKey);
-    this.lastSummarySnap = { pendingItems, workingItems };
+    pinnedItems.sort((a, b) => b.sortKey - a.sortKey);
+    recentCandidates.sort((a, b) => b.sortKey - a.sortKey);
+    const recentItems = recentCandidates.slice(0, RECENT_CAP);
+    this.lastSummarySnap = { pendingItems, workingItems, pinnedItems, recentItems };
 
     const pendingBlocked = pendingItems.filter((x) => x.status === "blocked").length;
 
@@ -2383,19 +2555,198 @@ export class SpaceList {
       panesByTab, paneByTerm, termByAddr, agentByPane, agentByAddr,
       helpersByAddr, descendantsOf, effectiveAgentStatus,
       tabStatusMap, spaceStatusMap,
-      attention, pendingItems, workingItems, railAgents,
-      counts: { pending: pendingItems.length, pendingBlocked, working: workingItems.length, total: agentList.length },
+      attention, pendingItems, workingItems, pinnedItems, recentItems, railAgents,
+      counts: {
+        pending: pendingItems.length,
+        pendingBlocked,
+        working: workingItems.length,
+        pinned: pinnedItems.length,
+        recent: recentItems.length,
+        total: agentList.length,
+      },
       focusKey: `${foc?.space ?? activeSpace ?? ""}|${foc?.tab ?? ""}|${foc?.pane ?? ""}`,
     };
   }
 
-  // Flat 1-level Pane-granularity cards for `待处理` (Pending) and `执行中` (Working)
+  renderDispatchCard(t, item, colors, dark, out) {
+    const cardBg = dark ? t.foreground + "06" : t.background + "CC";
+    const cardBorder = dark ? t.foreground + "0F" : t.foreground + "14";
+    const cardHoverBg = dark ? t.foreground + "0E" : t.background;
+    const cardHoverBorder = dark ? t.foreground + "1E" : t.foreground + "24";
+
+    const isBlocked = item.status === "blocked";
+    const hovered = this.hoveredInboxCard === item.id;
+    const pic = appIcon(item.program, 13.5, t)
+      ?? svg(C(item.pane.terminal === null ? "file-text" : "terminal")).size(12.5).flex_none().text_color(item.isFocused ? t.foreground : t.muted);
+    const spaceColor = markFill(t, colors[item.space.id]);
+    const locParts = [
+      item.space.machine,
+      item.space.name,
+      item.inSplit && item.tab.named ? item.tab.name : null,
+    ].filter(Boolean);
+    const locText = locParts.join(" · ");
+    const metricText = item.progress !== null ? `${item.progress}%` : item.ageText;
+    const cachedSummary = item.pane.terminal ? this.summaries[item.pane.terminal]?.text : "";
+    const summaryText = cachedSummary || item.reportMsg || "";
+    const hasSummary = Boolean(summaryText);
+    const canPin = Boolean(item.pane.terminal);
+
+    const card = v_flex()
+      .id(item.id)
+      .relative()
+      .w_full()
+      .h(hasSummary ? 66 : 46)
+      .mb(5)
+      .pl(isBlocked ? 11 : 9)
+      .pr(8)
+      .gap(hasSummary ? 3 : 2)
+      .justify_center()
+      .rounded(9)
+      .border_1()
+      .flex_none()
+      .cursor_pointer()
+      .tooltip([item.title, summaryText, locText, item.blockKind].filter(Boolean).join(" · "))
+      .when(item.isFocused, (el) => el.bg(t.selected).border_color(t.accent + "66"))
+      .when(!item.isFocused, (el) => el.bg(cardBg).border_color(cardBorder).hover((s) => s.bg(cardHoverBg).border_color(cardHoverBorder)))
+      .on_hover((over, cx) => {
+        if (over) this.hoveredInboxCard = item.id;
+        else if (this.hoveredInboxCard === item.id) this.hoveredInboxCard = null;
+        cx.notify();
+      })
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        // Focus the Pane while staying inside Pending/Working/Recent for smooth Inbox Zero & review flow
+        run("pane.focus", { pane: item.pane.pane });
+      })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        if (item.inSplit) this.paneMenu(item.pane);
+        else this.tabMenu(item.tab, item.space);
+      })
+      .when(isBlocked, (el) => el.child(
+        div().absolute().left(3).top(8).bottom(8).w(2.5).rounded_full().bg(t.blocked),
+      ))
+      // Line 1: App icon + Title + Hover (Pin + Locate) / Rest (Pinned indicator + Age) + Status
+      .child(h_flex().h(19).gap(6).items_center()
+        .child(div().flex_none().opacity(item.isFocused ? 1 : 0.85).child(pic))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium()
+          .text_color(t.foreground)
+          .child(item.title))
+        .when(hovered && canPin, (el) => el.child(
+          div().id(`pin-card-${item.pane.pane}`).flex_none().size(18).rounded_full()
+            .flex().items_center().justify_center()
+            .text_color(item.pinned ? t.accent : t.dim)
+            .hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .tooltip(item.pinned ? "取消钉选" : "钉选到近期顶部")
+            .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+            .on_click((_ev, cx) => {
+              cx.stop_propagation();
+              this.hoveredInboxCard = null;
+              this.toggleTerminalPin(item.pane.terminal, item.pinned, cx);
+            })
+            .child(svg(C(item.pinned ? "pin-off" : "pin")).size(11.5)),
+        ))
+        .when(hovered, (el) => el.child(
+          div().id(`locate-card-${item.pane.pane}`).flex_none().size(18).rounded_full()
+            .flex().items_center().justify_center().text_color(t.dim)
+            .hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .tooltip("在树中定位")
+            .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+            .on_click((_ev, cx) => {
+              cx.stop_propagation();
+              this.hoveredInboxCard = null;
+              this.locatePaneInTree(item.space.id, item.tab.id, item.pane.pane, cx);
+            })
+            .child(svg(I("crosshair")).size(11.5)),
+        ))
+        .when(!hovered && item.pinned, (el) => el.child(
+          svg(C("pin")).size(10.5).flex_none().text_color(t.accent).opacity(0.8),
+        ))
+        .when(!hovered && Boolean(metricText), (el) => el.child(
+          div().flex_none().text_size(11)
+            .when(item.longRunning, (d) => d.font_medium())
+            .text_color(item.longRunning ? t.working : t.dim)
+            .child(metricText),
+        ))
+        .when(Boolean(item.status), (el) => el.child(mark(t, item.status, true))))
+      // Line 2 (optional): Live 1-line summary of progress / completion / blocker
+      .when(hasSummary, (el) => el.child(
+        h_flex().h(16).pl(19.5).pr(2).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5)
+            .text_color(isBlocked ? t.blocked : t.muted)
+            .child(summaryText)),
+      ))
+      // Line 3: Space color mark + 1-line location breadcrumb + optional blockKind / inline sub quick-peek
+      .child(h_flex().h(15).pl(19.5).gap(5).items_center()
+        .child(div().flex_none().size(6).rounded(2).bg(spaceColor))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(locText))
+        .when(Boolean(item.blockKind) && !item.leadSub, (el) => el.child(
+          div().flex_none().px(4).h(14).rounded(3.5).bg(t.blocked + "1A")
+            .flex().items_center().text_size(9.5).text_color(t.blocked)
+            .child(item.blockKind),
+        ))
+        .when(Boolean(item.leadSub), (el) => el.child(
+          h_flex().id(`card-sub-${item.pane.pane}`).flex_none().h(15).px(4).gap(2.5).rounded(4).items_center().cursor_pointer()
+            .bg(item.leadSub.status === "blocked" ? t.blocked + "1E" : t.foreground + "0A")
+            .text_size(9.5)
+            .text_color(item.leadSub.status === "blocked" ? t.blocked : t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(`Sub: ${item.leadSub.label} · Click to quick-peek`)
+            .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+            .on_click((_ev, cx) => {
+              cx.stop_propagation();
+              if (item.leadSub.pane) run("pane.focus", { pane: item.leadSub.pane });
+              else run("terminal.peek", { terminal: item.leadSub.address });
+            })
+            .child(div().max_w(64).truncate().child(`↳ ${item.leadSub.label}`))
+            .child(svg(I("arrow-up-right")).size(7.5)),
+        )));
+
+    if (item.isFocused) this.activeAt = out.length;
+    out.push(card);
+  }
+
+  // Flat 1-level Pane-granularity cards for `待处理` (Pending), `执行中` (Working), and `近期` (Pinned + Recent 5)
   inboxRows(t, snap, colors) {
-    const isPending = this.filterMode === "pending";
-    const items = isPending ? snap.pendingItems : snap.workingItems;
     const dark = luminance(t?.chrome) < 0.2;
     this.activeAt = -1;
 
+    if (this.filterMode === "recent") {
+      const { pinnedItems, recentItems } = snap;
+      if (!pinnedItems.length && !recentItems.length) {
+        return [
+          v_flex().px(12).py(22).gap(6).items_center().justify_center()
+            .child(div().text_size(12).text_color(t.dim).child("暂无钉选或近期完成的窗口"))
+            .child(div().text_size(10.5).text_color(t.dim).opacity(0.8).child("点击卡片或树节点上的钉选图标可常驻顶部"))
+            .child(div().id("sheet-filter-reset").mt(4).px(9).py(4).rounded(6).cursor_pointer()
+              .bg(t.hover).text_size(11).text_color(t.muted).hover((s) => s.bg(t.selected).text_color(t.foreground))
+              .on_click((_e, cx) => this.setFilterMode("all", cx))
+              .child("查看全部")),
+        ];
+      }
+      const out = [];
+      const sectionLabel = (text, count) => h_flex()
+        .h(18).px(4).mb(3).gap(5).flex_none().items_center()
+        .text_size(10.5).font_medium().text_color(t.dim)
+        .child(text)
+        .child(div().opacity(0.75).child(String(count)));
+
+      if (pinnedItems.length > 0) {
+        out.push(sectionLabel("已钉选", pinnedItems.length));
+        for (const item of pinnedItems) this.renderDispatchCard(t, item, colors, dark, out);
+      }
+      if (pinnedItems.length > 0 && recentItems.length > 0) {
+        out.push(div().h(1).mx(4).mt(2).mb(6).flex_none().bg(t.border));
+      }
+      if (recentItems.length > 0) {
+        out.push(sectionLabel("近期完成", recentItems.length));
+        for (const item of recentItems) this.renderDispatchCard(t, item, colors, dark, out);
+      }
+      return out;
+    }
+
+    const isPending = this.filterMode === "pending";
+    const items = isPending ? snap.pendingItems : snap.workingItems;
     if (!items.length) {
       const msg = isPending ? "全部已处理 ✓" : "当前没有执行中的任务";
       return [
@@ -2408,127 +2759,8 @@ export class SpaceList {
       ];
     }
 
-    const cardBg = dark ? t.foreground + "06" : t.background + "CC";
-    const cardBorder = dark ? t.foreground + "0F" : t.foreground + "14";
-    const cardHoverBg = dark ? t.foreground + "0E" : t.background;
-    const cardHoverBorder = dark ? t.foreground + "1E" : t.foreground + "24";
-
     const out = [];
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      const isBlocked = item.status === "blocked";
-      const hovered = this.hoveredInboxCard === item.id;
-      const pic = appIcon(item.program, 13.5, t)
-        ?? svg(C(item.pane.terminal === null ? "file-text" : "terminal")).size(12.5).flex_none().text_color(item.isFocused ? t.foreground : t.muted);
-      const spaceColor = markFill(t, colors[item.space.id]);
-      const locParts = [
-        item.space.machine,
-        item.space.name,
-        item.inSplit && item.tab.named ? item.tab.name : null,
-      ].filter(Boolean);
-      const locText = locParts.join(" · ");
-      const metricText = item.progress !== null ? `${item.progress}%` : item.ageText;
-      const cachedSummary = item.pane.terminal ? this.summaries[item.pane.terminal]?.text : "";
-      const summaryText = cachedSummary || item.reportMsg || "";
-      const hasSummary = Boolean(summaryText);
-
-      const card = v_flex()
-        .id(item.id)
-        .relative()
-        .w_full()
-        .h(hasSummary ? 66 : 46)
-        .mb(5)
-        .pl(isBlocked ? 11 : 9)
-        .pr(8)
-        .gap(hasSummary ? 3 : 2)
-        .justify_center()
-        .rounded(9)
-        .border_1()
-        .flex_none()
-        .cursor_pointer()
-        .tooltip([item.title, summaryText, locText, item.blockKind].filter(Boolean).join(" · "))
-        .when(item.isFocused, (el) => el.bg(t.selected).border_color(t.accent + "66"))
-        .when(!item.isFocused, (el) => el.bg(cardBg).border_color(cardBorder).hover((s) => s.bg(cardHoverBg).border_color(cardHoverBorder)))
-        .on_hover((over, cx) => {
-          if (over) this.hoveredInboxCard = item.id;
-          else if (this.hoveredInboxCard === item.id) this.hoveredInboxCard = null;
-          cx.notify();
-        })
-        .on_click((_e, cx) => {
-          cx.stop_propagation();
-          // Focus the Pane while staying inside Pending/Working/Idle for smooth Inbox Zero flow
-          run("pane.focus", { pane: item.pane.pane });
-        })
-        .on_mouse_down("right", (_e, cx) => {
-          cx.stop_propagation();
-          if (item.inSplit) this.paneMenu(item.pane);
-          else this.tabMenu(item.tab, item.space);
-        })
-        .when(isBlocked, (el) => el.child(
-          div().absolute().left(3).top(8).bottom(8).w(2.5).rounded_full().bg(t.blocked),
-        ))
-        // Line 1: App icon + Title + Hover locate / Age / Status
-        .child(h_flex().h(19).gap(7).items_center()
-          .child(div().flex_none().opacity(item.isFocused ? 1 : 0.85).child(pic))
-          .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium()
-            .text_color(t.foreground)
-            .child(item.title))
-          .when(hovered, (el) => el.child(
-            div().id(`locate-card-${item.pane.pane}`).flex_none().size(18).rounded_full()
-              .flex().items_center().justify_center().text_color(t.dim)
-              .hover((s) => s.bg(t.raised).text_color(t.foreground))
-              .tooltip("Locate in tree")
-              .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-              .on_click((_ev, cx) => {
-                cx.stop_propagation();
-                this.hoveredInboxCard = null;
-                this.locatePaneInTree(item.space.id, item.tab.id, item.pane.pane, cx);
-              })
-              .child(svg(I("crosshair")).size(11.5)),
-          ))
-          .when(!hovered && Boolean(metricText), (el) => el.child(
-            div().flex_none().text_size(11)
-              .when(item.longRunning, (d) => d.font_medium())
-              .text_color(item.longRunning ? t.working : t.dim)
-              .child(metricText),
-          ))
-          .child(mark(t, item.status, true)))
-        // Line 2 (optional): Live 1-line summary of progress / completion / blocker
-        .when(hasSummary, (el) => el.child(
-          h_flex().h(16).pl(20.5).pr(2).items_center()
-            .child(div().flex_1().min_w(0).truncate().text_size(11.5)
-              .text_color(isBlocked ? t.blocked : t.muted)
-              .child(summaryText)),
-        ))
-        // Line 3: Space color mark + 1-line location breadcrumb + optional blockKind / inline sub quick-peek
-        .child(h_flex().h(15).pl(20.5).gap(5).items_center()
-          .child(div().flex_none().size(6).rounded(2).bg(spaceColor))
-          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(locText))
-          .when(Boolean(item.blockKind) && !item.leadSub, (el) => el.child(
-            div().flex_none().px(4).h(14).rounded(3.5).bg(t.blocked + "1A")
-              .flex().items_center().text_size(9.5).text_color(t.blocked)
-              .child(item.blockKind),
-          ))
-          .when(Boolean(item.leadSub), (el) => el.child(
-            h_flex().id(`card-sub-${item.pane.pane}`).flex_none().h(15).px(4).gap(2.5).rounded(4).items_center().cursor_pointer()
-              .bg(item.leadSub.status === "blocked" ? t.blocked + "1E" : t.foreground + "0A")
-              .text_size(9.5)
-              .text_color(item.leadSub.status === "blocked" ? t.blocked : t.muted)
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .tooltip(`Sub: ${item.leadSub.label} · Click to quick-peek`)
-              .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-              .on_click((_ev, cx) => {
-                cx.stop_propagation();
-                if (item.leadSub.pane) run("pane.focus", { pane: item.leadSub.pane });
-                else run("terminal.peek", { terminal: item.leadSub.address });
-              })
-              .child(div().max_w(64).truncate().child(`↳ ${item.leadSub.label}`))
-              .child(svg(I("arrow-up-right")).size(7.5)),
-          )));
-
-      if (item.isFocused) this.activeAt = out.length;
-      out.push(card);
-    }
+    for (const item of items) this.renderDispatchCard(t, item, colors, dark, out);
     return out;
   }
 
@@ -3240,9 +3472,32 @@ export class SpaceList {
         space.machine,
       ].filter(Boolean);
 
+      const canPin = Boolean(p.terminal);
+      const isPinned = this.isTerminalPinned(p.terminal, coreTerm, ag);
       const canSpawn = this.canSpawnBgSub(space, p, snap);
       const isSpawning = Boolean(p.terminal && this.spawningSub.has(p.terminal));
+      const showPinHover = l2Hovered && canPin;
       const showActionSlot = isSpawning || (l2Hovered && canSpawn);
+      const hideRestMeta = showActionSlot || showPinHover;
+
+      const pinPaneBtn = div()
+        .id(`pane-pin-${p.pane}`)
+        .flex_none()
+        .size(18)
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(isPinned ? t.accent : t.dim)
+        .hover((s) => s.bg(t.raised).text_color(t.foreground))
+        .tooltip(isPinned ? "取消钉选" : "钉选到近期顶部")
+        .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+        .on_click((_ev, cx) => {
+          if (this.pressed !== null) return;
+          cx.stop_propagation();
+          this.toggleTerminalPin(p.terminal, isPinned, cx);
+        })
+        .child(svg(C(isPinned ? "pin-off" : "pin")).size(11));
 
       const addSubBtn = isSpawning
         ? div()
@@ -3358,12 +3613,14 @@ export class SpaceList {
             .when(tab.settled, (d) => d.opacity(0.65))
             .text_color(isActiveRow ? t.foreground : (space.active ? t.muted : t.dim))
             .child(title))
-          .child(h_flex().flex_none().gap(5).items_center()
-            .when(!showActionSlot && Boolean(ageText), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(ageText)))
+          .child(h_flex().flex_none().gap(4).items_center()
+            .when(!hideRestMeta && isPinned, (el) => el.child(svg(C("pin")).size(10).flex_none().text_color(t.accent).opacity(0.8)))
+            .when(!hideRestMeta && Boolean(ageText), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(ageText)))
             .when(hasSubs && Boolean(showStatus), (el) => el.child(mark(t, showStatus, true)))
+            .when(showPinHover, (el) => el.child(pinPaneBtn))
             .when(showActionSlot, (el) => el.child(addSubBtn))
             .when(!hasSubs && Boolean(showStatus), (el) => el.child(mark(t, showStatus, true)))
-            .when(!showActionSlot && hasSubs, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(String(subs.length))))
+            .when(!hideRestMeta && hasSubs, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(String(subs.length))))
             .when(hasSubs, (el) => el.child(svg(C(`chevron-${subsOpen ? "down" : "right"}`)).size(11).flex_none().text_color(t.dim)))));
 
       if (isFocusedRow || (isLocatedTab && this.activeAt < 0)) this.activeAt = out.length;
@@ -3905,7 +4162,7 @@ export class SpaceList {
     if (changed) setShared("space.colors", colors);
 
     const snap = this.snapshot(sp);
-    if (this.filterMode !== "all" && this.filterMode !== "pending" && this.filterMode !== "working") this.filterMode = "all";
+    if (this.filterMode !== "all" && this.filterMode !== "pending" && this.filterMode !== "working" && this.filterMode !== "recent") this.filterMode = "all";
     const attention = collapsed ? this.railAgentStrip(t, snap) : (this.filterMode !== "all" ? null : this.attentionStrip(t, snap));
     const listRows = !collapsed && this.filterMode !== "all"
       ? this.inboxRows(t, snap, colors)
