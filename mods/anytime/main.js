@@ -42,6 +42,7 @@ export default class SheetSide extends View {
     this.part = options?.part ?? "spaces";
     this.mounted = false;
     this.lastNarrow = null;
+    this.swipeBack = { dx: 0, at: 0, fired: false, vertical: false };
     const persist = !checking();
     if (this.part === "spaces") {
       this.spaces = new SpaceList(cx, persist);
@@ -227,6 +228,28 @@ export default class SheetSide extends View {
       .child(pill("recent", "近期", null, 0));
   }
 
+  handleSwipeBack(e) {
+    if (e.delta_lines || !e.delta) return;
+    const s = this.swipeBack;
+    const now = Date.now();
+    if (e.touch_phase === "started" || now - s.at > 260) {
+      s.dx = 0; s.fired = false; s.vertical = false;
+    }
+    s.at = now;
+    if (s.fired || s.vertical) return;
+    const dx = e.delta.x ?? 0;
+    const dy = e.delta.y ?? 0;
+    if (Math.abs(dy) > 1.5 && Math.abs(dy) > Math.abs(dx) * 0.7) {
+      s.vertical = true;
+      return;
+    }
+    s.dx += dx;
+    if (s.dx <= -70) {
+      s.fired = true;
+      run("anytime.back");
+    }
+  }
+
   spaceList(t, narrow, mac, width) {
     const searchRow = mac && !narrow && !window()?.fullscreen;
     const allSpaces = spaces();
@@ -283,6 +306,7 @@ export default class SheetSide extends View {
         cx.stop_propagation();
         run("anytime.back");
       })
+      .on_scroll_wheel((e) => this.handleSwipeBack(e))
       .when(searchRow, el => el.child(h_flex().flex_none().px(6).child(this.search(t, mac, width))))
       .child(this.heading(t, narrow ? "" : "Spaces").mt(2).mx(narrow ? 0 : 6)
         .when(narrow, el => el.justify_center().px(0))

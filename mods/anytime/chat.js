@@ -174,6 +174,7 @@ export class DispatchChat {
     this.unreadBelow = 0;
     this.sendingCount = 0;
     this.lastMembers = [];
+    this.swipeBack = { dx: 0, at: 0, fired: false, vertical: false };
 
     try {
       const saved = JSON.parse(localStorage.getItem("chat.messages.v1") ?? "[]");
@@ -348,6 +349,28 @@ export class DispatchChat {
 
   close() {
     try { this.input?.release?.(); } catch {}
+  }
+
+  handleSwipeBack(e) {
+    if (e.delta_lines || !e.delta) return;
+    const s = this.swipeBack;
+    const now = Date.now();
+    if (e.touch_phase === "started" || now - s.at > 260) {
+      s.dx = 0; s.fired = false; s.vertical = false;
+    }
+    s.at = now;
+    if (s.fired || s.vertical) return;
+    const dx = e.delta.x ?? 0;
+    const dy = e.delta.y ?? 0;
+    if (Math.abs(dy) > 1.5 && Math.abs(dy) > Math.abs(dx) * 0.7) {
+      s.vertical = true;
+      return;
+    }
+    s.dx += dx;
+    if (s.dx <= -70) {
+      s.fired = true;
+      run("anytime.back");
+    }
   }
 
   saveMessages() {
@@ -1309,6 +1332,7 @@ export class DispatchChat {
       .text_color(t.foreground)
       .text_size(12.5)
       .on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); run("anytime.back"); })
+      .on_scroll_wheel((e) => this.handleSwipeBack(e))
       .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       // 1. Minimal header matching Files / Changes (`32px` in bare mode)
       .child(h_flex()
