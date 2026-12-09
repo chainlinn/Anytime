@@ -1,22 +1,24 @@
-// Anytime Central Dispatch Group Chat — traditional group-chat mental model:
-// - Members: live top-level Agent panes (+ pinned top-level terminal panes)
-// - Messages: only real speech events (Agent done/blocked reports + user @Agent dispatches; zero idle spam)
-// - Typing indicator: working agents appear quietly above the composer ("正在处理…")
-// - Native GPUI Textarea with atomic @Agent InlineTokens, @ fuzzy autocomplete, and `hc send` delivery receipts
+// Anytime Central Dispatch Group Chat — refined traditional group-chat UI/UX:
+// - Summary-first delivery: agents wait in the quiet bottom "整理汇报…" bar until their AI summary
+//   and 16-line screen snapshot are ready, then publish one complete, crisp message bubble (zero loading bubbles)
+// - Consecutive message grouping, 5-minute time dividers, Space-color binding, live avatar status pips
+// - Zero-layout-shift floating hover action bar (回复 / 原屏 / 窗口 ↗), quoted replies, native @Agent InlineTokens
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, TextareaState, Textarea } from "gpui-base";
 import {
-  agents, terminals, spaces, panes, focused, run,
-  exec, hc, appHome, window, checking, props,
+  agents, terminals, spaces, panes, run,
+  exec, hc, appHome, checking, props, shared, setShared,
 } from "herdr";
 import { appIcon, clean, urgency } from "./agents.js";
-import { activeSummaryModel } from "./spaces.js";
+import { activeSummaryModel, markFill } from "./spaces.js";
 
 const MOD = "anytime";
 const I = (name) => `mods/${MOD}/icons/${name}.svg`;
 const C = (name) => `mods/workspace-chrome/${name}.svg`;
 const MAX_MESSAGES = 80;
+const GROUP_WINDOW_MS = 3 * 60 * 1000;
+const DIVIDER_GAP_MS = 5 * 60 * 1000;
 
 const base = (path) => (path ?? "").replace(/\/+$/, "").split("/").pop() || "";
 
@@ -99,6 +101,31 @@ function formatClock(ts) {
   return `${hh}:${mm}`;
 }
 
+function formatDividerTime(ts) {
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear()
+    && d.getMonth() === now.getMonth()
+    && d.getDate() === now.getDate();
+  const clock = formatClock(ts);
+  if (sameDay) return clock;
+  return `${d.getMonth() + 1}/${d.getDate()} ${clock}`;
+}
+
+function cleanFallbackText(member, lines, statusKind) {
+  const report = (member?.reportMsg ?? "").trim();
+  if (report && !member.name.toLowerCase().includes(report.toLowerCase())) return report;
+  const tail = [...lines].reverse().find((l) => l.trim().length >= 4) || "";
+  if (tail) {
+    const trimmed = tail.trim();
+    return trimmed.length > 96 ? `${trimmed.slice(0, 95)}…` : trimmed;
+  }
+  if (statusKind === "blocked") {
+    return member?.blockKind === "permission" ? "等待你的权限审批" : "等待你的确认或输入";
+  }
+  return "本轮任务已完成";
+}
+
 export class DispatchChat {
   constructor(cx, persist) {
     this.persist = persist;
@@ -106,24 +133,30 @@ export class DispatchChat {
     this.scroll = ScrollHandle.new();
     this.membersOpen = false;
     this.hoveredMsg = null;
+    this.hoveredToolbar = null;
     this.expandedScreens = new Set();
     this.loadingScreens = new Set();
-    this.enrichInFlight = new Set();
+    this.drafting = new Map(); // eventKey -> { addr, name, status, startedAt }
     this.seenEvents = new Set();
     this.prevMemberStatus = new Map();
-    this.awaitingReply = new Set(); // addresses dispatched from Chat so even focused working->idle posts a reply
+    this.awaitingReply = new Set();
     this.mention = null; // { range: { start, end }, query, index }
+    this.replyQuote = null; // { msgId, addr, name, text }
     this.inputFocused = false;
     this.sendHint = "";
     this.hintGen = 0;
-    this.pendingScrollBottom = false;
+    this.pendingScrollItem = null; // null | "bottom" | number (index)
+    this.unreadBelow = 0;
     this.sendingCount = 0;
     this.lastMembers = [];
 
     try {
       const saved = JSON.parse(localStorage.getItem("chat.messages.v1") ?? "[]");
+      // Drop any legacy placeholder messages that had empty text or stuck loading flags
       this.messages = Array.isArray(saved)
-        ? saved.slice(-MAX_MESSAGES).map((m) => ({ ...m, loadingSummary: false }))
+        ? saved
+          .filter((m) => m && !m.loadingSummary && (m.role === "user" || Boolean((m.text ?? "").trim())))
+          .slice(-MAX_MESSAGES)
         : [];
     } catch { this.messages = []; }
 
@@ -136,7 +169,7 @@ export class DispatchChat {
     this.input.set_soft_wrap(true);
     this.input.on("change", (_e, cx) => {
       if (this.sendHint) this.sendHint = "";
-      this.updateMention(cx);
+      this.updateMention();
       cx.notify();
     });
     this.input.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
@@ -152,14 +185,56 @@ export class DispatchChat {
     });
 
     if (checking() || !persist) return;
-    // Gentle heartbeat for agent event ingestion while panel stays alive
     cx.timer.after(150, (cx) => {
-      this.syncEvents(this.collectMembers(), cx);
+      const members = this.collectMembers();
+      this.syncEvents(members, cx);
+      this.publishBadge(members);
       if (this.messages.length) {
-        this.pendingScrollBottom = true;
+        this.pendingScrollItem = "bottom";
         cx.notify();
       }
     });
+    // Keep summary-first event detection & badge sync alive even while Chat drawer is closed/hidden
+    cx.timer.every(2000, (cx) => {
+      const members = this.collectMembers();
+      this.syncEvents(members, cx);
+      this.publishBadge(members);
+    });
+  }
+
+  isPendingUnreplied(msg, liveByAddr) {
+    if (!msg || msg.role !== "agent" || msg.replied) return false;
+    if (msg.status !== "blocked" && msg.status !== "done") return false;
+    const live = liveByAddr.get(msg.addr);
+    if (!live) return false;
+    if (live.status === "working" || (live.turn ?? 0) > (msg.turn ?? 0)) {
+      msg.replied = true;
+      return false;
+    }
+    return true;
+  }
+
+  publishBadge(members) {
+    if (!this.persist || checking()) return { count: 0, blocked: 0 };
+    const liveByAddr = new Map((members ?? []).map((m) => [m.addr, m]));
+    let count = 0;
+    let blocked = 0;
+    let mutated = false;
+    for (const msg of this.messages) {
+      const wasReplied = Boolean(msg.replied);
+      if (this.isPendingUnreplied(msg, liveByAddr)) {
+        count++;
+        if (msg.status === "blocked") blocked++;
+      } else if (!wasReplied && msg.replied) {
+        mutated = true;
+      }
+    }
+    if (mutated) this.saveMessages();
+    const prev = shared("chat.badge");
+    if (prev?.count !== count || prev?.blocked !== blocked) {
+      setShared("chat.badge", { count, blocked });
+    }
+    return { count, blocked };
   }
 
   close() {
@@ -170,6 +245,13 @@ export class DispatchChat {
     if (!this.persist || checking()) return;
     const trimmed = this.messages.slice(-MAX_MESSAGES);
     localStorage.setItem("chat.messages.v1", JSON.stringify(trimmed));
+  }
+
+  isNearBottom() {
+    const view = this.scroll.viewport_size().height;
+    const content = this.scroll.content_size().height;
+    if (view <= 0 || content <= view + 4) return true;
+    return this.scroll.offset().y + view >= content - 48;
   }
 
   flashHint(text, cx) {
@@ -214,7 +296,6 @@ export class DispatchChat {
       }
     }
 
-    // Identify child sub-panes so members strictly match top-level Pane granularity
     const childPaneIds = new Set();
     for (const p of ps) {
       const sObj = spaceByTab.get(p.tab);
@@ -280,7 +361,6 @@ export class DispatchChat {
       });
     }
 
-    // Sort: blocked -> done -> working -> pinned -> idle -> plain shell -> name
     members.sort((a, b) => (urgency(b.status) - urgency(a.status))
       || (Number(b.pinned) - Number(a.pinned))
       || a.name.localeCompare(b.name));
@@ -288,9 +368,9 @@ export class DispatchChat {
     return members;
   }
 
+  // Summary-first notification pipeline: wait until summary + screen are ready before publishing
   syncEvents(members, cx) {
     if (checking() || !this.persist) return;
-    let added = false;
     const liveAddrs = new Set();
     for (const m of members) {
       liveAddrs.add(m.addr);
@@ -303,38 +383,12 @@ export class DispatchChat {
 
       const statusKind = cur === "blocked" ? "blocked" : "done";
       const eventKey = `${m.addr}|${m.turn}|${statusKind}`;
-      if (this.seenEvents.has(eventKey)) continue;
-      this.seenEvents.add(eventKey);
+      if (this.seenEvents.has(eventKey) || this.drafting.has(eventKey)) continue;
       if (finishedDispatched || cur === "done") this.awaitingReply.delete(m.addr);
 
-      const initialText = m.reportMsg && !m.name.toLowerCase().includes(m.reportMsg.toLowerCase())
-        ? m.reportMsg
-        : "";
-      const msg = {
-        id: `msg-${++this.seq}-${Date.now()}`,
-        role: "agent",
-        eventKey,
-        addr: m.addr,
-        pane: m.pane,
-        name: m.name,
-        spaceName: m.spaceName,
-        machine: m.machine,
-        program: m.program ? { icon: m.program.icon, tint: m.program.tint, name: m.program.name } : null,
-        status: statusKind,
-        blockKind: m.blockKind,
-        turn: m.turn,
-        text: initialText,
-        screen: "",
-        replied: false,
-        loadingSummary: !initialText,
-        at: Date.now(),
-      };
-      this.messages.push(msg);
-      if (this.messages.length > MAX_MESSAGES) {
-        this.messages = this.messages.slice(-MAX_MESSAGES);
-      }
-      added = true;
-      this.enrichAgentMessage(msg, cx);
+      // Keep agent quietly in the bottom "整理汇报…" indicator until summary completes
+      this.drafting.set(eventKey, { addr: m.addr, name: m.name, status: statusKind, startedAt: Date.now() });
+      this.draftAndPublish({ ...m }, statusKind, eventKey, cx);
     }
     for (const addr of [...this.prevMemberStatus.keys()]) {
       if (!liveAddrs.has(addr)) {
@@ -342,66 +396,77 @@ export class DispatchChat {
         this.awaitingReply.delete(addr);
       }
     }
-    if (added) {
-      this.pendingScrollBottom = true;
-      this.saveMessages();
-    }
   }
 
-  enrichAgentMessage(msg, cx) {
-    if (!msg?.addr || this.enrichInFlight.has(msg.id)) return;
-    this.enrichInFlight.add(msg.id);
+  draftAndPublish(member, statusKind, eventKey, cx) {
     cx.spawn(async (cx) => {
+      let lines = [];
+      let summary = "";
       try {
-        const readRes = await hc(["read", "--lines", "40", msg.addr]);
-        if (readRes.code !== 0) {
-          if (!msg.text) msg.text = msg.status === "blocked" ? "等待你的确认或输入" : "本轮任务已完成";
-          msg.loadingSummary = false;
-          this.saveMessages();
-          cx.notify();
-          return;
+        const readRes = await hc(["read", "--lines", "40", member.addr]);
+        if (readRes.code === 0) {
+          lines = cleanScreenLines(readRes.stdout);
+          const cleaned = lines.slice(-36).join("\n");
+          const clipped = cleaned.length > 2200 ? cleaned.slice(-2200) : cleaned;
+          if (clipped.length >= 8) {
+            try {
+              const script = `${appHome()}/mods/${MOD}/summarize.py`;
+              const modelId = activeSummaryModel();
+              const pyRes = await exec(
+                "python3",
+                [script, String(modelId || ""), String(statusKind), String(member.name || ""), clipped, "chat"],
+                { timeout: 15000 },
+              );
+              if (pyRes.code === 0) {
+                const parsed = JSON.parse(pyRes.stdout || "");
+                if (typeof parsed?.summary === "string") summary = parsed.summary.trim();
+              }
+            } catch {}
+          }
         }
-        const lines = cleanScreenLines(readRes.stdout);
-        const tail16 = lines.slice(-16).join("\n");
-        msg.screen = tail16;
-
-        const cleaned = lines.slice(-36).join("\n");
-        const clipped = cleaned.length > 2200 ? cleaned.slice(-2200) : cleaned;
-        let summary = "";
-        if (clipped.length >= 8) {
-          try {
-            const script = `${appHome()}/mods/${MOD}/summarize.py`;
-            const modelId = activeSummaryModel();
-            const pyRes = await exec(
-              "python3",
-              [script, String(modelId || ""), String(msg.status || "done"), String(msg.name || ""), clipped, "chat"],
-              { timeout: 15000 },
-            );
-            if (pyRes.code === 0) {
-              const parsed = JSON.parse(pyRes.stdout || "");
-              if (typeof parsed?.summary === "string") summary = parsed.summary.trim();
-            }
-          } catch {}
-        }
-
-        if (summary) {
-          msg.text = summary;
-        } else if (!msg.text) {
-          const fallbackLine = [...lines].reverse().find((l) => l.trim().length >= 4) || "";
-          msg.text = fallbackLine
-            ? (fallbackLine.trim().length > 90 ? `${fallbackLine.trim().slice(0, 89)}…` : fallbackLine.trim())
-            : (msg.status === "blocked" ? "等待你的确认或输入" : "本轮任务已完成");
-        }
-        msg.loadingSummary = false;
-        this.saveMessages();
-        cx.notify();
-      } catch {
-        if (!msg.text) msg.text = msg.status === "blocked" ? "等待你的确认或输入" : "本轮任务已完成";
-        msg.loadingSummary = false;
-        cx.notify();
-      } finally {
-        this.enrichInFlight.delete(msg.id);
+      } catch {} finally {
+        this.drafting.delete(eventKey);
       }
+
+      if (this.seenEvents.has(eventKey)) {
+        cx.notify();
+        return;
+      }
+
+      const finalText = summary || cleanFallbackText(member, lines, statusKind);
+      const nearBottom = this.isNearBottom();
+      this.seenEvents.add(eventKey);
+      this.messages.push({
+        id: `msg-${++this.seq}-${Date.now()}`,
+        role: "agent",
+        eventKey,
+        addr: member.addr,
+        pane: member.pane,
+        spaceId: member.spaceId,
+        name: member.name,
+        spaceName: member.spaceName,
+        machine: member.machine,
+        program: member.program ? { icon: member.program.icon, tint: member.program.tint, name: member.program.name } : null,
+        status: statusKind,
+        blockKind: member.blockKind,
+        turn: member.turn,
+        text: finalText,
+        screen: lines.slice(-16).join("\n"),
+        replied: false,
+        at: Date.now(),
+      });
+      if (this.messages.length > MAX_MESSAGES) {
+        this.messages = this.messages.slice(-MAX_MESSAGES);
+      }
+      if (nearBottom) {
+        this.pendingScrollItem = "bottom";
+        this.unreadBelow = 0;
+      } else {
+        this.unreadBelow++;
+      }
+      this.saveMessages();
+      this.publishBadge(this.collectMembers());
+      cx.notify();
     });
   }
 
@@ -434,7 +499,7 @@ export class DispatchChat {
     }
   }
 
-  updateMention(_cx) {
+  updateMention() {
     const content = this.input.content();
     const sel = this.input.selected_range();
     if (!content || !sel || sel.start !== sel.end) {
@@ -445,7 +510,6 @@ export class DispatchChat {
     const cursor = sel.start;
     const tokens = content.tokens ?? [];
 
-    // Stop scanning if we hit an existing token span or whitespace
     let atPos = -1;
     for (let i = cursor - 1; i >= 0; i--) {
       if (tokens.some((tk) => i >= tk.range.start && i < tk.range.end)) break;
@@ -466,6 +530,18 @@ export class DispatchChat {
     const query = text.slice(atPos + 1, cursor);
     const prevIdx = this.mention && this.mention.range.start === atPos ? this.mention.index : 0;
     this.mention = { range: { start: atPos, end: cursor }, query, index: prevIdx };
+  }
+
+  triggerAtPicker(cx) {
+    this.input.focus();
+    const content = this.input.content();
+    const sel = this.input.selected_range() ?? { start: (content?.text ?? "").length, end: (content?.text ?? "").length };
+    const text = content?.text ?? "";
+    const before = sel.start > 0 ? text[sel.start - 1] : "";
+    const prefix = before && !/\s/.test(before) ? " @" : "@";
+    this.input.replace(prefix);
+    this.updateMention();
+    cx.notify();
   }
 
   mentionCandidates() {
@@ -505,6 +581,12 @@ export class DispatchChat {
   replyTo(msg, cx) {
     const live = this.lastMembers.find((m) => m.addr === msg.addr);
     const target = live ?? { addr: msg.addr, name: msg.name };
+    this.replyQuote = {
+      msgId: msg.id,
+      addr: msg.addr,
+      name: target.name,
+      text: (msg.text || "").slice(0, 68),
+    };
     this.pickMention(target, cx);
   }
 
@@ -513,7 +595,6 @@ export class DispatchChat {
     const rawText = content?.text ?? "";
     const spans = [...(content?.tokens ?? [])];
 
-    // Collect unique targets from InlineTokens
     const targets = [];
     const seenAddrs = new Set();
     for (const sp of spans) {
@@ -529,7 +610,6 @@ export class DispatchChat {
       });
     }
 
-    // Remove token spans from rawText to get clean payload
     let body = rawText;
     const descSpans = [...spans].sort((a, b) => b.range.start - a.range.start);
     for (const sp of descSpans) {
@@ -537,7 +617,6 @@ export class DispatchChat {
     }
     body = body.trim();
 
-    // Fallback: allow manual plain `@Name message` if user didn't pick from dropdown
     if (targets.length === 0 && rawText.trim().startsWith("@")) {
       const rest = rawText.trim().slice(1);
       const match = this.lastMembers.find((m) => rest.toLowerCase().startsWith(`${m.name.toLowerCase()} `) || rest.toLowerCase() === m.name.toLowerCase());
@@ -548,7 +627,7 @@ export class DispatchChat {
     }
 
     if (targets.length === 0) {
-      this.flashHint("先输入 @ 选择要调度的 Agent", cx);
+      this.flashHint("先输入 @ 或点击左下角 @ 选择成员", cx);
       return;
     }
     if (!body) {
@@ -556,22 +635,25 @@ export class DispatchChat {
       return;
     }
 
-    // Clear composer right away for snappy group-chat feel
+    const quote = this.replyQuote ? { name: this.replyQuote.name, text: this.replyQuote.text } : null;
     this.input.set_value("");
     this.mention = null;
+    this.replyQuote = null;
     this.sendHint = "";
 
     const msg = {
       id: `user-${++this.seq}-${Date.now()}`,
       role: "user",
       targets: targets.map((tg) => ({ addr: tg.addr, name: tg.name, pane: tg.pane, ok: null, error: null })),
+      quote,
       text: body,
-      delivery: "sending", // sending | sent | partial | error
+      delivery: "sending",
       at: Date.now(),
     };
     this.messages.push(msg);
     if (this.messages.length > MAX_MESSAGES) this.messages = this.messages.slice(-MAX_MESSAGES);
-    this.pendingScrollBottom = true;
+    this.pendingScrollItem = "bottom";
+    this.unreadBelow = 0;
     this.saveMessages();
     this.sendingCount++;
     cx.notify();
@@ -600,7 +682,6 @@ export class DispatchChat {
         const okCount = msg.targets.filter((t) => t.ok).length;
         msg.delivery = okCount === msg.targets.length ? "sent" : (okCount > 0 ? "partial" : "error");
 
-        // Mark latest agent report bubble for successfully replied targets & await their next completion reply
         const repliedAddrs = new Set(msg.targets.filter((t) => t.ok).map((t) => t.addr));
         for (const addr of repliedAddrs) this.awaitingReply.add(addr);
         for (let i = this.messages.length - 1; i >= 0; i--) {
@@ -611,6 +692,7 @@ export class DispatchChat {
           }
         }
         this.saveMessages();
+        this.publishBadge(this.collectMembers());
       } finally {
         this.sendingCount = Math.max(0, this.sendingCount - 1);
         cx.notify();
@@ -618,7 +700,7 @@ export class DispatchChat {
     });
   }
 
-  memberChip(t, m, compact = false, dupNames = null) {
+  memberChip(t, m, colors, compact = false, dupNames = null) {
     const dotColor = m.status === "blocked"
       ? t.blocked
       : m.status === "done"
@@ -626,183 +708,255 @@ export class DispatchChat {
         : m.status === "working"
           ? t.working
           : t.dim;
-    const pic = appIcon(m.program, 12, t) ?? svg(C("terminal")).size(11).flex_none().text_color(t.muted);
+    const spaceFill = markFill(t, colors[m.spaceId]);
+    const pic = appIcon(m.program, 12.5, t) ?? svg(C("terminal")).size(11.5).flex_none().text_color(t.muted);
     const shortId = m.addr.includes("/") ? m.addr.split("/").pop() : m.addr;
     const displayName = dupNames?.has(m.name) ? `${m.name} (${shortId})` : m.name;
     return h_flex()
       .id(`chat-member-${compact ? "q-" : ""}${m.addr}`)
-      .h(22)
-      .px(6)
-      .gap(4.5)
-      .rounded(6)
+      .h(24)
+      .px(7)
+      .gap(5)
+      .rounded(7)
       .flex_none()
       .items_center()
       .cursor_pointer()
-      .bg(t.foreground + "08")
+      .bg(m.status === "blocked" ? t.blocked + "12" : t.foreground + "07")
       .border_1()
       .border_color(m.status === "blocked" ? t.blocked + "55" : t.foreground + "12")
-      .hover((s) => s.bg(t.hover).border_color(t.foreground + "26"))
-      .tooltip(`点击 @${m.name}（${m.spaceName} · ${m.addr}）`)
+      .hover((s) => s.bg(t.hover).border_color(t.foreground + "28"))
+      .tooltip(`点击 @${m.name} · 右键跳转窗口（${m.spaceName} · ${m.addr}）`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => this.pickMention(m, cx))
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        if (m.pane) run("pane.focus", { pane: m.pane });
+      })
+      .child(div().size(5).rounded(1.5).flex_none().bg(spaceFill))
       .child(pic)
       .child(div().max_w(136).truncate().text_size(11).text_color(t.foreground).child(displayName))
       .when(m.status === "working", (el) => el.child(svg(C("spinner")).size(9.5).flex_none().text_color(t.working).spin(900)))
-      .when(m.status !== "working", (el) => el.child(div().size(5).rounded_full().flex_none().bg(dotColor).opacity(m.status === "idle" || !m.status ? 0.55 : 1)));
+      .when(m.status !== "working", (el) => el.child(div().size(5).rounded_full().flex_none().bg(dotColor).opacity(m.status === "idle" || !m.status ? 0.5 : 1)));
   }
 
-  renderMessage(t, msg, dark, liveByAddr) {
-    if (msg.role === "user") {
-      const bubbleBg = dark ? t.accent + "28" : t.accent + "18";
-      const bubbleBorder = dark ? t.accent + "44" : t.accent + "30";
-      const failed = msg.targets.filter((tg) => tg.ok === false);
-      return v_flex()
-        .id(msg.id)
-        .w_full()
-        .mb(10)
-        .pl(28)
-        .items_end()
-        .gap(3)
-        .child(v_flex()
-          .max_w_full()
-          .px(10)
-          .py(7)
-          .gap(4)
-          .rounded(10)
-          .border_1()
-          .bg(bubbleBg)
-          .border_color(bubbleBorder)
-          .child(h_flex().gap(4).flex_wrap().items_center().children(msg.targets.map((tg) => div()
-            .px(4.5).py(1).rounded(4).bg(t.accent + "22").text_size(11).font_medium().text_color(t.accent)
-            .child(`@${tg.name}`))))
-          .child(div().text_size(12.5).line_height("18px").text_color(t.foreground).child(msg.text)))
-        .child(h_flex().gap(6).items_center().px(2)
-          .child(div().text_size(10).text_color(t.dim).child(formatClock(msg.at)))
-          .when(msg.delivery === "sending", (el) => el.child(div().text_size(10).text_color(t.dim).child("发送中…")))
-          .when(msg.delivery === "sent", (el) => el.child(div().text_size(10).text_color(t.dim).child("✓ 已送达")))
-          .when(failed.length > 0, (el) => el.child(div().text_size(10).text_color(t.blocked).child(failed.length === msg.targets.length ? "发送失败" : "部分失败"))))
-        .when(failed.length > 0, (el) => el.child(v_flex().w_full().gap(2).items_end().children(failed.map((tg) => {
-          const live = liveByAddr.get(tg.addr);
-          const paneId = live?.pane ?? tg.pane;
-          return h_flex().gap(6).px(6).py(3).rounded(6).bg(t.blocked + "14").items_center()
-            .child(div().min_w(0).truncate().text_size(10.5).text_color(t.blocked).child(`${tg.name}: ${tg.error || "发送失败"}`))
-            .when(Boolean(paneId), (b) => b.child(div()
-              .id(`err-jump-${msg.id}-${tg.addr}`)
-              .flex_none().text_size(10.5).font_medium().text_color(t.foreground).cursor_pointer()
-              .hover((s) => s.text_color(t.accent))
-              .on_click(() => run("pane.focus", { pane: paneId }))
-              .child("前往窗口 ↗")));
-        }))));
-    }
+  renderUserBubble(t, msg, grouped, liveByAddr) {
+    const failed = msg.targets.filter((tg) => tg.ok === false);
+    const showReceipt = msg.delivery === "sending" || failed.length > 0 || !grouped;
+    return v_flex()
+      .id(msg.id)
+      .w_full()
+      .mt(grouped ? 3 : 10)
+      .pl(34)
+      .items_end()
+      .gap(3)
+      .child(v_flex()
+        .max_w_full()
+        .px(11)
+        .py(7.5)
+        .gap(4)
+        .rounded(12)
+        .when(!grouped, (el) => el.rounded_tr(4))
+        .bg(t.solid)
+        .shadow_xs()
+        .when(Boolean(msg.quote), (el) => el.child(h_flex()
+          .gap(5).px(6).py(3).rounded(6).bg(t.solid_foreground + "18").items_center()
+          .child(div().w(2).h(12).rounded_full().flex_none().bg(t.solid_foreground + "88"))
+          .child(div().min_w(0).truncate().text_size(10.5).text_color(t.solid_foreground).opacity(0.88)
+            .child(`${msg.quote.name}: ${msg.quote.text}`))))
+        .child(h_flex().gap(4).flex_wrap().items_center().children(msg.targets.map((tg) => div()
+          .px(5).py(0.5).rounded(4).bg(t.solid_foreground + "24").text_size(11).font_medium().text_color(t.solid_foreground)
+          .child(`@${tg.name}`))))
+        .child(div().text_size(12.5).line_height("18px").text_color(t.solid_foreground).child(msg.text)))
+      .when(showReceipt, (el) => el.child(h_flex().gap(5).items_center().px(2)
+        .child(div().text_size(10).text_color(t.dim).child(formatClock(msg.at)))
+        .when(msg.delivery === "sending", (s) => s.child(div().text_size(10).text_color(t.dim).child("发送中…")))
+        .when(msg.delivery === "sent", (s) => s.child(div().text_size(10).text_color(t.dim).child("✓")))
+        .when(failed.length > 0, (s) => s.child(div().text_size(10).text_color(t.blocked).child(failed.length === msg.targets.length ? "发送失败" : "部分失败")))))
+      .when(failed.length > 0, (el) => el.child(v_flex().w_full().gap(2).items_end().children(failed.map((tg) => {
+        const live = liveByAddr.get(tg.addr);
+        const paneId = live?.pane ?? tg.pane;
+        return h_flex().gap(6).px(7).py(3.5).rounded(7).bg(t.blocked + "14").border_1().border_color(t.blocked + "33").items_center()
+          .child(div().min_w(0).truncate().text_size(10.5).text_color(t.blocked).child(`${tg.name}: ${tg.error || "发送失败"}`))
+          .when(Boolean(paneId), (b) => b.child(div()
+            .id(`err-jump-${msg.id}-${tg.addr}`)
+            .flex_none().text_size(10.5).font_medium().text_color(t.foreground).cursor_pointer()
+            .hover((s) => s.text_color(t.accent))
+            .on_click(() => run("pane.focus", { pane: paneId }))
+            .child("前往窗口 ↗")));
+      }))));
+  }
 
-    // Left-aligned Agent message bubble
+  renderAgentBubble(t, msg, grouped, dark, liveByAddr, colors) {
     const live = liveByAddr.get(msg.addr);
     const isAlive = Boolean(live);
     const isBlocked = msg.status === "blocked";
     const isPermission = isBlocked && msg.blockKind === "permission";
-    const hovered = this.hoveredMsg === msg.id;
+    const hovered = this.hoveredMsg === msg.id || this.hoveredToolbar === msg.id;
     const screenOpen = this.expandedScreens.has(msg.id);
-    const bubbleBg = dark ? t.foreground + "07" : t.surface;
+    const bubbleBg = isBlocked
+      ? (dark ? t.blocked + "12" : t.blocked + "0B")
+      : (dark ? t.foreground + "07" : t.surface);
     const bubbleBorder = isBlocked
-      ? t.blocked + "55"
+      ? t.blocked + "4D"
       : (dark ? t.foreground + "12" : t.border);
-    const pic = appIcon(live?.program ?? msg.program, 13, t)
-      ?? svg(C("terminal")).size(12).flex_none().text_color(t.muted);
+    const pic = appIcon(live?.program ?? msg.program, 14, t)
+      ?? svg(C("terminal")).size(12.5).flex_none().text_color(t.muted);
     const paneId = live?.pane ?? msg.pane;
+    const spaceFill = markFill(t, colors[live?.spaceId ?? msg.spaceId]);
     const loc = [msg.machine, msg.spaceName].filter(Boolean).join(" · ");
+    const livePipColor = !isAlive
+      ? t.dim
+      : live.status === "blocked"
+        ? t.blocked
+        : live.status === "done"
+          ? t.done
+          : live.status === "working"
+            ? t.working
+            : t.dim;
 
-    const actionLink = (id, label, onClick, accent = false) => div()
+    const floatBtn = (id, label, onClick) => div()
       .id(id)
-      .px(5)
-      .py(1.5)
-      .rounded(4)
+      .h(20)
+      .px(6)
+      .rounded(5)
+      .flex()
+      .items_center()
       .text_size(10.5)
+      .text_color(t.muted)
       .cursor_pointer()
-      .when(accent, (el) => el.bg(t.blocked + "1E").text_color(t.blocked).font_medium().hover((s) => s.bg(t.blocked + "30")))
-      .when(!accent, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(onClick)
       .child(label);
 
-    return v_flex()
+    return h_flex()
       .id(msg.id)
       .w_full()
-      .mb(10)
-      .pr(18)
-      .gap(4)
+      .mt(grouped ? 3 : 10)
+      .pr(14)
+      .gap(8)
+      .items_start()
       .on_hover((over, cx) => {
         if (over) this.hoveredMsg = msg.id;
         else if (this.hoveredMsg === msg.id) this.hoveredMsg = null;
         cx.notify();
       })
-      // Sender header row: icon + Name · Space + status pill + time
-      .child(h_flex().gap(5).px(2).items_center()
-        .child(div().flex_none().child(pic))
-        .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(msg.name))
-        .when(Boolean(loc), (el) => el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(`· ${loc}`)))
-        .when(isBlocked, (el) => el.child(div().flex_none().px(4).h(14).rounded(3.5).bg(t.blocked + "20")
-          .flex().items_center().text_size(9.5).font_medium().text_color(t.blocked)
-          .child(isPermission ? "待审批" : "待确认")))
-        .when(msg.replied, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child("已回复")))
-        .child(div().flex_1())
-        .child(div().flex_none().text_size(10).text_color(t.dim).child(formatClock(msg.at))))
-      // Speech bubble body
-      .child(v_flex()
-        .relative()
-        .w_full()
-        .pl(isBlocked ? 12 : 10)
-        .pr(10)
-        .py(8)
-        .gap(6)
-        .rounded(10)
-        .border_1()
-        .bg(bubbleBg)
-        .border_color(bubbleBorder)
-        .when(isBlocked, (el) => el.child(
-          div().absolute().left(3).top(8).bottom(8).w(2.5).rounded_full().bg(t.blocked),
-        ))
-        .child(div().text_size(12.5).line_height("18px")
-          .text_color(msg.loadingSummary ? t.dim : t.foreground)
-          .child(msg.loadingSummary ? "正在总结状态…" : (msg.text || "状态已更新")))
-        .when(screenOpen, (el) => el.child(v_flex()
-          .w_full()
-          .p(7)
-          .gap(1)
-          .rounded(6)
-          .bg(t.background)
+      // Left 26px avatar column (collapses cleanly when grouped)
+      .child(grouped
+        ? div().w(26).flex_none()
+        : div()
+          .id(`msg-avatar-${msg.id}`)
+          .relative()
+          .mt(1)
+          .size(26)
+          .flex_none()
+          .rounded_full()
+          .bg(t.foreground + "09")
           .border_1()
-          .border_color(t.border)
-          .children(this.loadingScreens.has(msg.id)
-            ? [div().text_size(10.5).text_color(t.dim).child("读取屏幕中…")]
-            : (msg.screen || "(无屏幕输出)").split("\n").map((ln) => div()
-              .w_full().min_w(0).truncate().text_size(10.5).line_height("15px").text_color(t.muted).child(ln || " ")))))
-        .when(isPermission || hovered || screenOpen, (el) => el.child(h_flex().gap(4).items_center().pt(1)
-          .when(isPermission && Boolean(paneId), (b) => b.child(actionLink(
-            `msg-approve-${msg.id}`,
-            "前往审批 ↗",
-            () => run("pane.focus", { pane: paneId }),
-            true,
-          )))
-          .when(isAlive, (b) => b.child(actionLink(
-            `msg-reply-${msg.id}`,
-            "回复",
-            (_e, cx) => this.replyTo(msg, cx),
-          )))
-          .when(isAlive || Boolean(msg.screen), (b) => b.child(actionLink(
-            `msg-screen-${msg.id}`,
-            screenOpen ? "收起原屏" : "原屏",
-            (_e, cx) => this.toggleScreen(msg, cx),
-          )))
-          .when(Boolean(paneId) && !isPermission, (b) => b.child(actionLink(
-            `msg-focus-${msg.id}`,
-            "窗口 ↗",
-            () => run("pane.focus", { pane: paneId }),
-          ))))));
+          .border_color(isBlocked ? t.blocked + "55" : t.border)
+          .flex()
+          .items_center()
+          .justify_center()
+          .cursor_pointer()
+          .tooltip(paneId ? `点击跳转 ${msg.name} 窗口` : msg.name)
+          .on_click(() => { if (paneId) run("pane.focus", { pane: paneId }); })
+          .child(pic)
+          .child(div().absolute().right(-1).bottom(-1).size(7).rounded_full().border(1.5).border_color(t.background).bg(livePipColor)))
+      // Right content stack (sender row + bubble + zero-shift floating hover toolbar)
+      .child(v_flex().flex_1().min_w(0).gap(3.5)
+        .when(!grouped, (el) => el.child(h_flex().gap(5).px(1).items_center()
+          .child(div()
+            .id(`msg-name-${msg.id}`)
+            .min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.foreground)
+            .cursor_pointer().hover((s) => s.text_color(t.accent))
+            .on_click(() => { if (paneId) run("pane.focus", { pane: paneId }); })
+            .child(msg.name))
+          .when(Boolean(loc), (s) => s.child(h_flex().gap(3.5).min_w(0).items_center()
+            .child(div().size(5).rounded(1.5).flex_none().bg(spaceFill))
+            .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(loc))))
+          .when(isBlocked && !msg.replied, (s) => s.child(div().flex_none().px(4.5).h(14).rounded(3.5).bg(t.blocked + "20")
+            .flex().items_center().text_size(9.5).font_medium().text_color(t.blocked)
+            .child(isPermission ? "待审批" : "待确认")))
+          .when(msg.replied, (s) => s.child(div().flex_none().text_size(10).text_color(t.dim).child("✓ 已回复")))
+          .child(div().flex_1())
+          .child(div().flex_none().text_size(10).text_color(t.dim).child(formatClock(msg.at)))))
+        // Speech bubble with floating zero-shift hover action pill
+        .child(v_flex()
+          .relative()
+          .w_full()
+          .pl(isBlocked ? 12 : 11)
+          .pr(11)
+          .py(8)
+          .gap(7)
+          .rounded(12)
+          .when(!grouped, (el) => el.rounded_tl(4))
+          .border_1()
+          .bg(bubbleBg)
+          .border_color(bubbleBorder)
+          .when(isBlocked, (el) => el.child(
+            div().absolute().left(3).top(8).bottom(8).w(2.5).rounded_full().bg(t.blocked),
+          ))
+          // Slack-style floating hover toolbar (absolute positioned -> ZERO vertical jump!)
+          .when(hovered && !isPermission, (el) => el.child(h_flex()
+            .id(`msg-toolbar-${msg.id}`)
+            .absolute()
+            .top(-11)
+            .right(6)
+            .h(24)
+            .px(3)
+            .gap(1)
+            .rounded(7)
+            .items_center()
+            .bg(t.popover)
+            .border_1()
+            .border_color(t.border)
+            .shadow_sm()
+            .on_hover((over, cx) => {
+              if (over) this.hoveredToolbar = msg.id;
+              else if (this.hoveredToolbar === msg.id) this.hoveredToolbar = null;
+              cx.notify();
+            })
+            .when(isAlive, (b) => b.child(floatBtn(`msg-reply-${msg.id}`, "回复", (_e, cx) => this.replyTo(msg, cx))))
+            .when(isAlive || Boolean(msg.screen), (b) => b.child(floatBtn(`msg-screen-${msg.id}`, screenOpen ? "收起" : "原屏", (_e, cx) => this.toggleScreen(msg, cx))))
+            .when(Boolean(paneId), (b) => b.child(floatBtn(`msg-focus-${msg.id}`, "窗口 ↗", () => run("pane.focus", { pane: paneId }))))))
+          // Main conversational report text
+          .child(div().text_size(12.5).line_height("18.5px").text_color(t.foreground).child(msg.text))
+          // Inline collapsible raw terminal preview
+          .when(screenOpen, (el) => el.child(v_flex()
+            .w_full()
+            .rounded(7)
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .child(h_flex().h(22).px(8).items_center().justify_between().border_b(1).border_color(t.border)
+              .child(div().text_size(10).text_color(t.dim).child("终端原屏 · 最近 16 行"))
+              .child(div().id(`msg-screen-close-${msg.id}`).text_size(10).text_color(t.dim).cursor_pointer()
+                .hover((s) => s.text_color(t.foreground))
+                .on_click((_e, cx) => this.toggleScreen(msg, cx))
+                .child("收起")))
+            .child(v_flex().p(7).gap(1).children(this.loadingScreens.has(msg.id)
+              ? [div().text_size(10.5).text_color(t.dim).child("读取屏幕中…")]
+              : (msg.screen || "(无屏幕输出)").split("\n").map((ln) => div()
+                .w_full().min_w(0).truncate().text_size(10.5).line_height("15px").text_color(t.muted).child(ln || " "))))))
+          // Always-visible primary CTA for permission-blocked prompts
+          .when(isPermission, (el) => el.child(h_flex().gap(6).items_center()
+            .when(Boolean(paneId), (b) => b.child(div()
+              .id(`msg-approve-${msg.id}`)
+              .h(24).px(9).rounded(6).flex().items_center().cursor_pointer()
+              .bg(t.blocked).text_size(11).font_medium().text_color("#ffffff")
+              .hover((s) => s.opacity(0.9))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click(() => run("pane.focus", { pane: paneId }))
+              .child("前往审批 ↗")))
+            .when(isAlive, (b) => b.child(floatBtn(`msg-reply-${msg.id}`, "回复", (_e, cx) => this.replyTo(msg, cx))))
+            .when(isAlive || Boolean(msg.screen), (b) => b.child(floatBtn(`msg-screen-${msg.id}`, screenOpen ? "收起原屏" : "原屏", (_e, cx) => this.toggleScreen(msg, cx))))))));
   }
 
   render(t, cx) {
     const bare = props()?.bare === true;
     const dark = luminance(t?.background) < 0.2;
+    const colors = shared("space.colors") ?? {};
     const members = this.collectMembers();
     this.syncEvents(members, cx);
 
@@ -811,23 +965,82 @@ export class DispatchChat {
     for (const m of members) nameCounts.set(m.name, (nameCounts.get(m.name) ?? 0) + 1);
     const dupNames = new Set([...nameCounts.entries()].filter(([, n]) => n > 1).map(([k]) => k));
     const workingMembers = members.filter((m) => m.status === "working");
+    const draftingList = [...this.drafting.values()];
+    const hasBlockedMember = members.some((m) => m.status === "blocked");
+    const hasDoneMember = members.some((m) => m.status === "done");
+    const headerDotColor = hasBlockedMember ? t.blocked : workingMembers.length ? t.working : hasDoneMember ? t.done : t.ansi2;
+
     const mentionCands = this.mentionCandidates();
     if (this.mention && mentionCands.length > 0 && this.mention.index >= mentionCands.length) {
       this.mention.index = 0;
     }
 
     const content = this.input.content();
-    const hasTokens = (content?.tokens?.length ?? 0) > 0;
+    const tokens = content?.tokens ?? [];
+    const targetAddrs = new Set(tokens.map((tk) => tk.token?.id).filter(Boolean));
     const rawVal = (content?.text ?? "").trim();
-    const canSend = (hasTokens || rawVal.startsWith("@")) && rawVal.length > 0;
+    const canSend = (targetAddrs.size > 0 || rawVal.startsWith("@")) && rawVal.length > 0;
 
-    if (this.pendingScrollBottom && this.messages.length > 0) {
-      this.pendingScrollBottom = false;
-      this.scroll.scroll_to_item(this.messages.length - 1);
+    // Build timeline children with 5-min time dividers & consecutive sender grouping
+    const timelineEls = [];
+    let firstPendingIdx = -1;
+    const badgeStats = this.publishBadge(members);
+    const unrepliedPendingCount = badgeStats.count;
+    const unrepliedBlockedCount = badgeStats.blocked;
+    let prev = null;
+    for (let i = 0; i < this.messages.length; i++) {
+      const msg = this.messages[i];
+      const needDivider = !prev || (msg.at - prev.at >= DIVIDER_GAP_MS);
+      if (needDivider) {
+        timelineEls.push(h_flex()
+          .id(`chat-div-${msg.id}`)
+          .w_full()
+          .mt(prev ? 12 : 2)
+          .mb(4)
+          .justify_center()
+          .child(div().px(8).py(1.5).rounded_full().bg(t.foreground + "07")
+            .text_size(10).text_color(t.dim).child(formatDividerTime(msg.at))));
+      }
+      const sameSender = Boolean(
+        !needDivider && prev && prev.role === msg.role
+        && (msg.at - prev.at < GROUP_WINDOW_MS)
+        && (msg.role === "user" || prev.addr === msg.addr),
+      );
+      if (firstPendingIdx === -1 && this.isPendingUnreplied(msg, liveByAddr)) {
+        firstPendingIdx = timelineEls.length;
+      }
+      timelineEls.push(msg.role === "user"
+        ? this.renderUserBubble(t, msg, sameSender, liveByAddr)
+        : this.renderAgentBubble(t, msg, sameSender, dark, liveByAddr, colors));
+      prev = msg;
+    }
+
+    if (this.pendingScrollItem !== null && timelineEls.length > 0) {
+      const idx = this.pendingScrollItem === "bottom"
+        ? timelineEls.length - 1
+        : Math.max(0, Math.min(this.pendingScrollItem, timelineEls.length - 1));
+      this.pendingScrollItem = null;
+      this.scroll.scroll_to_item(idx);
+    }
+    if (this.unreadBelow > 0 && this.isNearBottom()) this.unreadBelow = 0;
+
+    // Combined quiet status strip above composer: drafting summary takes priority over working
+    let typingLabel = "";
+    let typingColor = t.working;
+    if (draftingList.length > 0) {
+      const names = draftingList.slice(0, 2).map((d) => d.name).join("、");
+      const extraWork = workingMembers.length > 0 ? ` · 另有 ${workingMembers.length} 人处理中` : "";
+      typingLabel = `${names} 正在整理汇报…${extraWork}`;
+      typingColor = t.accent;
+    } else if (workingMembers.length > 0) {
+      const names = workingMembers.slice(0, 3).map((m) => m.name).join("、");
+      typingLabel = `${names}${workingMembers.length > 3 ? ` 等 ${workingMembers.length} 人` : ""} 正在处理…`;
+      typingColor = t.working;
     }
 
     return v_flex()
       .id("dispatch-chat")
+      .relative()
       .size_full()
       .min_h(0)
       .overflow_hidden()
@@ -839,7 +1052,7 @@ export class DispatchChat {
         .h(bare ? 32 : 42)
         .flex_none()
         .px(14)
-        .gap(8)
+        .gap(7)
         .items_center()
         .when(bare, (el) => el.text_size(12.5))
         .when(!bare, (el) => el.border_b(1).border_color(t.border))
@@ -848,22 +1061,42 @@ export class DispatchChat {
           .id("chat-members-toggle")
           .h(20)
           .px(6)
-          .gap(3)
-          .rounded(5)
+          .gap(4.5)
+          .rounded(5.5)
           .items_center()
           .cursor_pointer()
           .text_size(11)
           .text_color(this.membersOpen ? t.foreground : t.dim)
           .when(this.membersOpen, (el) => el.bg(t.hover))
           .when(!this.membersOpen, (el) => el.hover((s) => s.bg(t.hover).text_color(t.muted)))
-          .tooltip("展开群成员（点击任意成员直接 @它）")
+          .tooltip("展开群成员（左键 @它 · 右键跳转窗口）")
           .on_click((_e, cx) => { this.membersOpen = !this.membersOpen; cx.notify(); })
+          .when(members.length > 0, (el) => el.child(div().size(5).rounded_full().bg(headerDotColor)))
           .child(`${members.length} 人`)
           .child(svg(C(`chevron-${this.membersOpen ? "down" : "right"}`)).size(10)))
         .child(div().flex_1())
+        .when(unrepliedPendingCount > 0 && firstPendingIdx >= 0, (el) => el.child(h_flex()
+          .id("chat-jump-pending")
+          .h(20)
+          .px(6.5)
+          .gap(4)
+          .rounded_full()
+          .items_center()
+          .cursor_pointer()
+          .bg(unrepliedBlockedCount > 0 ? t.blocked + "1C" : t.done + "1A")
+          .text_size(10.5)
+          .font_medium()
+          .text_color(unrepliedBlockedCount > 0 ? t.blocked : t.done)
+          .hover((s) => s.opacity(0.85))
+          .tooltip("定位到最早一条未回复的汇报")
+          .on_click((_e, cx) => {
+            this.pendingScrollItem = firstPendingIdx;
+            cx.notify();
+          })
+          .child(`待回复 ${unrepliedPendingCount}`)))
         .when(this.messages.length > 0, (el) => el.child(div()
           .id("chat-clear")
-          .px(6)
+          .px(5)
           .py(2)
           .rounded(5)
           .text_size(11)
@@ -874,83 +1107,116 @@ export class DispatchChat {
           .on_click((_e, cx) => {
             this.messages = [];
             this.expandedScreens.clear();
+            this.replyQuote = null;
+            this.unreadBelow = 0;
             this.saveMessages();
+            this.publishBadge(this.collectMembers());
             cx.notify();
           })
           .child("清空"))))
-      // Optional expandable group member drawer
+      // Collapsible member roster drawer
       .when(this.membersOpen, (el) => el.child(h_flex()
         .flex_none()
         .px(12)
-        .pb(8)
-        .pt(2)
+        .pb(9)
+        .pt(3)
         .gap(5)
         .flex_wrap()
         .border_b(1)
         .border_color(t.border)
         .children(members.length
-          ? members.map((m) => this.memberChip(t, m, false, dupNames))
+          ? members.map((m) => this.memberChip(t, m, colors, false, dupNames))
           : [div().text_size(11).text_color(t.dim).child("当前没有在线 Agent 或已钉选终端")])))
-      // 2. Group chat timeline
+      // 2. Scrollable group chat timeline
       .child(v_flex()
         .id("chat-timeline")
         .flex_1()
         .min_h(0)
         .px(12)
-        .pt(8)
-        .pb(6)
+        .pt(6)
+        .pb(10)
         .overflow_y_scrollbar()
         .mode("hover")
         .track_scroll(this.scroll)
-        .when(this.messages.length === 0, (el) => el.child(v_flex()
+        .when(timelineEls.length === 0, (el) => el.child(v_flex()
           .flex_1()
-          .px(12)
-          .py(28)
-          .gap(8)
+          .px(16)
+          .py(32)
+          .gap(9)
           .items_center()
           .justify_center()
-          .child(svg(I("chat")).size(20).text_color(t.dim).opacity(0.55))
-          .child(div().text_size(12.5).text_color(t.muted).child("群里暂时安静"))
-          .child(div().text_size(11).text_color(t.dim).child("Agent 完工或求助时会自动发言，随时可 @点名派活"))
-          .when(members.length > 0, (q) => q.child(h_flex().mt(6).gap(5).flex_wrap().justify_center()
-            .children(members.slice(0, 4).map((m) => this.memberChip(t, m, true, dupNames)))))))
-        .when(this.messages.length > 0, (el) => el.children(
-          this.messages.map((msg) => this.renderMessage(t, msg, dark, liveByAddr)),
-        )))
-      // 3. Quiet "typing..." bar above composer (only while >= 1 agent is working)
-      .when(workingMembers.length > 0, (el) => el.child(h_flex()
+          .child(div().size(38).rounded_full().bg(t.foreground + "08").border_1().border_color(t.border)
+            .flex().items_center().justify_center()
+            .child(svg(I("chat")).size(17).text_color(t.muted)))
+          .child(div().text_size(13).font_medium().text_color(t.foreground).child("群里暂时安静"))
+          .child(v_flex().items_center().gap(2)
+            .child(div().text_size(11).text_color(t.dim).child("Agent 完工或求助并整理好汇报后自动发言"))
+            .child(div().text_size(11).text_color(t.dim).child("点击下方成员或输入 @ 随时派活")))
+          .when(members.length > 0, (q) => q.child(h_flex().mt(6).gap(6).flex_wrap().justify_center()
+            .children(members.slice(0, 6).map((m) => this.memberChip(t, m, colors, true, dupNames)))))))
+        .when(timelineEls.length > 0, (el) => el.children(timelineEls)))
+      // Floating "new messages below" jump pill when scrolled up
+      .when(this.unreadBelow > 0, (el) => el.child(h_flex()
         .flex_none()
-        .h(20)
+        .justify_center()
+        .pb(4)
+        .child(h_flex()
+          .id("chat-scroll-bottom")
+          .h(22)
+          .px(10)
+          .gap(4)
+          .rounded_full()
+          .items_center()
+          .cursor_pointer()
+          .bg(t.popover)
+          .border_1()
+          .border_color(t.accent + "66")
+          .shadow_sm()
+          .text_size(11)
+          .font_medium()
+          .text_color(t.accent)
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            this.unreadBelow = 0;
+            this.pendingScrollItem = "bottom";
+            cx.notify();
+          })
+          .child(`↓ ${this.unreadBelow} 条新汇报`))))
+      // 3. Quiet typing / drafting indicator directly above composer
+      .when(Boolean(typingLabel), (el) => el.child(h_flex()
+        .flex_none()
+        .h(22)
         .px(14)
-        .gap(5)
+        .gap(5.5)
         .items_center()
-        .child(svg(C("spinner")).size(10).flex_none().text_color(t.working).spin(900))
-        .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim)
-          .child(`${workingMembers.slice(0, 3).map((m) => m.name).join("、")}${workingMembers.length > 3 ? ` 等 ${workingMembers.length} 人` : ""} 正在处理…`))))
-      // 4. Inline @ mention autocomplete popover (floats directly above composer)
+        .child(svg(C("spinner")).size(10).flex_none().text_color(typingColor).spin(900))
+        .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(typingLabel))))
+      // 4. Inline @ mention autocomplete popover
       .when(Boolean(this.mention) && mentionCands.length > 0, (el) => el.child(v_flex()
         .id("chat-mention-menu")
         .flex_none()
         .mx(10)
-        .mb(4)
+        .mb(5)
         .p(4)
         .gap(1)
-        .rounded(9)
+        .rounded(10)
         .bg(t.popover)
         .border_1()
         .border_color(t.border)
+        .shadow_sm()
         .children(mentionCands.map((m, idx) => {
           const active = idx === this.mention.index;
           const pic = appIcon(m.program, 13, t) ?? svg(C("terminal")).size(12).flex_none().text_color(t.muted);
+          const spaceFill = markFill(t, colors[m.spaceId]);
           const dotColor = m.status === "blocked" ? t.blocked : m.status === "done" ? t.done : m.status === "working" ? t.working : t.dim;
           const shortId = m.addr.includes("/") ? m.addr.split("/").pop() : m.addr;
           const candName = dupNames.has(m.name) ? `${m.name} (${shortId})` : m.name;
           return h_flex()
             .id(`chat-cand-${m.addr}`)
-            .h(28)
+            .h(30)
             .px(8)
             .gap(7)
-            .rounded(6)
+            .rounded(7)
             .flex_none()
             .items_center()
             .cursor_pointer()
@@ -960,16 +1226,18 @@ export class DispatchChat {
             .on_click((_e, cx) => this.pickMention(m, cx))
             .child(pic)
             .child(div().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(candName))
-            .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(m.spaceName))
+            .child(h_flex().flex_1().min_w(0).gap(4).items_center()
+              .child(div().size(5).rounded(1.5).flex_none().bg(spaceFill))
+              .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(m.spaceName)))
             .when(m.status === "working", (s) => s.child(svg(C("spinner")).size(10).flex_none().text_color(t.working).spin(900)))
             .when(m.status !== "working", (s) => s.child(div().size(5.5).rounded_full().flex_none().bg(dotColor).opacity(m.status === "idle" || !m.status ? 0.5 : 1)));
         }))))
-      // 5. Traditional group chat composer
+      // 5. Unified tactile group-chat composer card
       .child(v_flex()
         .flex_none()
         .px(10)
         .pb(10)
-        .pt(4)
+        .pt(3)
         .gap(4)
         .on_key_down((e, cx) => {
           if (this.mention && mentionCands.length > 0) {
@@ -990,50 +1258,103 @@ export class DispatchChat {
               cx.notify();
               return;
             }
+          } else if (e.key === "escape" && this.replyQuote) {
+            this.replyQuote = null;
+            cx.stop_propagation();
+            cx.notify();
           }
         })
         .when(Boolean(this.sendHint), (el) => el.child(div().px(4).text_size(10.5).text_color(t.blocked).child(this.sendHint)))
-        .child(h_flex()
+        .child(v_flex()
           .w_full()
-          .px(8)
-          .py(6)
-          .gap(6)
-          .rounded(10)
+          .rounded(12)
           .border_1()
-          .bg(dark ? t.surface : t.background)
+          .bg(dark ? t.surface : t.raised)
           .border_color(this.inputFocused ? t.accent : t.input)
-          .items_end()
-          .child(Textarea.new(this.input)
-            .flex_1()
-            .min_w(0)
-            .text_size(12.5)
-            .text_color(t.foreground)
-            .token((ctx) => h_flex()
-              .px(5)
-              .py(1)
-              .rounded(5)
-              .bg(t.accent + "22")
-              .text_color(t.accent)
+          .shadow_xs()
+          .overflow_hidden()
+          // Quoted reply context strip (shown when replying to a specific bubble)
+          .when(Boolean(this.replyQuote), (el) => el.child(h_flex()
+            .px(9)
+            .py(5)
+            .gap(6)
+            .items_center()
+            .bg(t.foreground + "05")
+            .border_b(1)
+            .border_color(t.border)
+            .child(div().w(2).h(12).rounded_full().flex_none().bg(t.accent))
+            .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted)
+              .child(`回复 ${this.replyQuote.name}：${this.replyQuote.text}`))
+            .child(div()
+              .id("chat-quote-clear")
+              .size(16)
+              .rounded(4)
+              .flex()
+              .items_center()
+              .justify_center()
+              .text_color(t.dim)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => { this.replyQuote = null; cx.notify(); })
+              .child(svg(I("x")).size(9)))))
+          // Auto-growing native Textarea with atomic @Agent InlineTokens
+          .child(div().w_full().px(10).pt(7).pb(4)
+            .child(Textarea.new(this.input)
+              .w_full()
+              .min_w(0)
+              .text_size(12.5)
+              .text_color(t.foreground)
+              .token((ctx) => h_flex()
+                .px(5)
+                .py(0.5)
+                .rounded(5)
+                .bg(t.accent + "20")
+                .text_color(t.accent)
+                .text_size(11.5)
+                .font_medium()
+                .child(ctx.token.label ?? ctx.token.text))))
+          // Compact bottom toolbar: @ trigger + quiet whisper + Send button
+          .child(h_flex().h(30).px(7).pb(5).items_center().justify_between().gap(6)
+            .child(h_flex().gap(6).items_center().min_w(0)
+              .child(div()
+                .id("chat-at-trigger")
+                .h(22)
+                .px(6)
+                .rounded(6)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(12)
+                .font_medium()
+                .text_color(this.mention ? t.accent : t.muted)
+                .when(Boolean(this.mention), (el) => el.bg(t.accent + "1A"))
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .cursor_pointer()
+                .tooltip("点名成员 (@)")
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => this.triggerAtPicker(cx))
+                .child("@"))
+              .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim)
+                .child(targetAddrs.size > 1
+                  ? `并行发给 ${targetAddrs.size} 位成员`
+                  : (this.inputFocused ? "Enter 发送 · ⇧↵ 换行" : ""))))
+            .child(div()
+              .id("chat-send-btn")
+              .flex_none()
+              .h(23)
+              .px(10)
+              .rounded(7)
+              .flex()
+              .items_center()
+              .justify_center()
               .text_size(11.5)
               .font_medium()
-              .child(ctx.token.label ?? ctx.token.text)))
-          .child(div()
-            .id("chat-send-btn")
-            .flex_none()
-            .h(24)
-            .px(9)
-            .rounded(6)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(11.5)
-            .font_medium()
-            .cursor_pointer()
-            .when(canSend, (b) => b.bg(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.88)))
-            .when(!canSend, (b) => b.bg(t.hover).text_color(t.dim))
-            .tooltip("发送 (Enter)")
-            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-            .on_click((_e, cx) => this.send(cx))
-            .child("发送"))));
+              .cursor_pointer()
+              .when(canSend, (b) => b.bg(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.88)))
+              .when(!canSend, (b) => b.bg(t.hover).text_color(t.dim))
+              .tooltip("发送 (Enter)")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => this.send(cx))
+              .child("发送")))));
   }
 }

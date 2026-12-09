@@ -59,6 +59,13 @@ export class AnytimeTabs {
     this.shown = [];
     this.widths = new Map();
     this.edges = { left: [], right: [] };
+    if (!checking()) {
+      const root = layout();
+      const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
+      if (shownPanel(panel, body) !== "chat" && shared("chat.badge") !== null) {
+        setShared("chat.badge", null);
+      }
+    }
   }
 
   measure(cx) {
@@ -313,10 +320,15 @@ export class AnytimeTabs {
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     this.syncPanel(space, panel, body, enabled, cx);
 
-    // Live pending count for the Chat button badge (blocked + unread done)
+    // Summary-gated notification badge from Chat once mounted; falls back to live pending count before first open
+    const chatBadge = shared("chat.badge");
     const agList = agents();
-    const blockedCount = agList.filter((a) => a.status === "blocked").length;
-    const pendingCount = agList.filter((a) => a.status === "blocked" || a.status === "done").length;
+    const pendingCount = typeof chatBadge?.count === "number"
+      ? chatBadge.count
+      : agList.filter((a) => a.status === "blocked" || a.status === "done").length;
+    const blockedCount = typeof chatBadge?.blocked === "number"
+      ? chatBadge.blocked
+      : agList.filter((a) => a.status === "blocked").length;
 
     const panelButton = (id, lbl, iconPath, badge = 0, urgent = false) => {
       const on = panel && !panel.hidden && body?.active === id;

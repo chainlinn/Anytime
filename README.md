@@ -45,8 +45,8 @@ git status && git diff
   - **Headless Status Summarizer (`summarize.py`)**: executes strictly outside `herdr-core` (zero `hc ls` pollution), reads `~/.pi/agent/models.json`, defaults to `cpa/deepseek-flash` with automatic fallback to `cpa/gpt-6.2-sol`, ANSI cleaning + content-hash caching, and a top Spaces Settings menu (`sliders`) for switching models on the fly.
 - **Central Dispatch Group Chat (`Chat` drawer beside `Files` & `Changes`)**
   - Traditional group-chat workspace panel (`368px` default, stays open globally across Space switches) paired with `Chat | Files | Changes` in the top-right tab bar.
-  - Event-driven timeline (only `done` / `blocked` reports and user `@Agent` dispatches; idle members stay quietly in the member drawer; `working` agents appear in the `"正在处理…"` strip above the composer).
-  - Native GPUI `Textarea` with atomic `@Agent` `InlineToken` chips, `@` fuzzy autocomplete (with duplicate-name disambiguation), multi-`@` parallel `hc send` dispatch with delivery receipts, inline 16-line `原屏` preview, and 1-click `前往审批 ↗` on permission prompts.
+  - **Summary-first notifications (zero loading bubbles):** `done` / `blocked` agents quietly hold in the bottom `"正在整理汇报…"` indicator until `hc read` + headless `summarize.py` finishes (even in the background while the Chat drawer is closed), then publish one complete bubble and update the `Chat` tab badge simultaneously.
+  - **Polished group-chat UX:** 5-minute time dividers, 3-minute consecutive message grouping, circular avatars with live status pips & Space color marks, zero-layout-shift Slack-style floating hover toolbar (`回复` / `原屏` / `窗口 ↗`), quoted-reply context, `待回复 N` quick-jump & `↓ N 条新汇报` scroll pill, high-contrast `t.solid` user bubbles, native GPUI `Textarea` with atomic `@Agent` `InlineToken` chips & `@` trigger button, multi-`@` parallel `hc send` dispatch with delivery receipts, and 1-click `前往审批 ↗` on permission prompts.
 - **Companion Light Theme (`themes/coastal-linen.json`)**
   - Warm linen light palette tuned for long terminal & coding sessions (optional; `anytime.json` leaves root `theme` unset so it adapts to any light or dark theme).
 
