@@ -1,6 +1,6 @@
 # Anytime
 
-A custom **Herdr** (`0.1.21+`) workspace layout, sidebar mod, and companion theme for fast multi-machine navigation and central AI agent dispatch.
+A custom **Herdr** (`0.1.21+`) workspace layout, sidebar mod, and default paired themes for fast multi-machine navigation and central AI agent dispatch.
 
 ![Anytime](preview.png)
 
@@ -14,7 +14,7 @@ Point any coding agent in Herdr at this repository:
 Read ~/.config/herdr-app/AGENTS.md, then add this layout from https://github.com/chainlinn/Anytime
 ```
 
-The repository ships a complete Herdr 6-section [`RECIPE.md`](RECIPE.md) and [`preview.png`](preview.png) so an agent can audit permissions, install `layouts/anytime.json` + `mods/anytime/` (and optionally `themes/coastal-linen.json`), verify with `herdr-app check`, or adapt the build to your setup automatically.
+The repository ships a complete Herdr 6-section [`RECIPE.md`](RECIPE.md) and [`preview.png`](preview.png) so an agent can audit permissions, install `layouts/anytime.json` + `mods/anytime/` + `themes/*.json`, verify with `herdr-app check`, or adapt the build to your setup automatically.
 
 ### Option 2: Install Script
 
@@ -22,7 +22,7 @@ The repository ships a complete Herdr 6-section [`RECIPE.md`](RECIPE.md) and [`p
 ./install.sh
 ```
 
-`install.sh` backs up any existing `anytime` assets to `~/.config/herdr-app/backups/`, installs `layouts/anytime.json`, `mods/anytime/`, and `themes/coastal-linen.json`, and runs `herdr-app check`. Then switch to **`Anytime`** in Herdr (`⇧⌘L` / Command Palette / Settings → Layout).
+`install.sh` backs up any existing `anytime` assets to `~/.config/herdr-app/backups/`, installs `layouts/anytime.json`, `mods/anytime/`, and `themes/*.json`, and runs `herdr-app check`. Then switch to **`Anytime`** in Herdr (`⇧⌘L` / Command Palette / Settings → Layout).
 
 To sync live edits made in `~/.config/herdr-app/` back into this repo:
 
@@ -49,8 +49,8 @@ git status && git diff
   - **Summary-first notifications & conservative `action` / `fyi` classification:** `done` / `blocked` agents hold quietly in `"正在整理汇报…"` until `hc read` + headless `summarize.py` finishes (even in the background while closed), conservatively classifying clean wrap-ups without follow-up as silent `通知` (`fyi`, no badge noise) while defaulting everything blocked, uncertain, or questioning to highlighted `待处理` (`action`).
   - **Clean browsing vs. resolution state machine:** Opening `原屏` or jumping via `窗口 ↗` never falsely clears a pending item; `@Agent` replies resolve immediately (0ms optimistic update with failure rollback, showing `⟳ 执行中` while running) and sync `done` resolutions back to the left sidebar (`chat.ack`); every Agent bubble also has a direct reversible `✓` checkmark pill (plus 1-click `通知 → 待处理` promotion).
   - **Polished group-chat UX:** 5-minute time dividers, 3-minute consecutive message grouping, circular avatars with live status pips & Space color marks, zero-layout-shift Slack-style floating hover toolbar (`回复` / `原屏` / `窗口 ↗`), quoted-reply context, `待回复 N` quick-jump & `↓ N 条新汇报` scroll pill, high-contrast `t.solid` user bubbles, native GPUI `Textarea` with atomic `@Agent` `InlineToken` chips & `@` trigger button, multi-`@` parallel `hc send` dispatch with delivery receipts, and 1-click `前往审批 ↗` on permission prompts.
-- **Companion Light Theme (`themes/coastal-linen.json`)**
-  - Warm linen light palette tuned for long terminal & coding sessions (optional; `anytime.json` leaves root `theme` unset so it adapts to any light or dark theme).
+- **Default Paired Themes (`themes/obsidian.json` & `themes/coastal-linen.json`)**
+  - Out-of-the-box `"theme": { "light": "coastal-linen", "dark": "obsidian" }` in `layouts/anytime.json` (still overridable via Settings → Theme): **`obsidian`** delivers a restrained matte-obsidian dark surface ladder (`#090a0d` chrome / `#111317` sheet / `#151820` velvet focus card) with glare-free `#dce0e6` text and equal-luminance mineral status hues; **`coastal-linen`** pairs a warm paper light palette for daytime sessions.
 
 ## Repository Structure
 
@@ -75,7 +75,8 @@ Anytime/
 │       ├── summarize.py        # Headless Python 3 summarizer (card & chat modes, outside hc)
 │       └── icons/              # Custom SVG icons
 ├── themes/
-│   └── coastal-linen.json      # Optional companion light theme
+│   ├── obsidian.json           # Default dark theme (restrained matte obsidian)
+│   └── coastal-linen.json      # Default light theme (warm linen paper)
 ├── settings.example.json       # Optional terminal & layout option reference
 └── install.sh                  # Install to / collect from ~/.config/herdr-app
 ```

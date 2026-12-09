@@ -229,6 +229,10 @@
     }
   },
   "toast": "anytime",
+  "theme": {
+    "light": "coastal-linen",
+    "dark": "obsidian"
+  },
   "preview": "mods/anytime/preview.svg",
   "titlebar": "none",
   "traffic_lights": [

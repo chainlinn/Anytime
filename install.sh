@@ -9,7 +9,7 @@ usage() {
 Usage: ./install.sh [--collect]
 
   (default)    Backup existing anytime assets in ~/.config/herdr-app, install
-               layouts/anytime.json, mods/anytime/, and themes/coastal-linen.json,
+               layouts/anytime.json, mods/anytime/, and themes/*.json,
                then run `herdr-app check` if available.
   --collect    Pull live edits from ~/.config/herdr-app back into this repository
                (excluding generated gpui-kit.d.ts and runtime files).
@@ -42,10 +42,15 @@ collect_from_herdr() {
     echo "Warning: $HERDR_HOME/mods/anytime not found" >&2
   fi
 
-  if [[ -f "$HERDR_HOME/themes/coastal-linen.json" ]]; then
-    cp "$HERDR_HOME/themes/coastal-linen.json" "$REPO_DIR/themes/coastal-linen.json"
-    chmod 644 "$REPO_DIR/themes/coastal-linen.json"
-  fi
+  for repo_theme in "$REPO_DIR"/themes/*.json; do
+    [[ -f "$repo_theme" ]] || continue
+    local tname
+    tname="$(basename "$repo_theme")"
+    if [[ -f "$HERDR_HOME/themes/$tname" ]]; then
+      cp "$HERDR_HOME/themes/$tname" "$repo_theme"
+      chmod 644 "$repo_theme"
+    fi
+  done
 
   echo "Done. Review changes with: git status && git diff"
 }
@@ -69,7 +74,10 @@ install_to_herdr() {
 
   backup_if_exists "layouts/anytime.json"
   backup_if_exists "mods/anytime"
-  backup_if_exists "themes/coastal-linen.json"
+  for repo_theme in "$REPO_DIR"/themes/*.json; do
+    [[ -f "$repo_theme" ]] || continue
+    backup_if_exists "themes/$(basename "$repo_theme")"
+  done
   if [[ "$backed_up" -eq 1 ]]; then
     echo "Backed up previous anytime assets to: $backup_dir"
   fi
@@ -85,7 +93,13 @@ install_to_herdr() {
     "$REPO_DIR/mods/anytime/" "$HERDR_HOME/mods/anytime/"
   [[ -f "$HERDR_HOME/mods/anytime/summarize.py" ]] && chmod 755 "$HERDR_HOME/mods/anytime/summarize.py"
   [[ -f "$HERDR_HOME/mods/anytime/relay-ssh.sh" ]] && chmod 755 "$HERDR_HOME/mods/anytime/relay-ssh.sh"
-  cp "$REPO_DIR/themes/coastal-linen.json" "$HERDR_HOME/themes/coastal-linen.json"
+  for repo_theme in "$REPO_DIR"/themes/*.json; do
+    [[ -f "$repo_theme" ]] || continue
+    local tname
+    tname="$(basename "$repo_theme")"
+    cp "$repo_theme" "$HERDR_HOME/themes/$tname"
+    chmod 644 "$HERDR_HOME/themes/$tname"
+  done
 
   if command -v herdr-app >/dev/null 2>&1; then
     echo "Running herdr-app check on $HERDR_HOME/mods/anytime ..."
