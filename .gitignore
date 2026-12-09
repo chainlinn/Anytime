@@ -1,0 +1,18 @@
+# macOS & OS artifacts
+.DS_Store
+._*
+
+# Herdr runtime & generated files
+**/gpui-kit.d.ts
+**/herdr.d.ts
+*.error
+.state/
+backups/
+data/
+telemetry/
+*.sock
+
+# Python bytecode
+**/__pycache__/
+*.pyc
+*.pyo

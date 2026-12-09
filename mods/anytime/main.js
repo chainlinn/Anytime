@@ -1,0 +1,251 @@
+import { View, div, image, svg } from "gpui-kit";
+import { h_flex, v_flex, ScrollHandle } from "gpui-base";
+import { agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
+import { AgentList, groupedBySpace } from "./agents.js";
+import { SidebarMenu, formatShortcut, icon } from "./menus.js";
+import { SpaceList, SpacesSettingsMenu, renderMachineMenu, renderSubMenu } from "./spaces.js";
+import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
+
+export default class SheetSide extends View {
+  init(_props, cx) {
+    const options = props();
+    if (options?.machineMenu) { this.machineMenuData = options.machineMenu; return; }
+    if (options?.subMenu) { this.subMenuData = options.subMenu; return; }
+    if (options?.spacesSettings) { this.spacesSettings = new SpacesSettingsMenu(options.overlay, cx); return; }
+    if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
+    this.part = options?.part ?? "spaces";
+    this.mounted = false;
+    this.lastNarrow = null;
+    const persist = !checking();
+    if (this.part === "spaces") {
+      this.spaces = new SpaceList(cx, persist);
+      this.scroll = ScrollHandle.new();
+    } else if (this.part === "agents") {
+      this.agents = new AgentList(cx, persist);
+    }
+  }
+
+  button(t, id, glyph, label, action) {
+    return h_flex().id(id).size(24).flex_none().items_center().justify_center().rounded(6)
+      .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(label)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(icon(glyph, 14));
+  }
+
+  search(t, mac, width) {
+    const hint = formatShortcut(keys().find(k => k.section === "global" && k.action === "app.palette")?.keys, mac);
+    return h_flex().id("sheet-search").h(28).flex_1().min_w(0).items_center().px(9).gap(8).rounded(7)
+      .bg(t.hover).text_color(t.dim).hover(s => s.bg(t.selected).text_color(t.foreground)).cursor_pointer()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(() => run("app.palette"))
+      .child(image("frame/welcome/herdr.png").size(16).rounded(4).flex_none())
+      .child(div().flex_1().min_w(0).truncate().text_size(12.5).child("Search or run"))
+      .when(Boolean(hint) && width >= 210, el => el.child(div().flex_none().text_size(11).child(hint)));
+  }
+
+  top(t, narrow, mac, width) {
+    const label = narrow ? "Expand sidebar" : sidebarMode() === "hide" ? "Hide sidebar" : "Fold sidebar";
+    const toggle = this.button(t, "sheet-sidebar-toggle", "sidebar", label,
+      toggleSidebar);
+    const hasLights = mac && !window()?.fullscreen;
+    if (narrow) {
+      // The bottom expand button stays clear of the native title bar at any zoom.
+      const rail = h_flex().size_full().justify_center();
+      return hasLights && window()?.titlebar === "none" ? rail : rail.pt(11).items_center().child(toggle);
+    }
+
+    // The window buttons take this row's left side, so the search field sits under them.
+    // pt(11): the row's middle meets the tab labels' (46 - 35/2), one line across the top.
+    if (hasLights) return h_flex().size_full().pt(11).pr(8).items_center().justify_end().child(toggle);
+    return h_flex().size_full().pt(11).pl(10).pr(8).gap(3).items_center().child(this.search(t, mac, width)).child(toggle);
+  }
+
+  agentsTitle(t) {
+    const list = agents();
+    const needs = groupedBySpace() ? list.filter(a => a.status === "blocked").length : 0;
+    return h_flex().gap(6).items_center().child("Agents")
+      .when(list.length > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(list.length))))
+      .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`${needs} ${needs === 1 ? "needs" : "need"} you`)));
+  }
+
+  heading(t, title) {
+    return h_flex().h(28).flex_none().px(6).items_center().justify_between()
+      .text_size(11.5).font_medium().text_color(t.dim).child(title);
+  }
+
+  footer(t, narrow) {
+    const machine = spaces().find(s => s.active)?.machine ?? null;
+    const label = machine ?? "This computer";
+    const openMachines = () => openOverlay({ mod: "anytime", kind: "popup", width: 220, height: 320,
+      props: { menu: "machines" } });
+    const { app, mode } = updates();
+    const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
+      .relative().when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
+    if (narrow) return h_flex().size_full().items_center().justify_center()
+      .child(this.button(t, "sheet-machines", machine ? "server" : "monitor", label, openMachines).w(22))
+      .child(settings.w(22));
+
+    // A hairline like the one over Agents: a long list ends here instead of running into the footer.
+    return h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border)
+      .child(h_flex().id("sheet-machines").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
+        .text_size(12.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
+        .child(icon(machine ? "server" : "monitor", 15))
+        .child(div().min_w(0).truncate().child(label)).child(icon("chevron-down", 13)))
+      .child(settings);
+  }
+
+  revealSpace() {
+    if (this.spaces.activeAt >= 0) this.scroll.scroll_to_item(this.spaces.activeAt);
+  }
+
+  cancelSpaceDrag(cx) {
+    if (this.spaces.pressed === null) return;
+    this.spaces.pressed = this.spaces.over = null;
+    this.spaces.dragging = false;
+    cx.notify();
+  }
+
+  filterBar(t, counts) {
+    const mode = this.spaces.filterMode;
+    const pill = (id, label, dotColor, count, urgent = false) => {
+      const on = mode === id;
+      return h_flex()
+        .id(`sheet-filter-${id}`)
+        .h(20)
+        .px(7)
+        .gap(4.5)
+        .rounded(5.5)
+        .flex_none()
+        .items_center()
+        .cursor_pointer()
+        .text_size(11)
+        .when(on, (el) => el.bg(t.foreground + "14").text_color(t.foreground).font_medium())
+        .when(!on, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.muted)))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => this.spaces.setFilterMode(id, cx))
+        .when(Boolean(dotColor), (el) => el.child(div().size(5.5).rounded_full().bg(dotColor)))
+        .child(label)
+        .when(count > 0, (el) => el.child(
+          div().text_size(10)
+            .when(urgent, (d) => d.font_semibold())
+            .text_color(urgent ? t.blocked : (on ? t.muted : t.dim))
+            .child(String(count)),
+        ));
+    };
+    const hasBlocked = (counts.pendingBlocked ?? 0) > 0;
+    return h_flex()
+      .flex_none()
+      .px(6)
+      .pb(5)
+      .gap(3)
+      .items_center()
+      .child(pill("all", "全部", null, 0))
+      .child(pill("pending", "待处理", hasBlocked ? t.blocked : t.done, counts.pending ?? 0, hasBlocked))
+      .child(pill("working", "执行中", t.working, counts.working ?? 0));
+  }
+
+  spaceList(t, narrow, mac, width) {
+    const searchRow = mac && !narrow && !window()?.fullscreen;
+    const allSpaces = spaces();
+    const { snap, attention, rows: spaceRows } = this.spaces.build(t, narrow, allSpaces, width);
+    const focusKey = snap.focusKey;
+    if (focusKey !== this.revealed || this.narrow !== narrow || this.spaces.pendingLocateScroll) {
+      this.revealed = focusKey;
+      this.narrow = narrow;
+      const forceLocate = this.spaces.pendingLocateScroll;
+      this.spaces.pendingLocateScroll = false;
+      if (forceLocate || this.spaces.filterMode === "all") this.revealSpace();
+    }
+
+    const actions = h_flex().flex_none().gap(2).items_center()
+      .when(!narrow, (el) => el.child(
+        h_flex().id("sheet-locate-active").size(24).flex_none().items_center().justify_center().rounded(6)
+          .text_color(this.spaces.locateFlashTab ? t.accent : t.dim)
+          .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+          .tooltip("Locate current window")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => this.spaces.locateActive(cx))
+          .child(svg("mods/anytime/icons/crosshair.svg").size(13.5).flex_none()),
+      ))
+      .when(!narrow && this.spaces.filterMode === "all", (el) => el.child(
+        this.button(
+          t,
+          "sheet-tree-expand-all",
+          "layers",
+          this.spaces.expandAll ? "Focus mode (auto-fold inactive spaces)" : "Expand all spaces",
+          (_e, cx) => this.spaces.toggleExpandAll(cx),
+        ).when(this.spaces.expandAll, (b) => b.bg(t.hover).text_color(t.foreground)),
+      ))
+      .when(!narrow, (el) => el.child(
+        h_flex().id("sheet-spaces-settings").size(24).flex_none().items_center().justify_center().rounded(6)
+          .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+          .tooltip("Spaces & summary settings")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click(() => openOverlay({ mod: "anytime", kind: "popup", width: 256, height: 264, props: { spacesSettings: true } }))
+          .child(svg("mods/anytime/icons/sliders.svg").size(13.5).flex_none()),
+      ))
+      .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new")));
+
+    return v_flex().size_full().min_h(0).text_size(12.5)
+      .on_window_mouse_move((e, cx) => {
+        if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
+      })
+      .when(searchRow, el => el.child(h_flex().flex_none().px(6).child(this.search(t, mac, width))))
+      .child(this.heading(t, narrow ? "" : "Spaces").mt(2).mx(narrow ? 0 : 6)
+        .when(narrow, el => el.justify_center().px(0))
+        .child(actions))
+      .when(!narrow, el => el.child(this.filterBar(t, snap.counts)))
+      .when(Boolean(attention), el => el.child(attention))
+      .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 6)
+        .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
+        .on_size_change((_size, cx) => {
+          // Gate reveal strictly to initial mount or rail/expanded transitions so dynamic
+          // Attention strip height changes never hijack the user's scroll position.
+          if (this.mounted && this.lastNarrow === narrow) return;
+          this.mounted = true;
+          this.lastNarrow = narrow;
+          if (this.spaces.activeAt < 0 || this.spaces.filterMode !== "all") return;
+          this.revealSpace();
+          cx.notify();
+        })
+        .on_mouse_up("left", (_e, cx) => this.cancelSpaceDrag(cx))
+        .children(spaceRows))
+      .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
+        .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).cursor_pointer().tooltip("Expand sidebar")
+          .on_click(toggleSidebar).child("»"))));
+  }
+
+  agentList(t, narrow) {
+    const grouped = groupedBySpace();
+    const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
+      `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
+      () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
+    return v_flex().size_full().min_h(0).text_size(13)
+      .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t)).mx(8).mt(6).child(sort)))
+      .when(!narrow && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
+        .tooltip("Older versions and agents inside tmux may not report it.")
+        .child("Agents show up here once they report their status.")))
+      .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
+        .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow)))
+      .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
+        .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
+          .on_click(toggleSidebar).child("»"))));
+  }
+
+  render() {
+    const t = theme();
+    if (this.machineMenuData) return renderMachineMenu(t, this.machineMenuData, props().overlay);
+    if (this.subMenuData) return renderSubMenu(t, this.subMenuData, props().overlay);
+    if (this.spacesSettings) return this.spacesSettings.render(t);
+    if (this.menu) return this.menu.render(t);
+    const root = layout();
+    const node = findNode(root, SIDEBAR.id);
+    const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
+    const narrow = !expanded(width);
+    if (this.part === "top") rememberWidth(root, node);
+    switch (this.part) {
+      case "top": return this.top(t, narrow, window()?.platform === "macos", width);
+      case "foot": return this.footer(t, narrow);
+      case "agents": return this.agents ? this.agentList(t, narrow) : div().size_full();
+      default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
+    }
+  }
+}

@@ -1,0 +1,3463 @@
+// Anytime — Unified Focus-Context Tree & Central Dispatch sidebar for Herdr 0.1.21:
+// - 3-layer compressed tree (Machine -> Space -> Window/Tab, with on-demand L3 Panes & Sub-agents)
+// - Layer-by-layer Focus Trail illumination + bottom-up Status Bubbling (including panless sub-agents)
+// - Adaptive Attention/Pinned strip (hard-capped 3 rows) + 1-click Active Agents patrol filter
+// - Lightweight hc file read RPC latency (30s interval, -15ms calibration, >20ms deviation retry)
+
+import { div, svg } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import {
+  agents, terminals, spaces, machines, panes, focused, run,
+  openOverlay, closeOverlay, exec, hc, notify, shared, setShared,
+  setAgentOrder, watchFolder, window, checking, layoutOptions, appHome,
+  home, readTextFile,
+} from "herdr";
+import {
+  rank, urgency, clean, age, appIcon, mark,
+  helperChoices, saveHelperChoices,
+} from "./agents.js";
+
+const MOD = "anytime";
+const I = (name) => `mods/${MOD}/icons/${name}.svg`;
+const C = (name) => `mods/workspace-chrome/${name}.svg`;
+
+export function place(s, ps) {
+  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
+  return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+}
+
+function spaceLocations(sp, ps) {
+  const spaceByTab = new Map();
+  const cwdBySpace = new Map();
+  for (const s of sp) for (const tab of s.tabs ?? []) spaceByTab.set(tab.id, s.id);
+  for (const pane of ps) {
+    const id = spaceByTab.get(pane.tab);
+    if (id && pane.cwd && !cwdBySpace.has(id)) cwdBySpace.set(id, pane.cwd);
+  }
+  const locations = sp.map((s) => {
+    const machine = s.machine ?? null;
+    const cwd = cwdBySpace.get(s.id) ?? s.folder;
+    return { machine, cwd, key: JSON.stringify([machine, cwd]) };
+  });
+  return { spaceByTab, locations };
+}
+
+const RAIL_CELL = 32;
+const SIDE_MIN = 48;
+const ATTENTION_CAP = 3;
+const railCell = (el) => h_flex().flex_none().justify_center().child(el);
+const base = (path) => (path ?? "").replace(/\/+$/, "").split("/").pop() || "";
+const repoName = (common) => {
+  if (common.endsWith("/.git")) return base(common.slice(0, -5));
+  const own = base(common);
+  return own === ".bare" ? base(common.slice(0, -own.length - 1)) : own.replace(/\.git$/, "");
+};
+const FALLBACK = 60000;
+const AT_ONCE = 6;
+
+async function both(a, b) {
+  const done = await Promise.allSettled([a, b]);
+  const failed = done.find((d) => d.status === "rejected");
+  if (failed) throw failed.reason;
+  return done.map((d) => d.value);
+}
+
+export const PALETTE = [
+  ["ansi6", "Cyan"], ["ansi3", "Yellow"], ["ansi4", "Blue"],
+  ["ansi5", "Magenta"], ["ansi2", "Green"], ["ansi1", "Red"],
+];
+export const DEFAULT_COLOR = PALETTE[0][0];
+
+const TONE_DEFS = [
+  { id: "silver", label: "Silver", key: "muted", fallback: "#90869f" },
+  { id: "blue", label: "Blue", key: "ansi4", fallback: "#7f95dc" },
+  { id: "teal", label: "Teal", key: "ansi6", fallback: "#7fb8c4" },
+  { id: "indigo", label: "Indigo", key: "ansi5", fallback: "#b98ae0" },
+  { id: "amber", label: "Amber", key: "ansi3", fallback: "#dcae76" },
+  { id: "green", label: "Green", key: "ansi2", fallback: "#83bb8d" },
+  { id: "rose", label: "Rose", key: "ansi1", fallback: "#e07396" },
+];
+const TONE_DEF_MAP = Object.fromEntries(TONE_DEFS.map((x) => [x.id, x]));
+const toneHex = (id, t) => {
+  const def = TONE_DEF_MAP[id] ?? TONE_DEF_MAP.blue;
+  return t?.[def.key] ?? def.fallback;
+};
+const DEVICE_TONE_ORDER = ["blue", "amber", "teal", "indigo", "green", "rose"];
+
+const DEVICE_KINDS = [
+  { id: "local", label: "LOCAL", tag: "LOCAL" },
+  { id: "lan", label: "LAN", tag: "LAN" },
+  { id: "vlan", label: "VLAN", tag: "VLAN" },
+  { id: "vps", label: "VPS", tag: "VPS" },
+];
+const DEVICE_KIND_IDS = new Set(DEVICE_KINDS.map((k) => k.id));
+const DEVICE_TAG = Object.fromEntries(DEVICE_KINDS.map((k) => [k.id, k.tag]));
+
+function cleanEndpoint(target) {
+  if (!target) return "";
+  return target.replace(/^ssh:\/\//i, "").replace(/^[^@]+@/, "");
+}
+
+function cleanHost(target, host) {
+  const raw = cleanEndpoint(target || "").split(":")[0].replace(/^\[|\]$/g, "").toLowerCase();
+  return raw || (host ?? "").toLowerCase();
+}
+
+function isPrivateLanHost(addr) {
+  if (!addr) return false;
+  if (/^(192\.168\.|10\.|169\.254\.|127\.)/.test(addr)) return true;
+  const m172 = /^172\.(\d+)\./.exec(addr);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  return /\.(local|lan|home|internal)$/.test(addr);
+}
+
+function isVlanHost(addr, name, machine) {
+  if (machine?.via) return true;
+  if (addr) {
+    const m100 = /^100\.(\d+)\./.exec(addr);
+    if (m100 && Number(m100[1]) >= 64 && Number(m100[1]) <= 127) return true;
+    if (/\.(ts\.net|zt)$/.test(addr)) return true;
+  }
+  const text = [name, machine?.host, machine?.target].filter(Boolean).join(" ").toLowerCase();
+  return /\b(tailscale|zerotier|wireguard|headscale|vlan|vpn|mesh)\b/.test(text);
+}
+
+function inferKind(name, machine) {
+  if (!name) return "local";
+  const addr = cleanHost(machine?.target, machine?.host);
+  if (isPrivateLanHost(addr) || isPrivateLanHost((machine?.host ?? "").toLowerCase())) return "lan";
+  if (isVlanHost(addr, name, machine)) return "vlan";
+  return "vps";
+}
+
+function preferredTone(kind) {
+  if (kind === "local") return "blue";
+  if (kind === "lan") return "teal";
+  if (kind === "vlan") return "indigo";
+  return "amber";
+}
+
+function formatLatency(ms) {
+  if (ms < 1) return "<1ms";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.round(ms)}ms`;
+}
+
+function latencyKey({ name, id, target, via, session }) {
+  return JSON.stringify([name, id, target, via, session]);
+}
+
+const LATENCY_PROBE_PATH = ".herdr-rtt-probe-nonexistent";
+const LATENCY_POLL_MS = 30000;
+const LATENCY_WINDOW = 3;
+const LATENCY_TIMEOUT_MS = 3000;
+const LATENCY_OFFSET_MS = -15; // Macro calibration offset (compensates local hc spawn + GPUI frame wakeup)
+const LATENCY_DEV_THRESHOLD_MS = 20; // Invalidate sample and retry immediately when |sample - avg| > 20ms
+
+function averageLatency(samples) {
+  if (!samples.length) return null;
+  return samples.reduce((sum, n) => sum + n, 0) / samples.length;
+}
+
+function calibrateLatency(ms) {
+  return Math.max(0.5, ms + LATENCY_OFFSET_MS);
+}
+
+function isNotFoundProbe(result) {
+  if (result.code === 0) return true;
+  if (result.code !== 3) return false;
+  try {
+    const body = JSON.parse(result.stdout || result.stderr || "{}");
+    return body?.error?.kind === "not_found";
+  } catch {
+    return /"kind"\s*:\s*"not_found"/.test(result.stdout || result.stderr || "");
+  }
+}
+
+async function measureCoreRpc(name, cx) {
+  const start = Date.now();
+  let timer = null;
+  // Probe a fixed nonexistent file over Core's existing link: pure RPC with no remote
+  // shell/process spawn and no new SSH connection (avoids OpenSSH PerSourcePenalties).
+  const req = hc(["file", "read", "--on", name, "--json", LATENCY_PROBE_PATH]);
+  try {
+    const result = cx?.timer
+      ? await Promise.race([
+          req,
+          new Promise((resolve) => { timer = cx.timer.after(LATENCY_TIMEOUT_MS, () => resolve(null)); }),
+        ])
+      : await req;
+    timer?.cancel?.();
+    if (!result) return { ms: null, pending: req };
+    const ms = Date.now() - start;
+    if (isNotFoundProbe(result) && ms >= 0) return { ms, pending: null };
+  } catch {
+    timer?.cancel?.();
+  }
+  return { ms: null, pending: null };
+}
+
+function foldKey(m) {
+  return m ?? "__local__";
+}
+
+const colorFill = (t, color) => (typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color)
+  ? color
+  : (t?.[color ?? DEFAULT_COLOR] ?? t?.[DEFAULT_COLOR] ?? "#7fb8c4"));
+
+export const markFill = (t, color) => colorFill(t, color);
+
+const luminance = (hex) => {
+  if (typeof hex !== "string" || !/^#[0-9a-f]{6}$/i.test(hex)) return 0.2;
+  const [r, g, b] = [1, 3, 5]
+    .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+
+export const inkFor = (fill) => (luminance(fill) > 0.28 ? "#171717" : "#ffffff");
+
+const lettersOn = () => layoutOptions().space_marks === "letter";
+
+const letterMark = (name, fill, size, text, radius = 4) => h_flex().size(size).flex_none().rounded(radius).bg(fill)
+  .items_center().justify_center().text_size(text).font_bold()
+  .text_color(inkFor(fill))
+  .child(EMOJI.exec(name)?.[0] ?? ([...name][0]?.toUpperCase() ?? "?"));
+
+const EMOJI = /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=\uFE0F)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\uFE0F?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}\u200D])/u;
+
+function glyph(status) {
+  return status === "blocked" || status === "done" ? "●" : "·";
+}
+
+function tone(t, status) {
+  return t[status] ?? t.unknown;
+}
+
+function maxStatus(...statuses) {
+  let best = null;
+  for (const s of statuses) {
+    if (urgency(s) > urgency(best)) best = s;
+  }
+  return best;
+}
+
+function isTellingTitle(lead) {
+  const live = clean(lead?.title);
+  const prog = lead?.program?.name;
+  const path = /^[~/]|^[A-Za-z]:\\/.test((lead?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  if (!live || live === (lead?.terminal ?? lead?.address) || live === prog || path || live.includes("@")) return null;
+  if (live.toLowerCase() === lead?.program?.key) return null;
+  return live;
+}
+
+function leadPane(tabPanes) {
+  let lead = null;
+  for (const p of tabPanes) {
+    if (!lead || (!lead.program?.agent && (p.program?.agent || (!lead.focused && p.focused)))) lead = p;
+  }
+  return lead;
+}
+
+function tabTitle(tab, lead) {
+  const prog = lead?.program?.name;
+  if (!lead) return tab.name || "Terminal";
+  if (lead.terminal === null) return tab.named ? tab.name : (lead.name || lead.title || lead.mod || "Panel");
+  const baseName = tab.named ? tab.name : (lead.name || prog || "Terminal");
+  if (!lead.program?.agent) {
+    if (tab.named) return tab.name;
+    const folder = lead.cwd ? base(lead.cwd) : "";
+    const shell = lead.program?.shell;
+    if (shell && folder && folder !== "~") return `${prog || "shell"} · ${folder}`;
+    return baseName;
+  }
+  const telling = isTellingTitle(lead);
+  return (tab.name === prog || !tab.named) && telling ? telling : baseName;
+}
+
+function paneTitle(p) {
+  if (p.name) return p.name;
+  if (p.terminal === null) return p.title || p.mod || "Panel";
+  const prog = p.program?.name || "Terminal";
+  const telling = isTellingTitle(p);
+  if (p.program?.agent) return telling || prog;
+  if (telling) return telling;
+  const folder = p.cwd ? base(p.cwd) : "";
+  return folder && folder !== "~" ? `${prog} · ${folder}` : prog;
+}
+
+function helperStatus(k, listed) {
+  return listed.get(k.address) ?? (k.status === "error" ? "blocked" : k.status === "done" ? "idle" : k.status);
+}
+
+export async function coreMachines() {
+  const result = await hc(["machine", "ls", "--json"]);
+  return result.code === 0 ? (JSON.parse(result.stdout).machines ?? []).filter((m) => !m.temporary) : null;
+}
+
+export function profiles() {
+  const p = shared("machine.profiles");
+  return p && typeof p === "object" && !Array.isArray(p) ? p : {};
+}
+
+export function updateProfile(key, patch) {
+  const all = { ...profiles() };
+  const next = { ...(all[key] ?? {}), ...patch };
+  for (const k of Object.keys(next)) if (next[k] == null) delete next[k];
+  if (Object.keys(next).length === 0) delete all[key];
+  else all[key] = next;
+  setShared("machine.profiles", all);
+}
+
+export function renderMachineMenu(t, info, overlayId) {
+  const m = info.name;
+  const key = foldKey(m);
+  const prof = profiles()[key] ?? {};
+  const activeKind = DEVICE_KIND_IDS.has(prof.kind) ? prof.kind : info.defaultKind;
+  const activeTone = prof.tone ?? info.defaultTone;
+  const isPinned = Boolean(prof.pinned);
+  const kinds = DEVICE_KINDS;
+  const title = m ?? (window()?.platform === "macos" ? "This Mac" : "This computer");
+  const endpoint = cleanEndpoint(info.target);
+
+  const item = (id, iconPath, label, action) => h_flex()
+    .id(id).h(29).px(8).gap(9).rounded(7).items_center().cursor_pointer()
+    .text_color(t.foreground).hover((s) => s.bg(t.hover))
+    .on_click(action)
+    .child(svg(iconPath).size(13).flex_none().text_color(t.muted))
+    .child(div().flex_1().truncate().child(label));
+
+  return v_flex().w_full().p(6).bg(t.popover).text_size(12.5).gap(2)
+    .child(v_flex().px(8).pt(4).pb(6).gap(1)
+      .child(div().font_semibold().text_color(t.foreground).truncate().child(title))
+      .when(Boolean(endpoint), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(endpoint))))
+    .child(div().h(1).mx(4).my(2).bg(t.border))
+    .child(div().px(8).pt(4).pb(3).text_size(10.5).font_medium().text_color(t.dim).child("Icon"))
+    .child(h_flex().px(6).pb(4).gap(4).flex_wrap().children(kinds.map((k) => {
+      const on = activeKind === k.id;
+      const hex = toneHex(activeTone, t);
+      return div().id(`mm-kind-${k.id}`).size(28).rounded(7).flex().items_center().justify_center().cursor_pointer()
+        .tooltip(k.label)
+        .when(on, (el) => el.bg(hex + "24").border_1().border_color(hex + "66"))
+        .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+        .on_click(() => updateProfile(key, { kind: k.id === info.defaultKind && !prof.kind ? null : k.id }))
+        .child(svg(I(k.id)).size(14).text_color(on ? hex : t.muted));
+    })))
+    .child(div().px(8).pt(2).pb(3).text_size(10.5).font_medium().text_color(t.dim).child("Accent"))
+    .child(h_flex().px(8).pb(6).gap(7).items_center().children(TONE_DEFS.map((c) => {
+      const on = activeTone === c.id;
+      return div().id(`mm-tone-${c.id}`).size(18).rounded_full().flex().items_center().justify_center().cursor_pointer()
+        .tooltip(c.label)
+        .when(on, (el) => el.border(1.5).border_color(t.foreground))
+        .on_click(() => updateProfile(key, { tone: c.id }))
+        .child(div().size(12).rounded_full().bg(toneHex(c.id, t)));
+    })))
+    .child(div().h(1).mx(4).my(2).bg(t.border))
+    .child(item("mm-new-space", C("plus"), m ? `New space on ${m}` : "New local space", () => {
+      closeOverlay(overlayId);
+      run("space.new", { machine: m ?? "" });
+    }))
+    .child(item("mm-pin", C(isPinned ? "pin-off" : "pin"), isPinned ? "Unpin device" : "Pin to top", () => {
+      updateProfile(key, { pinned: !isPinned ? true : null });
+      closeOverlay(overlayId);
+    }))
+    .when(Boolean(info.target), (el) => el.child(item("mm-copy-target", C("terminal"), "Copy SSH target", (_e, cx) => {
+      cx.write_to_clipboard(info.target);
+      closeOverlay(overlayId);
+    })))
+    .when(Boolean(prof.kind || prof.tone || prof.pinned), (el) => el.child(item("mm-reset", C("x"), "Reset appearance", () => {
+      updateProfile(key, { kind: null, tone: null, pinned: null });
+      closeOverlay(overlayId);
+    })))
+    .when(Boolean(m), (el) => el.child(item("mm-settings", C("settings"), "Machine settings…", () => {
+      closeOverlay(overlayId);
+      run("app.settings", { section: "machines" });
+    })));
+}
+
+export function renderSubMenu(t, info, overlayId) {
+  const item = (id, iconPath, label, action, danger = false) => h_flex()
+    .id(id).h(29).px(8).gap(9).rounded(7).items_center().cursor_pointer()
+    .text_color(danger ? t.ansi1 : t.foreground).hover((s) => s.bg(danger ? t.ansi1 + "18" : t.hover))
+    .on_click(action)
+    .child(svg(iconPath).size(13).flex_none().text_color(danger ? t.ansi1 : t.muted))
+    .child(div().flex_1().truncate().child(label));
+
+  const subMeta = [
+    info.isPane ? "Sub-window" : "Background",
+    info.address,
+    info.status && info.status !== "idle" ? info.status : null,
+  ].filter(Boolean).join(" · ");
+
+  return v_flex().w_full().p(6).bg(t.popover).text_size(12.5).gap(2)
+    .child(v_flex().px(8).pt(4).pb(6).gap(1)
+      .child(div().font_semibold().text_color(t.foreground).truncate().child(info.name || info.address))
+      .child(div().text_size(11).text_color(t.dim).truncate().child(subMeta)))
+    .child(div().h(1).mx(4).my(2).bg(t.border))
+    .when(info.isPane, (el) => el
+      .child(item("sm-focus", I("arrow-up-right"), "Focus pane", () => {
+        closeOverlay(overlayId);
+        run("pane.focus", { pane: info.pane });
+      }))
+      .child(item("sm-park", C("layers"), "Send to background", () => {
+        closeOverlay(overlayId);
+        run("terminal.park", { terminal: info.address });
+      })))
+    .when(!info.isPane, (el) => el
+      .child(item("sm-peek", I("arrow-up-right"), "Quick peek", () => {
+        closeOverlay(overlayId);
+        run("terminal.peek", { terminal: info.address });
+      }))
+      .child(item("sm-keep-split", C("plus"), "Open as split", () => {
+        closeOverlay(overlayId);
+        run("terminal.keep", { terminal: info.address, place: "right" });
+      }))
+      .child(item("sm-keep-tab", C("terminal"), "Open as tab", () => {
+        closeOverlay(overlayId);
+        run("terminal.keep", { terminal: info.address, place: "tab" });
+      })))
+    .child(item("sm-interrupt", C("terminal"), "Interrupt (Ctrl+C)", (_e, cx) => {
+      cx.spawn(async () => {
+        try {
+          const res = await hc(["interrupt", info.address]);
+          if (res.code !== 0) notify({ title: "Couldn't interrupt sub", body: parseHcError(res), level: "warning", timeout: 4000 });
+        } catch {}
+        closeOverlay(overlayId);
+      });
+    }))
+    .child(div().h(1).mx(4).my(2).bg(t.border))
+    .child(item("sm-kill", I("x"), "Kill sub", () => {
+      closeOverlay(overlayId);
+      run("terminal.kill", { terminal: info.address });
+    }, true));
+}
+
+function parseHcError(res) {
+  const raw = (res?.stderr || res?.stdout || "").trim();
+  if (!raw) return `hc exited with code ${res?.code ?? "?"}`;
+  try {
+    const parsed = JSON.parse(raw);
+    const err = parsed?.error;
+    if (err?.message) return err.hint ? `${err.message} (${err.hint})` : err.message;
+  } catch {}
+  return raw.split("\n")[0].slice(0, 160);
+}
+
+function extractBareParent(parentAddr, machine) {
+  if (!parentAddr) return null;
+  if (!machine) return parentAddr.includes("/") ? null : parentAddr;
+  const prefix = `${machine}/`;
+  if (!parentAddr.startsWith(prefix)) return null;
+  const bare = parentAddr.slice(prefix.length);
+  return bare && !bare.includes("/") ? bare : null;
+}
+
+const waitMs = (cx, ms) => new Promise((resolve) => cx.timer.after(ms, () => resolve()));
+
+// Headless card summary engine (runs strictly outside herdr-core via exec, zero `hc ls` pollution)
+export const SUMMARY_MODEL_DEFAULT = "cpa/deepseek-flash";
+const SUMMARY_WORKING_COOLDOWN_MS = 25000;
+const SUMMARY_ERR_COOLDOWN_MS = 60000;
+const SUMMARY_CONCURRENCY = 2;
+
+export function activeSummaryModel() {
+  const saved = shared("spaces.summaryModel");
+  return typeof saved === "string" && saved.trim() ? saved.trim() : SUMMARY_MODEL_DEFAULT;
+}
+
+export class SpacesSettingsMenu {
+  constructor(overlayId, cx) {
+    this.overlayId = overlayId;
+    this.models = [{ id: SUMMARY_MODEL_DEFAULT, name: "DeepSeek V4.1 Flash", provider: "magpie", reasoning: true }];
+    this.loadError = null;
+    if (checking()) return;
+    cx.spawn(async (cx) => {
+      try {
+        const raw = await readTextFile(`${home()}/.pi/agent/models.json`);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        const list = [];
+        const seen = new Set();
+        for (const [provKey, prov] of Object.entries(parsed?.providers ?? {})) {
+          for (const m of prov?.models ?? []) {
+            if (!m?.id || seen.has(m.id)) continue;
+            seen.add(m.id);
+            list.push({
+              id: m.id,
+              name: m.name || m.id,
+              provider: prov?.name || provKey,
+              reasoning: Boolean(m.reasoning),
+            });
+          }
+        }
+        if (list.length) this.models = list;
+      } catch {
+        this.loadError = "Failed to read ~/.pi/agent/models.json";
+      }
+      cx.notify();
+    });
+  }
+
+  render(t) {
+    const current = activeSummaryModel();
+
+    const item = (id, glyphEl, label, rightEl, action, active = false) => h_flex()
+      .id(id)
+      .h(29)
+      .px(8)
+      .gap(8)
+      .rounded(7)
+      .items_center()
+      .cursor_pointer()
+      .when(active, (el) => el.bg(t.selected))
+      .when(!active, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_click(action)
+      .child(h_flex().w(14).flex_none().items_center().justify_center().child(glyphEl))
+      .child(div().flex_1().min_w(0).truncate()
+        .when(active, (d) => d.font_medium())
+        .text_color(active ? t.foreground : t.muted)
+        .child(label))
+      .when(Boolean(rightEl), (el) => el.child(rightEl));
+
+    return v_flex()
+      .w_full()
+      .p(6)
+      .bg(t.popover)
+      .text_size(12.5)
+      .gap(2)
+      .child(v_flex().px(8).pt(4).pb(5).gap(1)
+        .child(div().font_semibold().text_color(t.foreground).child("Spaces Settings"))
+        .child(div().text_size(10.5).text_color(t.dim).child("中央调度 · 摘要与显示")))
+      .child(div().h(1).mx(4).my(2).bg(t.border))
+      .child(h_flex().px(8).pt(3).pb(2).items_center().justify_between()
+        .child(div().text_size(10.5).font_medium().text_color(t.dim).child("摘要模型"))
+        .child(div().text_size(10).text_color(t.dim).opacity(0.75).child("models.json")))
+      .children(this.models.map((m) => {
+        const on = m.id === current;
+        const shortTag = m.id.startsWith("llama-cpp/") ? "local" : m.id.includes("flash") ? "fast" : "";
+        return item(
+          `ss-model-${m.id}`,
+          on ? div().text_size(11.5).font_bold().text_color(t.accent).child("✓") : div(),
+          m.id,
+          shortTag
+            ? div().flex_none().px(4).h(15).rounded(3.5).bg(t.foreground + "0D")
+              .flex().items_center().text_size(9.5).text_color(t.dim).child(shortTag)
+            : null,
+          () => {
+            if (m.id !== current) {
+              setShared("spaces.summaryModel", m.id);
+              setShared("spaces.summaryRefresh", Date.now());
+            }
+            closeOverlay(this.overlayId);
+          },
+          on,
+        );
+      }))
+      .when(Boolean(this.loadError), (el) => el.child(
+        div().px(8).py(2).text_size(10.5).text_color(t.blocked).child(this.loadError),
+      ))
+      .child(div().h(1).mx(4).my(2).bg(t.border))
+      .child(item(
+        "ss-refresh-summaries",
+        svg(I("sliders")).size(12.5).text_color(t.muted),
+        "立即刷新全部摘要",
+        null,
+        () => {
+          setShared("spaces.summaryRefresh", Date.now());
+          closeOverlay(this.overlayId);
+        },
+      ));
+  }
+}
+
+function cleanScreenText(raw) {
+  if (!raw) return "";
+  const noAnsi = raw
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\r/g, "");
+  const lines = noAnsi
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter((l) => {
+      const s = l.trim();
+      if (!s) return false;
+      if (s.startsWith("[hc] incomplete:")) return false;
+      if (/^[─━═\-_=·•\s]{4,}$/.test(s)) return false;
+      return true;
+    });
+  const tail = lines.slice(-36).join("\n");
+  return tail.length > 2200 ? tail.slice(-2200) : tail;
+}
+
+function hashText(str) {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h) ^ str.charCodeAt(i);
+  return (h >>> 0).toString(36);
+}
+
+function cleanReportMsg(msg, title) {
+  const s = (msg ?? "").trim();
+  if (!s) return "";
+  if (title && title.toLowerCase().includes(s.toLowerCase())) return "";
+  return s;
+}
+
+export class SpaceList {
+  constructor(cx, persist) {
+    this.persist = persist;
+    this.git = {};
+    this.checked = {};
+    this.unsure = new Set();
+    this.pending = new Set();
+    this.busy = {};
+    this.ready = {};
+    this.at = {};
+    this.watching = new Map();
+    this.shown = new Set(spaces().map((s) => s.id));
+    this.born = {};
+    this.pressed = null;
+    this.over = null;
+    this.dragging = false;
+    this.activeAt = -1;
+    this.machines = [];
+    this.machinesLoaded = false;
+    this.latency = new Map();
+    this.latencyInFlight = new Set();
+
+    // Unified tree + attention + patrol state
+    this.lastActiveSpace = null;
+    this.collapsedActive = new Set();
+    this.settledOpen = new Set();
+    this.hoveredMachine = null;
+    this.hoveredSpaceRow = null;
+    this.hoveredL2Row = null;
+    this.hoveredPathSpace = null;
+    this.hoveredPathItem = null;
+    this.hoveredSubTile = null;
+    this.hoveredKillBtn = null;
+    this.hoveredInboxCard = null;
+    this.hoveredGuideOwner = null;
+    this.hoveredAgent = null;
+    this.openSubs = new Set();
+    this.filterSubsState = new Map();
+    this.subAnim = new Map();
+    this.spawningSub = new Set();
+    this.killingSub = new Set();
+    this.summaryInFlight = new Set();
+    this.summaryCooldown = new Map();
+    this.lastSummarySnap = null;
+    this.lastRefreshToken = Number(shared("spaces.summaryRefresh") ?? 0);
+    this.locateFlashTab = null;
+    this.locateFlashGen = 0;
+    this.pendingLocateScroll = false;
+    this.attentionExpanded = false;
+    this.filterMode = "all";
+    this.filterCollapsed = new Set();
+    this.pendingPins = new Map();
+    this.writingPins = new Set();
+    this.restoringPins = new Set();
+
+    try {
+      this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
+      if (!this.reconnecting || typeof this.reconnecting !== "object" || Array.isArray(this.reconnecting)) this.reconnecting = {};
+      for (const state of Object.values(this.reconnecting)) state.busy = false;
+    } catch { this.reconnecting = {}; }
+    try {
+      const saved = JSON.parse(localStorage.getItem("machines.foldState") ?? "{}");
+      this.foldState = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+    } catch { this.foldState = {}; }
+    try {
+      const saved = JSON.parse(localStorage.getItem("tree.expandedSpaces") ?? "[]");
+      this.manualExpanded = new Set(Array.isArray(saved) ? saved : []);
+    } catch { this.manualExpanded = new Set(); }
+    try {
+      this.expandAll = localStorage.getItem("tree.expandAll") === "true";
+    } catch { this.expandAll = false; }
+    try {
+      this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}");
+      if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
+    } catch { this.changed = {}; }
+    try {
+      const saved = JSON.parse(localStorage.getItem("card.summaries.v1") ?? "{}");
+      this.summaries = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+    } catch { this.summaries = {}; }
+
+    if (checking() || !persist) return;
+    this.refreshMachines(cx);
+    cx.timer.every(15000, (cx) => { if (window()?.visible) this.refreshMachines(cx); });
+    cx.timer.every(LATENCY_POLL_MS, (cx) => { if (window()?.visible) this.refreshLatencies(cx, true); });
+    cx.timer.every(30000, (cx) => { if (window()?.visible && agents().length) cx.notify(); });
+    cx.timer.every(250, (cx) => { if (window()?.visible) this.checkNew(cx); });
+    cx.timer.every(3000, (cx) => { if (window()?.visible) this.refreshSummaries(cx); });
+    cx.timer.after(500, (cx) => { if (window()?.visible) this.refreshSummaries(cx); });
+  }
+
+  save(key, value) {
+    if (this.persist) localStorage.setItem(key, JSON.stringify(value));
+  }
+
+  toggleExpandAll(cx) {
+    this.expandAll = !this.expandAll;
+    this.collapsedActive.clear();
+    if (this.persist) localStorage.setItem("tree.expandAll", String(this.expandAll));
+    cx.notify();
+  }
+
+  setFilterMode(mode, cx) {
+    if (this.filterMode === mode) return;
+    this.filterMode = mode;
+    this.filterCollapsed.clear();
+    this.filterSubsState.clear();
+    this.hoveredGuideOwner = null;
+    cx.notify();
+    if (mode !== "all" && !checking() && this.persist) {
+      cx.timer.after(60, (cx) => this.refreshSummaries(cx));
+    }
+  }
+
+  refreshSummaries(cx) {
+    if (checking() || !this.persist || !this.lastSummarySnap) return;
+    const tok = Number(shared("spaces.summaryRefresh") ?? 0);
+    if (tok !== this.lastRefreshToken) {
+      this.lastRefreshToken = tok;
+      this.summaries = {};
+      this.summaryCooldown.clear();
+      this.save("card.summaries.v1", {});
+      cx.notify();
+    }
+    const modelId = activeSummaryModel();
+    const { pendingItems, workingItems } = this.lastSummarySnap;
+    const targets = [...pendingItems, ...workingItems];
+    const now = Date.now();
+    for (const item of targets) {
+      if (this.summaryInFlight.size >= SUMMARY_CONCURRENCY) break;
+      const addr = item.pane?.terminal;
+      if (!addr || this.summaryInFlight.has(addr)) continue;
+      if (now < (this.summaryCooldown.get(addr) ?? 0)) continue;
+      const cached = this.summaries[addr];
+      const sameModel = !cached?.requestedModel || cached.requestedModel === modelId;
+      if (item.status === "working") {
+        if (cached && sameModel && now - cached.at < SUMMARY_WORKING_COOLDOWN_MS) continue;
+      } else if (cached && sameModel && cached.text && cached.turn === item.turn && cached.status === item.status) {
+        continue;
+      }
+      this.summarizeTerminal(item, modelId, cx);
+    }
+  }
+
+  summarizeTerminal(item, modelId, cx) {
+    const addr = item.pane?.terminal;
+    if (!addr || this.summaryInFlight.has(addr)) return;
+    const { turn, status, title } = item;
+    this.summaryInFlight.add(addr);
+    cx.spawn(async (cx) => {
+      try {
+        const readRes = await hc(["read", "--lines", "40", addr]);
+        if (readRes.code !== 0) {
+          this.summaryCooldown.set(addr, Date.now() + SUMMARY_ERR_COOLDOWN_MS);
+          return;
+        }
+        const cleaned = cleanScreenText(readRes.stdout);
+        if (cleaned.length < 8) {
+          this.summaryCooldown.set(addr, Date.now() + SUMMARY_WORKING_COOLDOWN_MS);
+          return;
+        }
+        const hash = hashText(cleaned);
+        const prev = this.summaries[addr];
+        if (prev && prev.hash === hash && prev.text && (!prev.requestedModel || prev.requestedModel === modelId)) {
+          this.summaries[addr] = { ...prev, turn, status, at: Date.now(), requestedModel: modelId };
+          this.save("card.summaries.v1", this.summaries);
+          return;
+        }
+
+        const script = `${appHome()}/mods/${MOD}/summarize.py`;
+        const pyRes = await exec("python3", [script, modelId, status, title, cleaned], { timeout: 15000 });
+        if (pyRes.code !== 0) {
+          this.summaryCooldown.set(addr, Date.now() + SUMMARY_ERR_COOLDOWN_MS);
+          return;
+        }
+        let summary = "";
+        let usedModel = modelId;
+        try {
+          const parsed = JSON.parse(pyRes.stdout || "");
+          if (typeof parsed?.summary === "string") summary = parsed.summary.trim();
+          if (typeof parsed?.model === "string" && parsed.model) usedModel = parsed.model;
+        } catch {}
+        if (!summary) {
+          this.summaryCooldown.set(addr, Date.now() + SUMMARY_ERR_COOLDOWN_MS);
+          return;
+        }
+        const now = Date.now();
+        this.summaries[addr] = { text: summary, hash, turn, status, at: now, model: usedModel, requestedModel: modelId };
+        // Prune stale summaries older than 24h for dead terminals
+        const liveSet = new Set(terminals().filter((tm) => tm.state === "live").map((tm) => tm.address));
+        for (const [k, v] of Object.entries(this.summaries)) {
+          if (!liveSet.has(k) && now - (v?.at ?? 0) > 86400000) delete this.summaries[k];
+        }
+        this.save("card.summaries.v1", this.summaries);
+        cx.notify();
+      } catch {
+        this.summaryCooldown.set(addr, Date.now() + SUMMARY_ERR_COOLDOWN_MS);
+      } finally {
+        this.summaryInFlight.delete(addr);
+        if (window()?.visible) this.refreshSummaries(cx);
+      }
+    });
+  }
+
+  isFolded(m, mine, machine, rebuilt, login) {
+    const k = foldKey(m);
+    if (this.filterMode !== "all") return this.filterCollapsed.has(`machine:${k}`);
+    if (k in this.foldState) return Boolean(this.foldState[k]);
+    return Boolean(m) && mine.length === 0 && !rebuilt && !login && machine?.keeps_running_after_logout !== false;
+  }
+
+  toggleFold(m, currentlyFolded, cx) {
+    const k = foldKey(m);
+    if (this.filterMode !== "all") {
+      const fk = `machine:${k}`;
+      if (currentlyFolded) this.filterCollapsed.delete(fk);
+      else this.filterCollapsed.add(fk);
+      cx.notify();
+      return;
+    }
+    this.foldState[k] = !currentlyFolded;
+    this.save("machines.foldState", this.foldState);
+    cx.notify();
+  }
+
+  isSpaceOpen(w) {
+    if (this.dragging) return false;
+    if (this.filterMode !== "all") return !this.filterCollapsed.has(`space:${w.id}`);
+    if (this.expandAll) return !this.collapsedActive.has(w.id);
+    if (w.active) return !this.collapsedActive.has(w.id);
+    return this.manualExpanded.has(w.id);
+  }
+
+  toggleSpaceOpen(w, cx) {
+    const open = this.isSpaceOpen(w);
+    if (this.filterMode !== "all") {
+      const fk = `space:${w.id}`;
+      if (open) this.filterCollapsed.add(fk);
+      else this.filterCollapsed.delete(fk);
+      cx.notify();
+      return;
+    }
+    if (this.expandAll || w.active) {
+      if (open) {
+        this.collapsedActive.add(w.id);
+        this.manualExpanded.delete(w.id);
+      } else {
+        this.collapsedActive.delete(w.id);
+      }
+    } else if (open) {
+      this.manualExpanded.delete(w.id);
+    } else {
+      this.manualExpanded.add(w.id);
+    }
+    this.save("tree.expandedSpaces", [...this.manualExpanded]);
+    cx.notify();
+  }
+
+  revealTreeTarget(spaceId, machine) {
+    this.filterMode = "all";
+    this.filterCollapsed.clear();
+    this.filterSubsState.clear();
+    this.collapsedActive.delete(spaceId);
+    const mk = foldKey(machine ?? null);
+    if (this.foldState[mk]) {
+      this.foldState[mk] = false;
+      this.save("machines.foldState", this.foldState);
+    }
+  }
+
+  // O(1) Tab-level locate (O(D) ancestor walk only when peeking/focusing a derived sub)
+  locateActive(cx) {
+    const foc = focused();
+    const allSpaces = spaces();
+    const sp = (foc?.space ? allSpaces.find((s) => s.id === foc.space) : null)
+      ?? allSpaces.find((s) => s.active);
+    if (!sp) return;
+
+    const tabId = foc?.tab ?? sp.tabs?.find((tb) => tb.active)?.id ?? null;
+    const tabObj = tabId ? (sp.tabs ?? []).find((tb) => tb.id === tabId) : null;
+
+    // 1. Reset filter so the full tree path is guaranteed visible
+    this.filterMode = "all";
+    this.filterCollapsed.clear();
+    this.filterSubsState.clear();
+
+    // 2. Unfold Machine -> Space -> Settled bucket (if target tab is settled)
+    const mk = foldKey(sp.machine ?? null);
+    if (this.foldState[mk]) {
+      this.foldState[mk] = false;
+      this.save("machines.foldState", this.foldState);
+    }
+    this.collapsedActive.delete(sp.id);
+    if (!sp.active && !this.expandAll) {
+      this.manualExpanded.add(sp.id);
+      this.save("tree.expandedSpaces", [...this.manualExpanded]);
+    }
+    if (tabObj?.settled) this.settledOpen.add(sp.id);
+
+    // 3. If focus is currently on a bg sub or kept child sub-window, fan open its parent's L3 deck
+    const focusTerm = foc?.terminal ?? foc?.agent ?? null;
+    if (focusTerm) {
+      const spTabIds = new Set((sp.tabs ?? []).map((tb) => tb.id));
+      const spacePaneTerms = new Set(panes().filter((p) => spTabIds.has(p.tab) && p.terminal).map((p) => p.terminal));
+      const termByAddr = new Map(terminals().map((tm) => [tm.address, tm]));
+      let cur = termByAddr.get(focusTerm)?.parent;
+      let topParent = null;
+      const seen = new Set([focusTerm]);
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (spacePaneTerms.has(cur)) topParent = cur;
+        cur = termByAddr.get(cur)?.parent;
+      }
+      if (topParent) this.setSubsOpen(topParent, true, cx, true);
+    }
+
+    // 4. Scroll to active Tab/Pane & flash a brief Tab-level visual pulse
+    this.locateFlashTab = tabId;
+    this.pendingLocateScroll = true;
+    const gen = ++this.locateFlashGen;
+    cx.notify();
+    if (!checking()) {
+      cx.timer.after(650, (cx) => {
+        if (this.locateFlashGen === gen) {
+          this.locateFlashTab = null;
+          cx.notify();
+        }
+      });
+    }
+  }
+
+  // Jump from a flat Pending/Working card straight back to its Space tree location + pulse
+  locatePaneInTree(spaceId, tabId, paneId, cx) {
+    const sp = spaces().find((s) => s.id === spaceId);
+    if (!sp) return;
+    const tabObj = tabId ? (sp.tabs ?? []).find((tb) => tb.id === tabId) : null;
+    this.filterMode = "all";
+    this.filterCollapsed.clear();
+    this.filterSubsState.clear();
+    const mk = foldKey(sp.machine ?? null);
+    if (this.foldState[mk]) {
+      this.foldState[mk] = false;
+      this.save("machines.foldState", this.foldState);
+    }
+    this.collapsedActive.delete(sp.id);
+    if (!sp.active && !this.expandAll) {
+      this.manualExpanded.add(sp.id);
+      this.save("tree.expandedSpaces", [...this.manualExpanded]);
+    }
+    if (tabObj?.settled) this.settledOpen.add(sp.id);
+    if (paneId) run("pane.focus", { pane: paneId });
+    this.locateFlashTab = tabId;
+    this.pendingLocateScroll = true;
+    const gen = ++this.locateFlashGen;
+    cx.notify();
+    if (!checking()) {
+      cx.timer.after(650, (cx) => {
+        if (this.locateFlashGen === gen) {
+          this.locateFlashTab = null;
+          cx.notify();
+        }
+      });
+    }
+  }
+
+  isSubsOpen(addr, subs, filtering) {
+    if (!addr || !subs.length || this.dragging) return false;
+    if (filtering) {
+      if (this.filterSubsState.has(addr)) return Boolean(this.filterSubsState.get(addr));
+      if (this.filterMode === "running") return subs.some((k) => k.status === "blocked" || k.status === "working");
+      return false;
+    }
+    return this.openSubs.has(addr);
+  }
+
+  setSubsOpen(addr, wantOpen, cx, animate = true) {
+    if (!addr) return;
+    const filtering = this.filterMode !== "all";
+    if (filtering) {
+      this.filterSubsState.set(addr, wantOpen);
+    } else if (wantOpen) {
+      this.openSubs.add(addr);
+    } else {
+      this.openSubs.delete(addr);
+    }
+    if (!animate || checking()) {
+      this.subAnim.delete(addr);
+      cx.notify();
+      return;
+    }
+    const prev = this.subAnim.get(addr);
+    const startP = prev ? prev.progress : (wantOpen ? 0 : 1);
+    const gen = (prev?.gen ?? 0) + 1;
+    const state = { progress: startP, dir: wantOpen ? 1 : -1, gen };
+    this.subAnim.set(addr, state);
+    cx.notify();
+    const step = (cx) => {
+      const cur = this.subAnim.get(addr);
+      if (!cur || cur.gen !== gen) return;
+      cur.progress = cur.dir > 0 ? Math.min(1, cur.progress + 0.12) : Math.max(0, cur.progress - 0.14);
+      if ((cur.dir > 0 && cur.progress >= 1) || (cur.dir < 0 && cur.progress <= 0)) {
+        this.subAnim.delete(addr);
+        cx.notify();
+        return;
+      }
+      cx.notify();
+      cx.timer.after(16, step);
+    };
+    cx.timer.after(16, step);
+  }
+
+  toggleSubs(addr, subs, filtering, cx) {
+    const open = this.isSubsOpen(addr, subs, filtering);
+    this.setSubsOpen(addr, !open, cx, true);
+  }
+
+  openSubMenu(item) {
+    openOverlay({
+      mod: MOD,
+      kind: "popup",
+      width: 214,
+      height: item.isPane ? 228 : 258,
+      props: {
+        subMenu: {
+          address: item.terminal.address,
+          name: item.subName,
+          status: item.status,
+          isPane: item.isPane,
+          pane: item.listedPane?.pane ?? null,
+        },
+      },
+    });
+  }
+
+  killSub(addr, isPane, cx) {
+    if (!addr || this.killingSub.has(addr)) return;
+    if (isPane) {
+      run("terminal.kill", { terminal: addr });
+      return;
+    }
+    this.killingSub.add(addr);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await hc(["kill", addr]);
+        if (res.code !== 0) {
+          notify({ title: "Couldn't kill background shell", body: parseHcError(res), level: "error", timeout: 4500 });
+          return;
+        }
+      } catch {
+        notify({ title: "Couldn't kill background shell", body: `Failed to stop ${addr}.`, level: "error", timeout: 4500 });
+      } finally {
+        this.killingSub.delete(addr);
+        cx.notify();
+      }
+    });
+  }
+
+  canSpawnBgSub(space, pane, snap) {
+    if (!pane?.terminal) return false;
+    const term = snap.termByAddr.get(pane.terminal);
+    if (term && term.state !== "live") return false;
+    const machine = space.machine ?? null;
+    if (!extractBareParent(pane.terminal, machine)) return false;
+    if (!machine) return true;
+    const slot = machines().find((m) => m.name === machine);
+    if (slot?.layout === "unavailable") return false;
+    const mInfo = this.machines.find((k) => k.name === machine);
+    if (this.rebuilt(mInfo) || Boolean(this.reconnecting[machine])) return false;
+    if (mInfo && mInfo.state !== "connected") return false;
+    return true;
+  }
+
+  spawnBgSub(spaceId, paneId, parentAddr, cx) {
+    if (!parentAddr || this.spawningSub.has(parentAddr)) return;
+    const liveSpace = spaces().find((s) => s.id === spaceId);
+    const livePane = panes().find((p) => p.pane === paneId);
+    if (!liveSpace || !livePane || livePane.terminal !== parentAddr) return;
+    const liveParent = terminals().find((tm) => tm.address === parentAddr && tm.state === "live");
+    if (!liveParent) {
+      notify({ title: "Parent terminal unavailable", body: "Cannot start a background shell for an ended terminal.", level: "warning", timeout: 4000 });
+      return;
+    }
+
+    const machine = liveSpace.machine ?? null;
+    const bareParent = extractBareParent(parentAddr, machine);
+    if (!bareParent) return;
+    if (machine) {
+      const slot = machines().find((m) => m.name === machine);
+      const mInfo = this.machines.find((k) => k.name === machine);
+      if (slot?.layout === "unavailable" || this.rebuilt(mInfo) || Boolean(this.reconnecting[machine]) || (mInfo && mInfo.state !== "connected")) {
+        notify({ title: `${machine} is unavailable`, body: "Reconnect the machine before starting a background shell.", level: "warning", timeout: 4000 });
+        return;
+      }
+    }
+
+    const cwd = (livePane.cwd || liveSpace.folder || "").trim();
+    const startFocus = focused();
+    const shouldAutoPeek = Boolean(startFocus && startFocus.space === spaceId && startFocus.pane === paneId && !startFocus.shown);
+
+    this.spawningSub.add(parentAddr);
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const args = ["run", "--bg", "--json", "--no-notify", "--parent", bareParent];
+        if (machine) args.push("--on", machine);
+        if (cwd) args.push("--cwd", cwd);
+
+        let res;
+        try {
+          res = await hc(args);
+        } catch {
+          notify({
+            title: "Couldn't confirm background shell",
+            body: "The shell may still have started — check the sub tray before retrying.",
+            level: "warning",
+            timeout: 5000,
+          });
+          return;
+        }
+
+        if (res.code !== 0) {
+          notify({
+            title: "Couldn't start background shell",
+            body: parseHcError(res),
+            level: "error",
+            timeout: 5000,
+          });
+          return;
+        }
+
+        let newAddr = null;
+        try {
+          const data = JSON.parse(res.stdout || "");
+          if (typeof data?.address === "string" && data.address.trim()) newAddr = data.address.trim();
+        } catch {}
+
+        if (!newAddr) {
+          notify({
+            title: "Couldn't confirm background shell",
+            body: "Unexpected reply from hc — check the sub tray before retrying.",
+            level: "warning",
+            timeout: 5000,
+          });
+          return;
+        }
+
+        // Fan open the parent's L3 playing-card sub deck cleanly
+        const stillLiveParent = terminals().some((tm) => tm.address === parentAddr && tm.state === "live");
+        if (stillLiveParent) {
+          this.setSubsOpen(parentAddr, true, cx, true);
+        }
+
+        // Wait boundedly until Herdr App's live snapshot observes newAddr before issuing terminal.peek
+        if (shouldAutoPeek && stillLiveParent) {
+          for (let attempt = 0; attempt < 40; attempt++) {
+            const curTerms = terminals();
+            const childLive = curTerms.some((tm) => tm.address === newAddr && tm.state === "live");
+            const parentOk = curTerms.some((tm) => tm.address === parentAddr && tm.state === "live");
+            if (!parentOk) break;
+            if (childLive) {
+              const curFocus = focused();
+              if (curFocus && curFocus.space === spaceId && curFocus.pane === paneId && !curFocus.shown) {
+                run("terminal.peek", { terminal: newAddr });
+              }
+              break;
+            }
+            await waitMs(cx, 50);
+          }
+        }
+      } finally {
+        this.spawningSub.delete(parentAddr);
+        cx.notify();
+      }
+    });
+  }
+
+  // Serialized pin persistence (migrated from agents.js so rapid clicks never invert state)
+  restorePins(all) {
+    const stored = localStorage.getItem("agents.pendingPins");
+    if (!stored) return;
+    let pins;
+    try { pins = JSON.parse(stored); } catch { return; }
+    if (!Array.isArray(pins) || !pins.length) return;
+    const live = new Map(all.filter((t) => t.state === "live").map((t) => [t.address, t]));
+    const pending = pins.filter((address) => {
+      if (typeof address !== "string" || !address) return false;
+      const terminal = live.get(address);
+      if (!terminal || terminal.labels?.["herdr.pinned"]) {
+        this.restoringPins.delete(address);
+        return !terminal;
+      }
+      if (!this.restoringPins.has(address)) {
+        this.restoringPins.add(address);
+        run("terminal.pin", { terminal: address, pinned: true });
+      }
+      return true;
+    });
+    if (pending.length !== pins.length) localStorage.setItem("agents.pendingPins", JSON.stringify(pending));
+  }
+
+  togglePin(agent, cx) {
+    const request = this.pendingPins.get(agent.address);
+    this.writePin(agent.address, !(request?.visible ? request.pinned : agent.pinned), cx);
+  }
+
+  writePin(address, pinned, cx) {
+    const request = { pinned, accepted: false, visible: true };
+    this.pendingPins.set(address, request);
+    this.hoveredAgent = null;
+    cx.notify();
+    cx.timer.after(4000, (cx) => {
+      if (this.pendingPins.get(address) !== request) return;
+      request.visible = false;
+      if (request.accepted) this.pendingPins.delete(address);
+      cx.notify();
+    });
+    if (this.writingPins.has(address)) return;
+    this.writingPins.add(address);
+    cx.spawn(async (cx) => {
+      try {
+        for (let next = this.pendingPins.get(address); next; next = this.pendingPins.get(address)) {
+          let accepted = false;
+          try {
+            const result = await hc(["label", address, `herdr.pinned=${next.pinned ? "1" : ""}`]);
+            accepted = result.code === 0;
+          } catch {}
+          if (this.pendingPins.get(address) !== next) continue;
+          if (accepted && next.visible) next.accepted = true;
+          else this.pendingPins.delete(address);
+          cx.notify();
+          break;
+        }
+      } finally {
+        this.writingPins.delete(address);
+      }
+    });
+  }
+
+  trackAgents(list, now) {
+    let dirty = false;
+    for (const a of list) {
+      const status = a.status === "done" ? "idle" : a.status;
+      const previous = this.changed[a.address];
+      if ((previous?.s ?? previous?.status) === status) continue;
+      this.changed[a.address] = { s: status, at: a.since ?? now };
+      dirty = true;
+    }
+    if (!dirty) return;
+    const addresses = new Set(list.map((a) => a.address));
+    for (const [address, entry] of Object.entries(this.changed)) {
+      if (!addresses.has(address) && now - entry.at > 30 * 86400000) delete this.changed[address];
+    }
+    if (this.persist) {
+      const liveTerms = new Set(terminals().filter((tm) => tm.state === "live").map((tm) => tm.address));
+      const choices = helperChoices();
+      const stale = Object.keys(choices).filter((a) => !addresses.has(a) && !liveTerms.has(a) && !(a in this.changed));
+      if (stale.length) { for (const a of stale) delete choices[a]; saveHelperChoices(choices); }
+      localStorage.setItem("agents.changed", JSON.stringify(this.changed));
+    }
+  }
+
+  agentAge(a, now) {
+    const at = a.since ?? this.changed[a.address]?.at ?? now;
+    return age(now - at);
+  }
+
+  resolveVisuals(allMachines) {
+    const profs = profiles();
+    const out = {};
+    const used = new Set();
+    for (const m of allMachines) {
+      const t = profs[foldKey(m)]?.tone;
+      if (t) used.add(t);
+    }
+    for (const m of allMachines) {
+      const key = foldKey(m);
+      const machine = m ? (this.machines.find((k) => k.name === m) ?? this.reconnecting[m]?.machine) : null;
+      const prof = profs[key] ?? {};
+      const kind = DEVICE_KIND_IDS.has(prof.kind) ? prof.kind : inferKind(m, machine);
+      let color = prof.tone;
+      if (!color) {
+        const pref = preferredTone(kind);
+        color = !used.has(pref) ? pref : (DEVICE_TONE_ORDER.find((c) => !used.has(c)) ?? pref);
+        used.add(color);
+      }
+      out[key] = { kind, tone: color, pinned: Boolean(prof.pinned) };
+    }
+    return out;
+  }
+
+  checkNew(cx) {
+    const now = Date.now();
+    const sp = spaces(), ms = machines();
+    for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
+    const due = this.due(now, sp, panes(), ms);
+    if (due.size) this.refreshGit(due, cx);
+    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now, ms)) cx.notify();
+  }
+
+  due(now, sp, ps, ms) {
+    const { spaceByTab, locations } = spaceLocations(sp, ps);
+    const at = Object.fromEntries(sp.map((s, i) => [s.id, locations[i].key]));
+    const placeByKey = new Map();
+    for (const loc of locations) if (loc.cwd) placeByKey.set(loc.key, loc.machine);
+    const keys = new Set(placeByKey.keys());
+    for (const k of Object.keys(this.git)) if (!keys.has(k)) {
+      delete this.git[k];
+      delete this.checked[k];
+      this.unsure.delete(k);
+    }
+    const repos = new Set(Object.values(this.git).filter(Boolean).map((g) => g.repo));
+    for (const [repo, pending] of this.watching) if (!repos.has(JSON.stringify([null, repo]))) {
+      this.watching.delete(repo);
+      pending.cancel();
+    }
+    const due = new Set([...keys].filter((k) => !(k in this.git)));
+    for (const [id, k] of Object.entries(at)) if (this.at[id] && this.at[id] !== k && keys.has(k)) due.add(k);
+    this.at = at;
+    const busy = {};
+    for (const p of ps) {
+      const space = spaceByTab.get(p.tab);
+      if (!p.terminal || !space) continue;
+      busy[p.pane] = p.status === "working" || !(p.program?.shell || p.program?.agent);
+      if (this.busy[p.pane] && !busy[p.pane]) this.sameRepo(at[space], keys).forEach((k) => due.add(k));
+    }
+    this.busy = busy;
+    const returned = new Set();
+    for (const m of ms) {
+      const ready = m.layout === "ready";
+      if (ready && this.ready[m.name] === false) returned.add(m.name);
+      this.ready[m.name] = ready;
+    }
+    const active = window()?.active;
+    for (const [key, machine] of placeByKey) {
+      if (returned.has(machine)) due.add(key);
+      if (active && (this.git[key] || this.unsure.has(key)) && this.foldState[foldKey(machine)] !== true
+        && now - (this.checked[key] ?? 0) > FALLBACK) due.add(key);
+    }
+    return due;
+  }
+
+  sameRepo(key, keys) {
+    const repo = this.git[key]?.repo;
+    return [key, ...(repo ? [...keys].filter((k) => this.git[k]?.repo === repo) : [])];
+  }
+
+  refreshMachines(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const known = await coreMachines();
+        if (known) {
+          this.machines = known;
+          this.machinesLoaded = true;
+          let repaired = false;
+          for (const machine of known) {
+            if (machine.state !== "connected" || !Object.hasOwn(this.reconnecting, machine.name)) continue;
+            if (this.reconnecting[machine.name].busy) continue;
+            delete this.reconnecting[machine.name];
+            repaired = true;
+          }
+          if (repaired) this.save("machines.reconnecting", this.reconnecting);
+          this.refreshLatencies(cx);
+        }
+      } catch {}
+      cx.notify();
+    });
+  }
+
+  recordLatency(key, ms, reset = false) {
+    const prev = reset ? null : this.latency.get(key);
+    const samples = [...(prev?.samples ?? []), ms].slice(-LATENCY_WINDOW);
+    const avg = averageLatency(samples);
+    this.latency.set(key, { ms: calibrateLatency(avg), avg, samples, misses: 0, at: Date.now() });
+  }
+
+  recordLatencyMiss(key, cx) {
+    const last = this.latency.get(key);
+    if (!last || ++last.misses < 2) return;
+    this.latency.delete(key);
+    cx.notify();
+  }
+
+  refreshLatencies(cx, periodic = false) {
+    const connected = this.machines.filter((m) => m.state === "connected");
+    const keys = new Set(connected.map(latencyKey));
+    for (const key of this.latency.keys()) {
+      if (!keys.has(key)) this.latency.delete(key);
+    }
+    const now = Date.now();
+    for (const machine of connected) {
+      const key = latencyKey(machine);
+      if (this.latencyInFlight.has(key)) continue;
+      const existing = this.latency.get(key);
+      if (!periodic && existing) continue;
+      if (periodic && existing && now - (existing.at ?? 0) < LATENCY_POLL_MS - 1000) continue;
+      this.latencyInFlight.add(key);
+      cx.spawn(async (cx) => {
+        let pending = null;
+        const stillConnected = () => this.machines.some((m) => m.state === "connected" && latencyKey(m) === key);
+        try {
+          const prev = this.latency.get(key);
+          const avg = prev?.samples?.length ? averageLatency(prev.samples) : null;
+          const first = await measureCoreRpc(machine.name, cx);
+          pending = first.pending;
+          if (!stillConnected()) return;
+          if (first.ms === null) {
+            this.recordLatencyMiss(key, cx);
+            return;
+          }
+          if (avg === null) {
+            this.recordLatency(key, first.ms);
+            cx.notify();
+            const second = await measureCoreRpc(machine.name, cx);
+            pending = second.pending;
+            if (!stillConnected() || second.ms === null) return;
+            const outlier = Math.abs(second.ms - first.ms) > LATENCY_DEV_THRESHOLD_MS;
+            this.recordLatency(key, second.ms, outlier);
+            cx.notify();
+            return;
+          }
+          if (Math.abs(first.ms - avg) > LATENCY_DEV_THRESHOLD_MS) {
+            const second = await measureCoreRpc(machine.name, cx);
+            pending = second.pending;
+            if (!stillConnected()) return;
+            if (second.ms === null) {
+              this.recordLatencyMiss(key, cx);
+              return;
+            }
+            const regimeShift = Math.abs(second.ms - avg) > LATENCY_DEV_THRESHOLD_MS;
+            this.recordLatency(key, second.ms, regimeShift);
+            cx.notify();
+            return;
+          }
+          this.recordLatency(key, first.ms);
+          cx.notify();
+        } finally {
+          if (pending) await pending.catch(() => {});
+          this.latencyInFlight.delete(key);
+        }
+      });
+    }
+  }
+
+  rebuilt(machine) {
+    return machine?.state === "unreachable" && /^a different core answers there \("[^"]+"\)$/.test(machine.why ?? "");
+  }
+
+  reconnect(machine, cx) {
+    const name = machine.name;
+    if (this.reconnecting[name]?.busy) return;
+    const state = this.reconnecting[name] ??= { machine, removed: false };
+    state.busy = true;
+    state.error = null;
+    this.save("machines.reconnecting", this.reconnecting);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const ask = async (args) => {
+          const r = await hc([...args, "--json"]);
+          if (r.code !== 0) {
+            let error;
+            try { error = JSON.parse(r.stdout || r.stderr).error?.message; } catch {}
+            throw new Error(error || r.stderr || r.stdout || "Couldn't connect.");
+          }
+        };
+        if (!state.removed) {
+          await ask(["machine", "rm", name]);
+          state.removed = true;
+          this.save("machines.reconnecting", this.reconnecting);
+        }
+        const args = ["machine", "add"];
+        if (machine.via) args.push("--via", machine.target);
+        else args.push(machine.target);
+        args.push("--name", name);
+        if (machine.session) args.push("--session", machine.session);
+        if (machine.temporary) args.push("--temp");
+        await ask(args);
+        this.foldState[foldKey(name)] = false;
+        this.save("machines.foldState", this.foldState);
+        delete this.reconnecting[name];
+      } catch (e) {
+        state.error = String(e.message ?? e);
+        state.busy = false;
+      }
+      this.save("machines.reconnecting", this.reconnecting);
+      this.refreshMachines(cx);
+      cx.notify();
+    });
+  }
+
+  refreshGit(keys, cx) {
+    for (const k of keys) this.pending.add(k);
+    if (this.refreshing) return;
+    this.refreshing = true;
+    cx.spawn(async (cx) => {
+      while (this.pending.size) {
+        const keys = [...this.pending];
+        this.pending.clear();
+        let next = 0;
+        await Promise.all(Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
+          while (next < keys.length) await this.check(keys[next++], cx);
+        }));
+      }
+      this.refreshing = false;
+      cx.notify();
+    });
+  }
+
+  async check(key, cx) {
+    const [on, cwd] = JSON.parse(key);
+    this.checked[key] = Date.now();
+    this.unsure.delete(key);
+    try {
+      const [r, common] = await both(
+        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
+        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+      );
+      if (r.code !== 0 || common.code !== 0) {
+        if (!/not a git repository/i.test(r.code !== 0 ? r.stderr : common.stderr)) {
+          this.unsure.add(key);
+          this.git[key] ??= null;
+        } else this.git[key] = null;
+        return;
+      }
+      const top = r.stdout.replace(/\n$/, ""), repo = common.stdout.replace(/\n$/, "");
+      const [branch, counts] = await both(
+        exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
+        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
+      );
+      const name = repoName(repo);
+      const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
+      const info = { name, branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : "(detached)", ahead, behind, repo: JSON.stringify([on, repo]), linked: repo !== `${top}/.git` };
+      this.git[key] = info;
+      if (!on) this.watch(repo, cx);
+    } catch {
+      this.git[key] ??= null;
+      this.unsure.add(key);
+    }
+  }
+
+  watch(repo, cx) {
+    if (this.watching.has(repo)) return;
+    const pending = watchFolder(repo);
+    this.watching.set(repo, pending);
+    cx.spawn(async (cx) => {
+      let current = pending;
+      try {
+        for (;;) {
+          await current;
+          if (this.watching.get(repo) !== current) return;
+          const mine = JSON.stringify([null, repo]);
+          const keys = Object.keys(this.git).filter((k) => this.git[k]?.repo === mine);
+          if (!keys.length) break;
+          this.refreshGit(keys, cx);
+          current = watchFolder(repo);
+          this.watching.set(repo, current);
+        }
+      } catch {}
+      if (this.watching.get(repo) === current) this.watching.delete(repo);
+    });
+  }
+
+  menu(w) {
+    openOverlay({ mod: MOD, kind: "popup", width: 216, height: 260, props: { menu: "space", space: w.id } });
+  }
+
+  tabMenu(tab, space) {
+    openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: tab.id, space: space.id } } });
+  }
+
+  paneMenu(p) {
+    openOverlay({ mod: "menu", kind: "popup", width: 220, props: { tab: "pane", target: { pane: p.pane, terminal: p.terminal } } });
+  }
+
+  openMachineMenu(m, machine, visual) {
+    openOverlay({
+      mod: MOD,
+      kind: "popup",
+      width: 224,
+      height: 360,
+      props: {
+        machineMenu: {
+          name: m,
+          host: machine?.host ?? null,
+          target: machine?.target ?? null,
+          defaultKind: visual.kind,
+          defaultTone: visual.tone,
+        },
+      },
+    });
+  }
+
+  orderingDue(now, ms) {
+    return this.ordering && now - this.ordering.at >= 1000
+      && this.ordering.machines.every((name) => ms.some((m) => m.name === name && m.layout === "ready"));
+  }
+
+  ordered(sp, ms, ps) {
+    const { locations } = spaceLocations(sp, ps);
+    const now = Date.now();
+    const list = sp.map((w, i) => {
+      const key = locations[i].key;
+      if (!this.shown.has(w.id) && (key in this.git || now - (this.born[w.id] ??= now) > 1500))
+        this.shown.add(w.id);
+      return { w, i, g: this.git[key] ?? null };
+    });
+    const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
+    const nested = (r) => r.g?.linked && mains.has(r.g.repo);
+    const worktrees = new Map();
+    for (const r of list) {
+      if (!nested(r)) continue;
+      if (!worktrees.has(r.g.repo)) worktrees.set(r.g.repo, []);
+      worktrees.get(r.g.repo).push({ ...r, tree: true });
+    }
+    const out = [];
+    const placed = new Set();
+    for (const r of list) {
+      if (nested(r)) continue;
+      out.push({ ...r, tree: false });
+      if (!r.g || r.g.linked || placed.has(r.g.repo)) continue;
+      placed.add(r.g.repo);
+      for (const k of worktrees.get(r.g.repo) ?? []) out.push(k);
+    }
+    const order = sp.map((w) => w.id);
+    const target = out.map((r) => r.w.id);
+    const key = JSON.stringify([order, target, ms]);
+    if (order.every((id, i) => id === target[i])) {
+      this.ordering = null;
+    } else if (this.ordering?.key !== key || this.orderingDue(now, ms)) {
+      const moved = new Set();
+      this.ordering = { key, at: Date.now(), machines: [] };
+      for (let i = 0; i < out.length; i++) {
+        const from = order.indexOf(out[i].w.id);
+        if (from === i) continue;
+        run("space.move", { id: out[i].w.id, index: i + 1 });
+        moved.add(out[i].w.machine ?? null);
+        order.splice(i, 0, order.splice(from, 1)[0]);
+      }
+      this.ordering.machines = [...moved];
+    }
+    return out.filter((r) => this.shown.has(r.w.id));
+  }
+
+  // O(N) snapshot built once per render: indexes panes, agents, parent-chain helpers,
+  // publishes priority agent navigation order, and derives Attention + Patrol collections.
+  snapshot(sp) {
+    const ps = panes();
+    const allTerms = terminals();
+    const foc = focused();
+    const now = Date.now();
+    if (this.persist) this.restorePins(allTerms);
+
+    const activeSpace = sp.find((s) => s.active)?.id ?? null;
+    if (activeSpace !== this.lastActiveSpace) {
+      this.lastActiveSpace = activeSpace;
+      this.collapsedActive.clear();
+    }
+
+    const agentList = agents().map((agent) => {
+      const req = this.pendingPins.get(agent.address);
+      if (!req?.visible) return agent;
+      if (req.accepted && agent.pinned === req.pinned) {
+        this.pendingPins.delete(agent.address);
+        return agent;
+      }
+      return { ...agent, pinned: req.pinned };
+    });
+    this.trackAgents(agentList, now);
+
+    const spaceById = new Map(sp.map((s) => [s.id, s]));
+    const tabById = new Map();
+    const spaceByTab = new Map();
+    for (const s of sp) {
+      for (const tab of s.tabs ?? []) {
+        tabById.set(tab.id, tab);
+        spaceByTab.set(tab.id, s);
+      }
+    }
+
+    const panesByTab = new Map();
+    const paneByTerm = new Map();
+    const termByAddr = new Map(allTerms.map((term) => [term.address, term]));
+    for (const p of ps) {
+      if (!panesByTab.has(p.tab)) panesByTab.set(p.tab, []);
+      panesByTab.get(p.tab).push(p);
+      if (p.terminal) paneByTerm.set(p.terminal, p);
+    }
+
+    const agentByPane = new Map();
+    const agentByAddr = new Map();
+    const listedStatus = new Map();
+    for (const a of agentList) {
+      agentByPane.set(a.pane, a);
+      agentByAddr.set(a.address, a);
+      listedStatus.set(a.address, a.status);
+    }
+
+    // Parent-child helper family tree (catches panless sub-agents whose status doesn't bubble in SpaceInfo)
+    const families = new Map();
+    for (const term of allTerms) {
+      if (!term.parent || term.state !== "live") continue;
+      if (!families.has(term.parent)) families.set(term.parent, []);
+      families.get(term.parent).push(term);
+    }
+
+    const descendantsCache = new Map();
+    const descendantsOf = (addr, seen = new Set()) => {
+      if (descendantsCache.has(addr)) return descendantsCache.get(addr);
+      if (seen.has(addr)) return [];
+      seen.add(addr);
+      const out = [];
+      for (const kid of families.get(addr) ?? []) {
+        const st = helperStatus(kid, listedStatus);
+        out.push({ terminal: kid, status: st });
+        for (const sub of descendantsOf(kid.address, seen)) out.push(sub);
+      }
+      descendantsCache.set(addr, out);
+      return out;
+    };
+
+    const helpersByAddr = new Map();
+    const nestedAddrs = new Set();
+    for (const a of agentList) {
+      const kids = descendantsOf(a.address);
+      helpersByAddr.set(a.address, kids);
+      for (const k of kids) nestedAddrs.add(k.terminal.address);
+    }
+
+    const effectiveAgentStatus = (a) => {
+      const kids = helpersByAddr.get(a.address) ?? [];
+      return maxStatus(a.status, ...kids.map((k) => (k.status === "done" ? "idle" : k.status)));
+    };
+
+    // Priority order for agent.next / agent.prev / agent.select (decoupled from tree visual order)
+    const navOrder = agentList
+      .filter((a) => a.pinned || !nestedAddrs.has(a.address))
+      .map((a) => ({ agent: a, state: effectiveAgentStatus(a) }))
+      .sort((a, b) => (b.agent.pinned - a.agent.pinned)
+        || (urgency(b.state) - urgency(a.state))
+        || ((this.changed[b.agent.address]?.at ?? 0) - (this.changed[a.agent.address]?.at ?? 0))
+        || (b.agent.seq - a.agent.seq));
+    setAgentOrder(navOrder.map(({ agent }) => agent.address));
+
+    // Bottom-up status maps (including sub-agent bubbling)
+    const tabStatusMap = new Map();
+    const spaceStatusMap = new Map();
+    for (const s of sp) {
+      let sBest = s.status;
+      for (const tab of s.tabs ?? []) {
+        let tBest = tab.status;
+        for (const p of panesByTab.get(tab.id) ?? []) {
+          tBest = maxStatus(tBest, p.status);
+          const ag = agentByPane.get(p.pane);
+          if (ag) tBest = maxStatus(tBest, effectiveAgentStatus(ag));
+          else if (p.terminal) {
+            for (const k of descendantsOf(p.terminal)) {
+              tBest = maxStatus(tBest, k.status === "done" ? "idle" : k.status);
+            }
+          }
+        }
+        tabStatusMap.set(tab.id, tBest);
+        sBest = maxStatus(sBest, tBest);
+      }
+      spaceStatusMap.set(s.id, sBest);
+    }
+
+    // Attention strip items (pinned + blocked agents + blocked panless sub-agents + unread done)
+    const attention = [];
+    const seenAttn = new Set();
+    const pushAttn = (item) => {
+      if (seenAttn.has(item.address)) return;
+      seenAttn.add(item.address);
+      attention.push(item);
+    };
+    const labelForAgent = (a) => {
+      const tab = tabById.get(a.tab);
+      const tabPanes = panesByTab.get(a.tab) ?? [];
+      const p = tabPanes.find((x) => x.pane === a.pane);
+      return tabPanes.length > 1 && p ? paneTitle(p) : (tab ? tabTitle(tab, p ?? leadPane(tabPanes)) : (a.title || a.program?.name || a.address));
+    };
+
+    for (const { agent: a } of navOrder) {
+      const spObj = spaceById.get(a.space);
+      // Keep All-mode Attention strip strictly for hard interrupts (blocked) + user-pinned favorites;
+      // unread `done` items live in the dedicated `待处理` inbox pill right above the tree.
+      if (a.pinned || a.status === "blocked") {
+        pushAttn({
+          kind: "agent",
+          address: a.address,
+          pane: a.pane,
+          space: a.space,
+          machine: spObj?.machine ?? null,
+          spaceName: a.space_name,
+          title: labelForAgent(a),
+          program: a.program,
+          status: a.status,
+          pinned: a.pinned,
+          focused: a.focused,
+          ageText: a.status === "idle" ? "" : this.agentAge(a, now),
+          agent: a,
+          sortKey: (a.status === "blocked" ? 30 : 20) * 1e13 + (this.changed[a.address]?.at ?? 0),
+        });
+      }
+      // Surface blocked panless sub-agents even if their parent isn't blocked!
+      for (const kid of helpersByAddr.get(a.address) ?? []) {
+        if (kid.status !== "blocked") continue;
+        const kt = kid.terminal;
+        const hasPane = paneByTerm.get(kt.address);
+        pushAttn({
+          kind: "helper",
+          address: kt.address,
+          pane: hasPane?.pane ?? null,
+          space: a.space,
+          machine: spObj?.machine ?? null,
+          spaceName: a.space_name,
+          title: kt.name || kt.template || kt.program?.name || kt.address,
+          program: kt.program,
+          status: "blocked",
+          pinned: false,
+          focused: foc?.agent === kt.address || foc?.terminal === kt.address,
+          ageText: "",
+          agent: null,
+          sortKey: 29 * 1e13,
+        });
+      }
+    }
+    attention.sort((a, b) => b.sortKey - a.sortKey);
+
+    // Flat Pane-level (non-sub) Action Queues: `pendingItems` (blocked/error + unread done) and `workingItems` (working)
+    const spacePaneTermsBySpace = new Map();
+    for (const p of ps) {
+      const sObj = spaceByTab.get(p.tab);
+      if (!sObj || !p.terminal) continue;
+      if (!spacePaneTermsBySpace.has(sObj.id)) spacePaneTermsBySpace.set(sObj.id, new Set());
+      spacePaneTermsBySpace.get(sObj.id).add(p.terminal);
+    }
+    const childPaneIdsGlobal = new Set();
+    for (const p of ps) {
+      const sObj = spaceByTab.get(p.tab);
+      if (!sObj || !p.terminal) continue;
+      const peerSet = spacePaneTermsBySpace.get(sObj.id);
+      let cur = termByAddr.get(p.terminal)?.parent;
+      const seen = new Set([p.terminal]);
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (peerSet?.has(cur)) {
+          childPaneIdsGlobal.add(p.pane);
+          break;
+        }
+        cur = termByAddr.get(cur)?.parent;
+      }
+    }
+
+    const pendingItems = [];
+    const workingItems = [];
+    for (const p of ps) {
+      if (childPaneIdsGlobal.has(p.pane)) continue;
+      const tab = tabById.get(p.tab);
+      const spObj = spaceByTab.get(p.tab);
+      if (!tab || !spObj) continue;
+
+      const ag = agentByPane.get(p.pane);
+      const coreTerm = p.terminal ? termByAddr.get(p.terminal) : null;
+      const subs = p.terminal ? descendantsOf(p.terminal) : [];
+      const tabTopCount = (panesByTab.get(tab.id) ?? []).filter((x) => !childPaneIdsGlobal.has(x.pane)).length;
+      const inSplit = tabTopCount > 1;
+      const title = inSplit ? (p.name || coreTerm?.name || paneTitle(p)) : tabTitle(tab, p);
+      const ownStatus = ag ? ag.status : (p.status ?? null);
+      const isError = coreTerm?.report?.state === "error" || coreTerm?.status === "error";
+      const blockKind = coreTerm?.report?.kind ?? (isError ? "error" : null);
+      const progress = typeof coreTerm?.report?.progress === "number" ? coreTerm.report.progress : null;
+      const blockedSubs = subs.filter((k) => k.status === "blocked");
+      const workingSubs = subs.filter((k) => k.status === "working");
+      const isFocused = Boolean(spObj.active && tab.active && (p.focused || foc?.pane === p.pane));
+
+      const formatSubHint = (list) => {
+        if (!list.length) return null;
+        const first = list[0];
+        const kt = first.terminal;
+        const lp = paneByTerm.get(kt.address);
+        const name = lp?.name || kt.name || kt.template || kt.program?.name || kt.address;
+        return {
+          address: kt.address,
+          pane: lp?.pane ?? null,
+          label: list.length > 1 ? `${name} +${list.length - 1}` : name,
+          status: first.status,
+        };
+      };
+
+      const sinceMs = (ag?.since ?? (p.terminal ? this.changed[p.terminal]?.at : null) ?? coreTerm?.status_ms ?? null);
+      const elapsedMs = sinceMs ? Math.max(0, now - sinceMs) : 0;
+      const ageText = sinceMs ? age(elapsedMs) : "";
+      const turn = coreTerm?.turn ?? 0;
+      const reportMsg = cleanReportMsg(coreTerm?.report?.msg, title);
+
+      // Pending inbox: blocked / error / unread done / blocked sub
+      if (ownStatus === "blocked" || isError || ownStatus === "done" || blockedSubs.length > 0) {
+        const isBlocked = ownStatus === "blocked" || isError || blockedSubs.length > 0;
+        const leadSub = formatSubHint(blockedSubs);
+        pendingItems.push({
+          id: `inbox-pending-${p.pane}`,
+          pane: p,
+          tab,
+          space: spObj,
+          inSplit,
+          title,
+          program: p.program,
+          status: isBlocked ? "blocked" : "done",
+          blockKind: isBlocked ? (blockKind || (blockedSubs.length > 0 && ownStatus !== "blocked" ? "sub blocked" : null)) : null,
+          progress: null,
+          ageText,
+          turn,
+          reportMsg,
+          longRunning: false,
+          isFocused,
+          leadSub,
+          sortKey: (isBlocked ? 2 : 1) * 1e14 + (sinceMs ?? 0) + (ag?.seq ?? 0),
+        });
+      }
+
+      // Working monitor: own working or active working sub
+      if (ownStatus === "working" || workingSubs.length > 0) {
+        const ownWorking = ownStatus === "working";
+        const leadSub = formatSubHint(workingSubs);
+        workingItems.push({
+          id: `inbox-working-${p.pane}`,
+          pane: p,
+          tab,
+          space: spObj,
+          inSplit,
+          title,
+          program: p.program,
+          status: "working",
+          blockKind: null,
+          progress,
+          ageText,
+          turn,
+          reportMsg,
+          longRunning: elapsedMs >= 15 * 60000,
+          isFocused,
+          leadSub,
+          sortKey: (ownWorking ? 2 : 1) * 1e14 + (sinceMs ?? 0) + (ag?.seq ?? 0),
+        });
+      }
+    }
+    pendingItems.sort((a, b) => b.sortKey - a.sortKey);
+    workingItems.sort((a, b) => b.sortKey - a.sortKey);
+    this.lastSummarySnap = { pendingItems, workingItems };
+
+    const pendingBlocked = pendingItems.filter((x) => x.status === "blocked").length;
+
+    // Rail mini agents: blocked / pinned / done / working (compact top rail strip)
+    const railAgents = navOrder
+      .filter(({ agent: a, state }) => a.pinned || (state && state !== "idle"))
+      .slice(0, 6);
+
+    return {
+      ps, foc, now, spaceById, tabById, spaceByTab,
+      panesByTab, paneByTerm, termByAddr, agentByPane, agentByAddr,
+      helpersByAddr, descendantsOf, effectiveAgentStatus,
+      tabStatusMap, spaceStatusMap,
+      attention, pendingItems, workingItems, railAgents,
+      counts: { pending: pendingItems.length, pendingBlocked, working: workingItems.length, total: agentList.length },
+      focusKey: `${foc?.space ?? activeSpace ?? ""}|${foc?.tab ?? ""}|${foc?.pane ?? ""}`,
+    };
+  }
+
+  // Flat 1-level Pane-granularity cards for `待处理` (Pending) and `执行中` (Working)
+  inboxRows(t, snap, colors) {
+    const isPending = this.filterMode === "pending";
+    const items = isPending ? snap.pendingItems : snap.workingItems;
+    const dark = luminance(t?.chrome) < 0.2;
+    this.activeAt = -1;
+
+    if (!items.length) {
+      const msg = isPending ? "全部已处理 ✓" : "当前没有执行中的任务";
+      return [
+        v_flex().px(10).py(22).gap(8).items_center().justify_center()
+          .child(div().text_size(12).text_color(t.dim).child(msg))
+          .child(div().id("sheet-filter-reset").px(9).py(4).rounded(6).cursor_pointer()
+            .bg(t.hover).text_size(11).text_color(t.muted).hover((s) => s.bg(t.selected).text_color(t.foreground))
+            .on_click((_e, cx) => this.setFilterMode("all", cx))
+            .child("查看全部")),
+      ];
+    }
+
+    const cardBg = dark ? t.foreground + "06" : t.background + "CC";
+    const cardBorder = dark ? t.foreground + "0F" : t.foreground + "14";
+    const cardHoverBg = dark ? t.foreground + "0E" : t.background;
+    const cardHoverBorder = dark ? t.foreground + "1E" : t.foreground + "24";
+
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const isBlocked = item.status === "blocked";
+      const hovered = this.hoveredInboxCard === item.id;
+      const pic = appIcon(item.program, 13.5, t)
+        ?? svg(C(item.pane.terminal === null ? "file-text" : "terminal")).size(12.5).flex_none().text_color(item.isFocused ? t.foreground : t.muted);
+      const spaceColor = markFill(t, colors[item.space.id]);
+      const locParts = [
+        item.space.machine,
+        item.space.name,
+        item.inSplit && item.tab.named ? item.tab.name : null,
+      ].filter(Boolean);
+      const locText = locParts.join(" · ");
+      const metricText = item.progress !== null ? `${item.progress}%` : item.ageText;
+      const cachedSummary = item.pane.terminal ? this.summaries[item.pane.terminal]?.text : "";
+      const summaryText = cachedSummary || item.reportMsg || "";
+      const hasSummary = Boolean(summaryText);
+
+      const card = v_flex()
+        .id(item.id)
+        .relative()
+        .w_full()
+        .h(hasSummary ? 66 : 46)
+        .mb(5)
+        .pl(isBlocked ? 11 : 9)
+        .pr(8)
+        .gap(hasSummary ? 3 : 2)
+        .justify_center()
+        .rounded(9)
+        .border_1()
+        .flex_none()
+        .cursor_pointer()
+        .tooltip([item.title, summaryText, locText, item.blockKind].filter(Boolean).join(" · "))
+        .when(item.isFocused, (el) => el.bg(t.selected).border_color(t.accent + "66"))
+        .when(!item.isFocused, (el) => el.bg(cardBg).border_color(cardBorder).hover((s) => s.bg(cardHoverBg).border_color(cardHoverBorder)))
+        .on_hover((over, cx) => {
+          if (over) this.hoveredInboxCard = item.id;
+          else if (this.hoveredInboxCard === item.id) this.hoveredInboxCard = null;
+          cx.notify();
+        })
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          // Focus the Pane while staying inside Pending/Working/Idle for smooth Inbox Zero flow
+          run("pane.focus", { pane: item.pane.pane });
+        })
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          if (item.inSplit) this.paneMenu(item.pane);
+          else this.tabMenu(item.tab, item.space);
+        })
+        .when(isBlocked, (el) => el.child(
+          div().absolute().left(3).top(8).bottom(8).w(2.5).rounded_full().bg(t.blocked),
+        ))
+        // Line 1: App icon + Title + Hover locate / Age / Status
+        .child(h_flex().h(19).gap(7).items_center()
+          .child(div().flex_none().opacity(item.isFocused ? 1 : 0.85).child(pic))
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium()
+            .text_color(t.foreground)
+            .child(item.title))
+          .when(hovered, (el) => el.child(
+            div().id(`locate-card-${item.pane.pane}`).flex_none().size(18).rounded_full()
+              .flex().items_center().justify_center().text_color(t.dim)
+              .hover((s) => s.bg(t.raised).text_color(t.foreground))
+              .tooltip("Locate in tree")
+              .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+              .on_click((_ev, cx) => {
+                cx.stop_propagation();
+                this.hoveredInboxCard = null;
+                this.locatePaneInTree(item.space.id, item.tab.id, item.pane.pane, cx);
+              })
+              .child(svg(I("crosshair")).size(11.5)),
+          ))
+          .when(!hovered && Boolean(metricText), (el) => el.child(
+            div().flex_none().text_size(11)
+              .when(item.longRunning, (d) => d.font_medium())
+              .text_color(item.longRunning ? t.working : t.dim)
+              .child(metricText),
+          ))
+          .child(mark(t, item.status, true)))
+        // Line 2 (optional): Live 1-line summary of progress / completion / blocker
+        .when(hasSummary, (el) => el.child(
+          h_flex().h(16).pl(20.5).pr(2).items_center()
+            .child(div().flex_1().min_w(0).truncate().text_size(11.5)
+              .text_color(isBlocked ? t.blocked : t.muted)
+              .child(summaryText)),
+        ))
+        // Line 3: Space color mark + 1-line location breadcrumb + optional blockKind / inline sub quick-peek
+        .child(h_flex().h(15).pl(20.5).gap(5).items_center()
+          .child(div().flex_none().size(6).rounded(2).bg(spaceColor))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(locText))
+          .when(Boolean(item.blockKind) && !item.leadSub, (el) => el.child(
+            div().flex_none().px(4).h(14).rounded(3.5).bg(t.blocked + "1A")
+              .flex().items_center().text_size(9.5).text_color(t.blocked)
+              .child(item.blockKind),
+          ))
+          .when(Boolean(item.leadSub), (el) => el.child(
+            h_flex().id(`card-sub-${item.pane.pane}`).flex_none().h(15).px(4).gap(2.5).rounded(4).items_center().cursor_pointer()
+              .bg(item.leadSub.status === "blocked" ? t.blocked + "1E" : t.foreground + "0A")
+              .text_size(9.5)
+              .text_color(item.leadSub.status === "blocked" ? t.blocked : t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(`Sub: ${item.leadSub.label} · Click to quick-peek`)
+              .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+              .on_click((_ev, cx) => {
+                cx.stop_propagation();
+                if (item.leadSub.pane) run("pane.focus", { pane: item.leadSub.pane });
+                else run("terminal.peek", { terminal: item.leadSub.address });
+              })
+              .child(div().max_w(64).truncate().child(`↳ ${item.leadSub.label}`))
+              .child(svg(I("arrow-up-right")).size(7.5)),
+          )));
+
+      if (item.isFocused) this.activeAt = out.length;
+      out.push(card);
+    }
+    return out;
+  }
+
+  // Adaptive Attention / Pinned strip (0..3 rows + "+N more", no section header, 1px hairline below)
+  attentionStrip(t, snap) {
+    const items = snap.attention;
+    if (!items.length) return null;
+    const expanded = this.attentionExpanded;
+    const shown = expanded ? items : items.slice(0, ATTENTION_CAP);
+    const overflow = items.length - shown.length;
+
+    const renderItem = (item) => {
+      const hovered = this.hoveredAgent === `attn:${item.address}`;
+      const isBlocked = item.status === "blocked";
+      const pic = appIcon(item.program, 13, t);
+      return h_flex()
+        .id(`attn-${item.address}`)
+        .relative()
+        .h(25)
+        .pl(isBlocked ? 8 : 6)
+        .pr(6)
+        .gap(6)
+        .rounded(6)
+        .flex_none()
+        .items_center()
+        .cursor_pointer()
+        .when(item.focused, (el) => el.bg(t.selected))
+        .when(!item.focused, (el) => el.hover((s) => s.bg(t.hover)))
+        .tooltip([item.spaceName, item.title, item.machine].filter(Boolean).join(" · "))
+        .on_hover((over, cx) => {
+          const key = `attn:${item.address}`;
+          if (over) this.hoveredAgent = key;
+          else if (this.hoveredAgent === key) this.hoveredAgent = null;
+          cx.notify();
+        })
+        .on_click((_e, cx) => {
+          this.revealTreeTarget(item.space, item.machine);
+          if (item.pane) run("pane.focus", { pane: item.pane });
+          else run("terminal.peek", { terminal: item.address });
+          cx.notify();
+        })
+        .when(isBlocked, (el) => el.child(div().absolute().left(2).top(5).bottom(5).w(2).rounded_full().bg(t.blocked)))
+        .when(Boolean(pic), (el) => el.child(div().flex_none().opacity(item.focused ? 1 : 0.85).child(pic)))
+        .child(h_flex().flex_1().min_w(0).items_center().gap(4)
+          .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(item.spaceName))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(`· ${item.title}`)))
+        .when(hovered && Boolean(item.agent), (el) => el.child(
+          div().id(`attn-pin-${item.address}`).p(2).rounded(4).flex_none().text_color(t.dim).cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(item.pinned ? "Unpin" : "Pin to top")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.togglePin(item.agent, cx); })
+            .child(svg(C(item.pinned ? "pin-off" : "pin")).size(11.5)),
+        ))
+        .when(!hovered && Boolean(item.ageText), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(item.ageText)))
+        .when(!hovered && item.pinned && !item.ageText && item.status === "idle", (el) => el.child(svg(C("pin")).size(10.5).flex_none().text_color(t.dim)))
+        .child(mark(t, item.status, true));
+    };
+
+    return v_flex()
+      .flex_none()
+      .px(6)
+      .pb(5)
+      .mb(4)
+      .gap(1)
+      .border_b(1)
+      .border_color(t.border)
+      .children(shown.map(renderItem))
+      .when(overflow > 0 || (expanded && items.length > ATTENTION_CAP), (el) => el.child(
+        h_flex().id("attn-overflow").h(20).px(6).rounded(5).items_center().justify_between().cursor_pointer()
+          .text_size(10.5).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.muted))
+          .on_click((_e, cx) => { this.attentionExpanded = !this.attentionExpanded; cx.notify(); })
+          .child(overflow > 0 ? `+${overflow} more` : "Show less"),
+      ));
+  }
+
+  deviceBadge(kind, hex, pipColor, pipRing, active, t, size = 28) {
+    const dark = luminance(t?.chrome) < 0.2;
+    const iconSize = size >= 28 ? 14 : 12;
+    const pipSize = size >= 28 ? 8 : 7;
+    const bgFill = active ? hex + (dark ? "22" : "18") : t.hover;
+    const iconColor = active ? hex : t.muted;
+    return div()
+      .relative()
+      .flex_none()
+      .size(size)
+      .rounded_full()
+      .bg(bgFill)
+      .flex()
+      .items_center()
+      .justify_center()
+      .child(svg(I(kind)).size(iconSize).text_color(iconColor))
+      .when(Boolean(pipColor), (el) => el.child(
+        div().absolute().right(-1).bottom(-1).size(pipSize).rounded_full().border(size >= 28 ? 2 : 1.5).border_color(pipRing).bg(pipColor),
+      ));
+  }
+
+  railAgentStrip(t, snap) {
+    if (!snap.railAgents.length) return null;
+    return v_flex()
+      .flex_none()
+      .items_center()
+      .pb(5)
+      .mb(4)
+      .gap(2)
+      .border_b(1)
+      .border_color(t.border)
+      .children(snap.railAgents.map(({ agent: a, state }, i) => h_flex()
+        .id(`rail-agent-${a.address}`)
+        .w(36)
+        .h(24)
+        .px(2)
+        .gap(3)
+        .rounded(6)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(a.focused, (el) => el.bg(t.selected))
+        .when(!a.focused, (el) => el.hover((s) => s.bg(t.hover)))
+        .tooltip(`${a.space_name} · ${a.tab_name}`)
+        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .child(appIcon(a.program, 14, t) ?? div().text_size(11).text_color(a.focused ? t.foreground : t.muted).child(String(i + 1)))
+        .child(mark(t, state, true))));
+  }
+
+  paneMatchesFilter(p, snap) {
+    if (this.filterMode === "all") return true;
+    const ag = snap.agentByPane.get(p.pane);
+    if (this.filterMode === "agents") {
+      return Boolean(ag || p.program?.agent || (p.terminal && snap.descendantsOf(p.terminal).length > 0));
+    }
+    const st = ag ? snap.effectiveAgentStatus(ag) : p.status;
+    if (st && st !== "idle") return true;
+    if (p.terminal) {
+      for (const k of snap.descendantsOf(p.terminal)) {
+        if (k.status && k.status !== "idle" && k.status !== "done") return true;
+      }
+    }
+    return false;
+  }
+
+  tabMatchesFilter(tab, snap) {
+    if (this.filterMode === "all") return true;
+    if (this.filterMode === "running") {
+      const st = snap.tabStatusMap.get(tab.id);
+      if (st && st !== "idle") return true;
+    }
+    const tabPanes = snap.panesByTab.get(tab.id) ?? [];
+    return tabPanes.some((p) => this.paneMatchesFilter(p, snap));
+  }
+
+  spaceMatchesFilter(space, snap) {
+    if (this.filterMode === "all") return true;
+    if (this.filterMode === "running") {
+      const st = snap.spaceStatusMap.get(space.id);
+      if (st && st !== "idle") return true;
+    }
+    return (space.tabs ?? []).some((tb) => this.tabMatchesFilter(tb, snap));
+  }
+
+  // Interactive clickable vertical guide rail: 11px hit slot centered at leftPx
+  // state: "active" | "hoverPath" | "idle"
+  guideSlot(slotId, ownerKey, ownerName, leftPx, state, trimBottom, t, onFold) {
+    const hovered = this.hoveredGuideOwner === ownerKey;
+    const dark = luminance(t?.chrome) < 0.2;
+    const idleColor = t.foreground + (dark ? "15" : "18");
+    const hoverPathColor = t.foreground + (dark ? "3C" : "36");
+    const activeColor = t.accent + (dark ? "8C" : "78");
+    const lineColor = hovered ? t.accent : state === "active" ? activeColor : state === "hoverPath" ? hoverPathColor : idleColor;
+    const lineW = hovered ? 2 : state === "idle" ? 1 : 1.5;
+    const lineLeft = hovered ? 4.5 : 5;
+    return div()
+      .id(slotId)
+      .absolute()
+      .top(0)
+      .bottom(trimBottom ? 3 : 0)
+      .left(leftPx - 5)
+      .w(11)
+      .cursor_pointer()
+      .tooltip(`Fold ${ownerName}`)
+      .on_hover((over, cx) => {
+        if (over) this.hoveredGuideOwner = ownerKey;
+        else if (this.hoveredGuideOwner === ownerKey) this.hoveredGuideOwner = null;
+        cx.notify();
+      })
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        if (this.pressed !== null) return;
+        cx.stop_propagation();
+        this.hoveredGuideOwner = null;
+        onFold(cx);
+      })
+      .child(div().absolute().top(0).bottom(0).left(lineLeft).w(lineW).bg(lineColor));
+  }
+
+  // Classify a Space's Tabs & Panes into clean L2 peer groups (sibling splits stay flat at L2;
+  // kept sub-windows whose ancestor terminal lives in this Space move to that ancestor's L3 Sub tray).
+  spaceWorkLayout(space, snap, filtering) {
+    const allTabs = space.tabs ?? [];
+    const activeTabs = allTabs.filter((tb) => !tb.settled);
+    const settledTabs = allTabs.filter((tb) => tb.settled);
+    const settledShown = this.settledOpen.has(space.id);
+    const visibleTabs = filtering
+      ? allTabs.filter((tb) => this.tabMatchesFilter(tb, snap))
+      : (settledShown ? [...activeTabs, ...settledTabs] : activeTabs);
+
+    const spacePaneTerms = new Set();
+    for (const tb of visibleTabs) {
+      for (const p of snap.panesByTab.get(tb.id) ?? []) {
+        if (p.terminal) spacePaneTerms.add(p.terminal);
+      }
+    }
+
+    const childPaneIds = new Set();
+    for (const tb of visibleTabs) {
+      for (const p of snap.panesByTab.get(tb.id) ?? []) {
+        if (!p.terminal) continue;
+        let cur = snap.termByAddr.get(p.terminal)?.parent;
+        const seen = new Set([p.terminal]);
+        while (cur && !seen.has(cur)) {
+          seen.add(cur);
+          if (spacePaneTerms.has(cur)) {
+            childPaneIds.add(p.pane);
+            break;
+          }
+          cur = snap.termByAddr.get(cur)?.parent;
+        }
+      }
+    }
+
+    const groups = [];
+    let l2Count = 0;
+    for (const tb of visibleTabs) {
+      const rawPanes = snap.panesByTab.get(tb.id) ?? [];
+      if (!rawPanes.length) {
+        groups.push({ tab: tb, panes: [], empty: true });
+        l2Count++;
+        continue;
+      }
+      let topPanes = rawPanes.filter((p) => !childPaneIds.has(p.pane));
+      if (filtering) {
+        const matched = topPanes.filter((p) => this.paneMatchesFilter(p, snap));
+        if (matched.length) topPanes = matched;
+      }
+      if (!topPanes.length) continue;
+      groups.push({ tab: tb, panes: topPanes, empty: false });
+      l2Count += topPanes.length;
+    }
+
+    return { activeTabs, settledTabs, settledShown, groups, l2Count };
+  }
+
+  // Render L3 Sub layer as a playing-card deck tray (fans horizontally on open, stacks back on fold)
+  subTileRows(t, snap, space, parentKey, parentLabel, subs, fan, isLastL2InSpace, inSplit, splitActive, isLastInSplit, nested, width, onFoldSubs, out) {
+    const dark = luminance(t?.chrome) < 0.2;
+    const l1Rail = nested ? 21 : 13;
+    const splitBarLeft = nested ? 28 : 20;
+    const l2Rail = nested ? (inSplit ? 38 : 33) : (inSplit ? 30 : 25);
+    const trayMl = nested ? (inSplit ? 45 : 40) : (inSplit ? 37 : 32);
+    const splitBarColor = splitActive ? t.accent + (dark ? "7A" : "6A") : t.foreground + (dark ? "24" : "20");
+
+    const TILE_W = 34;
+    const TILE_H = 28;
+    const TILE_GAP = 5;
+    const ROW_H = 35;
+    const availW = Math.max(120, width - 12 - trayMl);
+    const perRow = Math.max(3, Math.floor((availW + TILE_GAP) / (TILE_W + TILE_GAP)));
+    const settled = fan >= 0.98;
+    const cardAlpha = Math.min(1, 0.18 + fan * 0.82);
+
+    const tiles = subs.map((k) => {
+      const kt = k.terminal;
+      const listedPane = snap.paneByTerm.get(kt.address);
+      const isPane = Boolean(listedPane);
+      const subFocused = Boolean(
+        (listedPane && (listedPane.focused || snap.foc?.pane === listedPane.pane))
+        || snap.foc?.agent === kt.address
+        || (!listedPane && snap.foc?.terminal === kt.address),
+      );
+      const subName = listedPane?.name || kt.name || kt.template || kt.program?.name || kt.address;
+      const st = k.status;
+      return {
+        id: `sub-${parentKey}-${kt.address}`,
+        terminal: kt,
+        listedPane,
+        isPane,
+        subFocused,
+        subName,
+        status: st,
+      };
+    });
+
+    const chunks = [];
+    for (let i = 0; i < tiles.length; i += perRow) chunks.push(tiles.slice(i, i + perRow));
+    const activeChunkIdx = chunks.findIndex((ch) => ch.some((x) => x.subFocused));
+    const isHoveredParent = this.hoveredPathItem === parentKey;
+
+    for (let ci = 0; ci < chunks.length; ci++) {
+      const chunk = chunks[ci];
+      const isLastChunk = ci === chunks.length - 1;
+      const l2State = (activeChunkIdx !== -1 && ci <= activeChunkIdx)
+        ? "active"
+        : isHoveredParent ? "hoverPath" : "idle";
+      const deckW = Math.max(TILE_W, chunk.length * TILE_W + Math.max(0, chunk.length - 1) * TILE_GAP);
+
+      const row = h_flex()
+        .relative()
+        .w_full()
+        .h(ROW_H)
+        .flex_none()
+        .items_center()
+        .child(this.guideSlot(
+          `g-l1-${space.id}-sub-${parentKey}-${ci}`,
+          `space:${space.id}`,
+          space.name,
+          l1Rail,
+          "idle",
+          isLastL2InSpace && isLastChunk,
+          t,
+          (cx) => this.toggleSpaceOpen(space, cx),
+        ))
+        .when(inSplit, (el) => el.child(
+          div().absolute().top(0).bottom(isLastInSplit && isLastChunk ? 3 : 0).left(splitBarLeft).w(2).bg(splitBarColor),
+        ))
+        .child(this.guideSlot(
+          `g-l2-sub-${parentKey}-${ci}`,
+          `subs:${parentKey}`,
+          parentLabel,
+          l2Rail,
+          l2State,
+          isLastChunk,
+          t,
+          onFoldSubs,
+        ))
+        .child(div()
+          .relative()
+          .ml(trayMl)
+          .w(deckW)
+          .h(ROW_H)
+          .flex_none()
+          .children(chunk.map((item, ti) => {
+            const tileHovered = settled && this.hoveredSubTile === item.id;
+            const killId = `kill-${item.id}`;
+            const killHovered = tileHovered && this.hoveredKillBtn === killId;
+            const killing = this.killingSub.has(item.terminal.address);
+            const isBlocked = item.status === "blocked";
+            const isWorking = item.status === "working";
+            const isDone = item.status === "done";
+            const pic = appIcon(item.terminal.program, 13, t)
+              ?? svg(C("terminal")).size(12.5).flex_none().text_color(item.subFocused ? t.foreground : t.muted);
+
+            const closedX = ti * 5;
+            const openX = ti * (TILE_W + TILE_GAP);
+            const curX = Math.round(closedX + (openX - closedX) * fan);
+            const curY = Math.round(3.5 - (1 - fan) * 4);
+
+            const bgIdle = isBlocked
+              ? t.blocked + "18"
+              : item.isPane
+                ? (dark ? t.foreground + "0D" : t.background)
+                : (dark ? t.foreground + "07" : t.background + "B8");
+            const borderIdle = isBlocked
+              ? t.blocked + "88"
+              : isWorking
+                ? t.working + "48"
+                : item.isPane
+                  ? t.foreground + "22"
+                  : t.foreground + "14";
+            const bgHover = isBlocked
+              ? t.blocked + "26"
+              : (dark ? t.foreground + "14" : t.background);
+            const borderHover = isBlocked
+              ? t.blocked
+              : t.foreground + "2E";
+
+            const pipColor = isBlocked ? t.blocked : isWorking ? t.working : isDone ? t.done : null;
+            const tip = [
+              item.subName,
+              item.isPane ? "Sub-window" : "Background",
+              item.status && item.status !== "idle" ? item.status : null,
+              item.isPane ? "Click to focus · Right-click menu" : "Click to quick-peek · Right-click menu",
+            ].filter(Boolean).join(" · ");
+
+            return div()
+              .id(item.id)
+              .absolute()
+              .left(curX)
+              .top(curY)
+              .w(TILE_W)
+              .h(TILE_H)
+              .rounded(7)
+              .border_1()
+              .opacity(killing ? 0.45 : cardAlpha)
+              .cursor_pointer()
+              .tooltip(tip)
+              .when(item.subFocused, (el) => el.bg(t.selected).border_color(t.accent + "99"))
+              .when(!item.subFocused, (el) => el.bg(bgIdle).border_color(borderIdle).hover((s) => s.bg(bgHover).border_color(borderHover)))
+              .on_hover((over, cx) => {
+                if (over) {
+                  this.hoveredSubTile = item.id;
+                  this.hoveredPathSpace = space.id;
+                  this.hoveredPathItem = parentKey;
+                } else {
+                  if (this.hoveredSubTile === item.id) this.hoveredSubTile = null;
+                  if (this.hoveredKillBtn === killId) this.hoveredKillBtn = null;
+                  if (this.hoveredPathItem === parentKey && this.hoveredL2Row !== parentKey) this.hoveredPathItem = null;
+                  if (this.hoveredPathSpace === space.id && this.hoveredSpaceRow !== space.id && this.hoveredPathItem === null) {
+                    this.hoveredPathSpace = null;
+                  }
+                }
+                cx.notify();
+              })
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                if (this.pressed !== null || killing) return;
+                cx.stop_propagation();
+                if (item.listedPane) run("pane.focus", { pane: item.listedPane.pane });
+                else run("terminal.peek", { terminal: item.terminal.address });
+              })
+              .on_mouse_down("right", (_e, cx) => {
+                cx.stop_propagation();
+                this.openSubMenu(item);
+              })
+              // Center-left program/terminal glyph
+              .child(div().absolute().left(7).top(0).bottom(0).flex().items_center()
+                .opacity(item.subFocused || tileHovered ? 1 : 0.78).child(pic))
+              // Top-right quick-access arrow (always crisp on bg tasks, brightens on hover)
+              .child(div().absolute().top(2.5).right(2.5)
+                .opacity(tileHovered ? 1 : (item.isPane ? 0.45 : 0.72))
+                .text_color(tileHovered ? t.foreground : t.muted)
+                .child(svg(I("arrow-up-right")).size(8)))
+              // Bottom-right status pip
+              .when(Boolean(pipColor), (el) => el.child(
+                div().absolute().bottom(3.5).right(3.5).size(5.5).rounded_full().bg(pipColor),
+              ))
+              .when(!pipColor, (el) => el.child(
+                div().absolute().bottom(3.5).right(3.5).size(5).rounded_full().border_1().border_color(t.dim).opacity(0.55),
+              ))
+              // Subtle bottom mount bar distinguishing mounted visible sub-windows from pure bg tasks
+              .when(item.isPane, (el) => el.child(
+                div().absolute().bottom(2).left(12).w(10).h(1.5).rounded_full()
+                  .bg(item.subFocused ? t.accent : t.dim).opacity(item.subFocused ? 0.95 : 0.45),
+              ))
+              // Top-left macOS-style kill corner badge (revealed strictly on tile hover)
+              .when(tileHovered && !killing, (el) => el.child(
+                div()
+                  .id(killId)
+                  .absolute()
+                  .top(-3.5)
+                  .left(-3.5)
+                  .size(14)
+                  .rounded_full()
+                  .border_1()
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .cursor_pointer()
+                  .bg(killHovered ? t.ansi1 : t.raised)
+                  .border_color(killHovered ? t.ansi1 : t.border)
+                  .tooltip(`Kill ${item.subName}`)
+                  .on_hover((over, cx) => {
+                    if (over) this.hoveredKillBtn = killId;
+                    else if (this.hoveredKillBtn === killId) this.hoveredKillBtn = null;
+                    cx.notify();
+                  })
+                  .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                  .on_click((_ev, cx) => {
+                    cx.stop_propagation();
+                    this.hoveredKillBtn = null;
+                    this.hoveredSubTile = null;
+                    this.killSub(item.terminal.address, item.isPane, cx);
+                  })
+                  .child(svg(I("x")).size(7.5).text_color(killHovered ? "#ffffff" : t.muted)),
+              ));
+          })));
+
+      if (chunk.some((x) => x.subFocused)) this.activeAt = out.length;
+      out.push(row);
+    }
+  }
+
+  // Render L2 Work Surface rows (single tabs & flat peer split-groups) + L3 Sub square tile trays
+  pushSpaceChildren(t, snap, space, nested, width, out) {
+    const filtering = this.filterMode !== "all";
+    const dark = luminance(t?.chrome) < 0.2;
+    const { settledTabs, settledShown, groups } = this.spaceWorkLayout(space, snap, filtering);
+    const l1Rail = nested ? 21 : 13;
+    const pillMl = nested ? 28 : 20;
+    const splitBarLeft = nested ? 28 : 20;
+    const splitPillMl = nested ? 33 : 25;
+
+    // Flatten L2 items for clean focus-trail & hover-trail index math
+    const flatItems = [];
+    for (const g of groups) {
+      if (g.empty) {
+        flatItems.push({ kind: "empty", tab: g.tab, key: `tab:${g.tab.id}`, inSplit: false });
+      } else {
+        const inSplit = g.panes.length > 1;
+        for (let pi = 0; pi < g.panes.length; pi++) {
+          const p = g.panes[pi];
+          flatItems.push({
+            kind: "pane",
+            tab: g.tab,
+            pane: p,
+            key: `pane:${p.pane}`,
+            inSplit,
+            isFirstInSplit: inSplit && pi === 0,
+            isLastInSplit: inSplit && pi === g.panes.length - 1,
+            splitCount: g.panes.length,
+          });
+        }
+      }
+    }
+
+    const isItemActiveOrOwnsFocus = (item) => {
+      if (!space.active) return false;
+      if (item.kind === "empty") return Boolean(item.tab.active);
+      const p = item.pane;
+      if (item.tab.active && (p.focused || snap.foc?.pane === p.pane)) return true;
+      if (p.terminal) {
+        for (const k of snap.descendantsOf(p.terminal)) {
+          const lp = snap.paneByTerm.get(k.terminal.address);
+          if ((lp && (lp.focused || snap.foc?.pane === lp.pane))
+            || snap.foc?.agent === k.terminal.address
+            || snap.foc?.terminal === k.terminal.address) return true;
+        }
+      }
+      return false;
+    };
+
+    const activeFlatIdx = space.active ? flatItems.findIndex(isItemActiveOrOwnsFocus) : -1;
+    const hoveredFlatIdx = this.hoveredPathSpace === space.id && this.hoveredPathItem
+      ? flatItems.findIndex((it) => it.key === this.hoveredPathItem)
+      : -1;
+
+    for (let fi = 0; fi < flatItems.length; fi++) {
+      const item = flatItems[fi];
+      const tab = item.tab;
+      const isActiveTab = Boolean(space.active && tab.active);
+      const isLocatedTab = Boolean(this.locateFlashTab && this.locateFlashTab === tab.id);
+      const isLastL2InSpace = fi === flatItems.length - 1 && (filtering || settledTabs.length === 0);
+      const l1State = (space.active && activeFlatIdx !== -1 && fi <= activeFlatIdx)
+        ? "active"
+        : (this.hoveredPathSpace === space.id && (hoveredFlatIdx === -1 || fi <= hoveredFlatIdx))
+          ? "hoverPath"
+          : "idle";
+
+      // Named multi-pane split group eyebrow (only rendered when user explicitly named the Tab)
+      if (item.isFirstInSplit && tab.named) {
+        out.push(h_flex()
+          .relative()
+          .w_full()
+          .h(19)
+          .flex_none()
+          .items_center()
+          .child(this.guideSlot(
+            `g-l1-${space.id}-grp-${tab.id}`,
+            `space:${space.id}`,
+            space.name,
+            l1Rail,
+            l1State,
+            false,
+            t,
+            (cx) => this.toggleSpaceOpen(space, cx),
+          ))
+          .child(h_flex()
+            .id(`split-group-${tab.id}`)
+            .ml(pillMl)
+            .flex_1()
+            .min_w(0)
+            .h(18)
+            .px(4)
+            .gap(4)
+            .rounded(4)
+            .items_center()
+            .cursor_pointer()
+            .text_size(10.5)
+            .text_color(isActiveTab ? t.muted : t.dim)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => {
+              if (this.pressed !== null) return;
+              cx.stop_propagation();
+              if (!space.active) run("space.select", { id: space.id });
+              run("tab.select", { id: tab.id });
+            })
+            .on_mouse_down("right", (_e, cx) => {
+              cx.stop_propagation();
+              this.tabMenu(tab, space);
+            })
+            .child(div().min_w(0).truncate().child(tab.name))
+            .child(div().flex_none().opacity(0.65).child(`· ${item.splitCount}`))));
+      }
+
+      if (item.kind === "empty") {
+        const title = tab.name || `Tab ${tab.index}`;
+        const l2Hovered = this.hoveredL2Row === item.key;
+        const row = h_flex()
+          .relative()
+          .w_full()
+          .h(26)
+          .flex_none()
+          .items_center()
+          .child(this.guideSlot(
+            `g-l1-${space.id}-${item.key}`,
+            `space:${space.id}`,
+            space.name,
+            l1Rail,
+            l1State,
+            isLastL2InSpace,
+            t,
+            (cx) => this.toggleSpaceOpen(space, cx),
+          ))
+          .child(h_flex()
+            .id(`tab-${tab.id}`)
+            .ml(pillMl)
+            .flex_1()
+            .min_w(0)
+            .h(24)
+            .px(6)
+            .gap(6)
+            .rounded(6)
+            .items_center()
+            .cursor_pointer()
+            .when(isLocatedTab, (el) => el.bg(t.accent + (dark ? "28" : "20")).border_1().border_color(t.accent + "99"))
+            .when(!isLocatedTab && isActiveTab, (el) => el.bg(t.selected))
+            .when(!isLocatedTab && !isActiveTab, (el) => el.hover((s) => s.bg(t.hover)))
+            .on_hover((over, cx) => {
+              if (over) {
+                this.hoveredL2Row = item.key;
+                this.hoveredPathSpace = space.id;
+                this.hoveredPathItem = item.key;
+              } else {
+                if (this.hoveredL2Row === item.key) this.hoveredL2Row = null;
+                if (this.hoveredPathItem === item.key) this.hoveredPathItem = null;
+                if (this.hoveredPathSpace === space.id && this.hoveredSpaceRow !== space.id && this.hoveredPathItem === null) {
+                  this.hoveredPathSpace = null;
+                }
+              }
+              cx.notify();
+            })
+            .on_click((_e, cx) => {
+              if (this.pressed !== null) return;
+              cx.stop_propagation();
+              if (!space.active) run("space.select", { id: space.id });
+              run("tab.select", { id: tab.id });
+            })
+            .on_mouse_down("right", (_e, cx) => {
+              cx.stop_propagation();
+              this.tabMenu(tab, space);
+            })
+            .child(svg(C("terminal")).size(12).flex_none().text_color(isActiveTab ? t.foreground : t.dim))
+            .child(div().flex_1().min_w(0).truncate().text_size(12)
+              .when(isActiveTab, (d) => d.font_medium())
+              .text_color(isActiveTab ? t.foreground : (space.active ? t.muted : t.dim))
+              .child(title)));
+        if (isActiveTab) this.activeAt = out.length;
+        out.push(row);
+        continue;
+      }
+
+      const p = item.pane;
+      const ag = snap.agentByPane.get(p.pane);
+      const coreTerm = p.terminal ? snap.termByAddr.get(p.terminal) : null;
+      const subs = p.terminal ? snap.descendantsOf(p.terminal) : [];
+      const hasSubs = subs.length > 0;
+      const subsOpen = hasSubs && this.isSubsOpen(p.terminal, subs, filtering);
+      const anim = p.terminal ? this.subAnim.get(p.terminal) : null;
+      const renderSubs = hasSubs && !this.dragging && (subsOpen || Boolean(anim));
+      const animRaw = anim ? anim.progress : (subsOpen ? 1 : 0);
+      const fan = anim ? (anim.dir > 0 ? 1 - Math.pow(1 - animRaw, 3) : animRaw * animRaw) : 1;
+
+      const subOwnsFocus = hasSubs && subs.some((k) => {
+        const lp = snap.paneByTerm.get(k.terminal.address);
+        return Boolean(
+          (lp && (lp.focused || snap.foc?.pane === lp.pane))
+          || snap.foc?.agent === k.terminal.address
+          || (!lp && snap.foc?.terminal === k.terminal.address),
+        );
+      });
+      const pFocused = Boolean(isActiveTab && (p.focused || snap.foc?.pane === p.pane) && !subOwnsFocus);
+      const isFocusedRow = pFocused || (subOwnsFocus && !subsOpen);
+      const isActiveRow = pFocused || subOwnsFocus;
+
+      const title = item.inSplit
+        ? (p.name || coreTerm?.name || paneTitle(p))
+        : tabTitle(tab, p);
+      const isMod = p.terminal === null;
+      const pic = appIcon(p.program, 13, t)
+        ?? svg(C(isMod ? "file-text" : "terminal")).size(12).flex_none().text_color(isFocusedRow ? t.foreground : t.dim);
+
+      // Show own status (or bubbled status from folded subs!)
+      const ownStatus = ag
+        ? (subsOpen ? ag.status : snap.effectiveAgentStatus(ag))
+        : maxStatus(
+          p.status && p.status !== "idle" ? p.status : null,
+          ...(!subsOpen ? subs.map((k) => (k.status === "done" ? "idle" : k.status)) : []),
+        );
+      const showStatus = ag ? ownStatus : (ownStatus && ownStatus !== "idle" ? ownStatus : null);
+      const ageText = ag && ag.status !== "idle" ? this.agentAge(ag, snap.now) : "";
+      const l2Hovered = this.hoveredL2Row === item.key;
+      const splitBarColor = isLocatedTab ? t.accent : isActiveTab ? t.accent + (dark ? "7A" : "6A") : t.foreground + (dark ? "24" : "20");
+
+      const tipParts = [
+        space.name,
+        item.inSplit && tab.named ? tab.name : null,
+        title,
+        item.inSplit ? "Split pane" : null,
+        hasSubs ? `${subs.length} ${subs.length === 1 ? "sub" : "subs"}` : null,
+        space.machine,
+      ].filter(Boolean);
+
+      const canSpawn = this.canSpawnBgSub(space, p, snap);
+      const isSpawning = Boolean(p.terminal && this.spawningSub.has(p.terminal));
+      const showActionSlot = isSpawning || (l2Hovered && canSpawn);
+
+      const addSubBtn = isSpawning
+        ? div()
+          .id(`pane-bg-busy-${p.pane}`)
+          .flex_none()
+          .size(18)
+          .rounded_full()
+          .flex()
+          .items_center()
+          .justify_center()
+          .text_size(10)
+          .text_color(t.dim)
+          .tooltip("Starting background shell…")
+          .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+          .child("…")
+        : div()
+          .id(`pane-bg-add-${p.pane}`)
+          .flex_none()
+          .size(18)
+          .rounded_full()
+          .flex()
+          .items_center()
+          .justify_center()
+          .text_color(t.muted)
+          .hover((s) => s.bg(t.raised).text_color(t.foreground))
+          .tooltip(`New background shell under ${title}`)
+          .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+          .on_click((_ev, cx) => {
+            if (this.pressed !== null) return;
+            cx.stop_propagation();
+            this.spawnBgSub(space.id, p.pane, p.terminal, cx);
+          })
+          .child(svg(C("plus")).size(11.5));
+
+      const paneRow = h_flex()
+        .relative()
+        .w_full()
+        .h(26)
+        .flex_none()
+        .items_center()
+        .child(this.guideSlot(
+          `g-l1-${space.id}-${item.key}`,
+          `space:${space.id}`,
+          space.name,
+          l1Rail,
+          l1State,
+          isLastL2InSpace && !renderSubs,
+          t,
+          (cx) => this.toggleSpaceOpen(space, cx),
+        ))
+        .when(item.inSplit, (el) => el.child(
+          div()
+            .absolute()
+            .top(item.isFirstInSplit ? 3 : 0)
+            .bottom(item.isLastInSplit && !renderSubs ? 3 : 0)
+            .left(splitBarLeft)
+            .w(2)
+            .when(item.isFirstInSplit, (b) => b.rounded_t(2))
+            .when(item.isLastInSplit && !renderSubs, (b) => b.rounded_b(2))
+            .bg(splitBarColor),
+        ))
+        .child(h_flex()
+          .id(`pane-l2-${p.pane}`)
+          .ml(item.inSplit ? splitPillMl : pillMl)
+          .flex_1()
+          .min_w(0)
+          .h(24)
+          .px(6)
+          .gap(6)
+          .rounded(6)
+          .items_center()
+          .cursor_pointer()
+          .when(isLocatedTab, (el) => el.bg(t.accent + (dark ? "28" : "20")).border_1().border_color(t.accent + "99"))
+          .when(!isLocatedTab && isFocusedRow, (el) => el.bg(t.selected))
+          .when(!isLocatedTab && !isFocusedRow, (el) => el.hover((s) => s.bg(t.hover)))
+          .tooltip(tipParts.join(" · "))
+          .on_hover((over, cx) => {
+            if (over) {
+              this.hoveredL2Row = item.key;
+              this.hoveredPathSpace = space.id;
+              this.hoveredPathItem = item.key;
+            } else {
+              if (this.hoveredL2Row === item.key) this.hoveredL2Row = null;
+              if (this.hoveredPathItem === item.key) this.hoveredPathItem = null;
+              if (this.hoveredPathSpace === space.id && this.hoveredSpaceRow !== space.id && this.hoveredPathItem === null) {
+                this.hoveredPathSpace = null;
+              }
+            }
+            cx.notify();
+          })
+          .on_click((_e, cx) => {
+            if (this.pressed !== null) return;
+            cx.stop_propagation();
+            if (hasSubs) {
+              if (pFocused) {
+                this.toggleSubs(p.terminal, subs, filtering, cx);
+              } else {
+                if (!subsOpen) this.setSubsOpen(p.terminal, true, cx, true);
+                run("pane.focus", { pane: p.pane });
+              }
+              return;
+            }
+            run("pane.focus", { pane: p.pane });
+          })
+          .on_mouse_down("right", (_e, cx) => {
+            cx.stop_propagation();
+            if (item.inSplit) this.paneMenu(p);
+            else this.tabMenu(tab, space);
+          })
+          .child(div().flex_none().opacity(isActiveRow ? 1 : 0.6).child(pic))
+          .child(div().flex_1().min_w(0).truncate().text_size(12)
+            .when(isActiveRow, (d) => d.font_medium())
+            .when(tab.settled, (d) => d.opacity(0.65))
+            .text_color(isActiveRow ? t.foreground : (space.active ? t.muted : t.dim))
+            .child(title))
+          .child(h_flex().flex_none().gap(5).items_center()
+            .when(!showActionSlot && Boolean(ageText), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(ageText)))
+            .when(hasSubs && Boolean(showStatus), (el) => el.child(mark(t, showStatus, true)))
+            .when(showActionSlot, (el) => el.child(addSubBtn))
+            .when(!hasSubs && Boolean(showStatus), (el) => el.child(mark(t, showStatus, true)))
+            .when(!showActionSlot && hasSubs, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(String(subs.length))))
+            .when(hasSubs, (el) => el.child(svg(C(`chevron-${subsOpen ? "down" : "right"}`)).size(11).flex_none().text_color(t.dim)))));
+
+      if (isFocusedRow || (isLocatedTab && this.activeAt < 0)) this.activeAt = out.length;
+      out.push(paneRow);
+
+      if (renderSubs) {
+        this.subTileRows(
+          t, snap, space, item.key, title, subs, fan,
+          isLastL2InSpace, item.inSplit, isActiveTab, item.isLastInSplit, nested, width,
+          (cx) => this.setSubsOpen(p.terminal, false, cx, true),
+          out,
+        );
+      }
+    }
+
+    // Passive settled tabs bucket (hidden while filtering, only rendered if settled tabs actually exist)
+    if (!filtering && settledTabs.length > 0 && !this.dragging) {
+      out.push(h_flex()
+        .relative()
+        .w_full()
+        .h(22)
+        .flex_none()
+        .items_center()
+        .child(this.guideSlot(
+          `g-l1-${space.id}-settled`,
+          `space:${space.id}`,
+          space.name,
+          l1Rail,
+          "idle",
+          true,
+          t,
+          (cx) => this.toggleSpaceOpen(space, cx),
+        ))
+        .child(h_flex()
+          .id(`settled-${space.id}`)
+          .ml(pillMl)
+          .flex_1()
+          .h(20)
+          .px(6)
+          .gap(4)
+          .rounded(5)
+          .items_center()
+          .cursor_pointer()
+          .text_size(10.5)
+          .text_color(t.dim)
+          .hover((s) => s.bg(t.hover).text_color(t.muted))
+          .on_click((_e, cx) => {
+            if (this.pressed !== null) return;
+            cx.stop_propagation();
+            if (this.settledOpen.has(space.id)) this.settledOpen.delete(space.id);
+            else this.settledOpen.add(space.id);
+            cx.notify();
+          })
+          .child(`${settledTabs.length} settled`)
+          .child(svg(C(`chevron-${settledShown ? "down" : "right"}`)).size(9.5))));
+    }
+  }
+
+  gitTail(g, tree, name, t, wide) {
+    const raw = g.branch ?? "detached";
+    const fullName = name.toLowerCase();
+    const emoji = EMOJI.exec(name)?.[0];
+    const label = emoji ? name.slice(emoji.length).trim().toLowerCase() : fullName;
+    const same = (a) => {
+      const text = a.toLowerCase();
+      return text === fullName || text === label;
+    };
+    const branch = same(raw) || raw === "master" || raw === "main" ? "" : raw;
+    const repo = tree || same(g.name) ? "" : g.name;
+    const whereText = wide ? [repo, branch].filter(Boolean).join(" \u00b7 ") : "";
+    const hasArrows = g.ahead > 0 || g.behind > 0;
+    if (!whereText && !hasArrows) return null;
+    return h_flex()
+      .flex_none()
+      .gap(4)
+      .items_center()
+      .text_size(10.5)
+      .text_color(t.dim)
+      .when(Boolean(whereText), (el) => el.child(div().min_w(0).max_w(88).truncate().child(whereText)))
+      .when(g.ahead > 0, (el) => el.child(div().flex_none().text_color(t.ansi2).child(`\u2191${g.ahead}`)))
+      .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
+  }
+
+  spaceRow({ w, i, g, tree }, t, fill, fromIndex, sp, nested, isActiveMachine, snap, width, open) {
+    const on = w.active;
+    const emoji = EMOJI.exec(w.name)?.[0];
+    const letters = lettersOn();
+    const tabs = w.tabs ?? [];
+    const { l2Count } = this.spaceWorkLayout(w, snap, this.filterMode !== "all");
+    const activeTabCount = l2Count || tabs.length;
+    const hasTabs = tabs.length > 0;
+    const spaceStatus = snap.spaceStatusMap.get(w.id) ?? null;
+    const showBubbled = !open && spaceStatus && spaceStatus !== "idle";
+    const highlightRow = on && !open; // Only take t.selected when collapsed; expanded leaves take t.selected!
+    const rowHovered = this.hoveredSpaceRow === w.id;
+    const wide = width >= 320;
+    const gitEl = g ? this.gitTail(g, tree, w.name, t, wide) : null;
+    const tipParts = [
+      w.name,
+      g?.name && g.name !== w.name ? g.name : null,
+      g?.branch && g.branch !== "main" && g.branch !== "master" ? g.branch : null,
+      `${tabs.length} ${tabs.length === 1 ? "window" : "windows"}`,
+    ].filter(Boolean);
+
+    const markGlyph = tree
+      ? svg(C("branch")).size(12).flex_none().text_color(on ? t.foreground : t.dim)
+      : letters
+        ? letterMark(w.name, fill, 15, 9, 4)
+        : emoji
+          ? div().text_size(12.5).child(emoji)
+          : div().size(8.5).rounded(2.5).bg(fill).opacity(on || isActiveMachine ? 1 : 0.7);
+
+    return v_flex()
+      .relative()
+      .id(`space-${w.id}`)
+      .when(nested, (el) => el.ml(8))
+      .px(6)
+      .h(tree ? 26 : 28)
+      .flex_none()
+      .justify_center()
+      .rounded(7)
+      .cursor_pointer()
+      .text_size(tree ? 12 : 12.5)
+      .tooltip(tipParts.join(" · "))
+      .when(highlightRow, (el) => el.bg(t.selected))
+      .when(!highlightRow, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(this.pressed === w.id && this.over !== null && this.over !== w.id, (el) => el.opacity(0.5))
+      .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
+        div().absolute().left(0).right(0).h(2).bg(t.accent)
+          .when(fromIndex < i, (line) => line.bottom(0))
+          .when(fromIndex > i, (line) => line.top(0)),
+      ))
+      .on_hover((over, cx) => {
+        if (over) {
+          this.hoveredSpaceRow = w.id;
+          this.hoveredPathSpace = w.id;
+          this.hoveredPathItem = null;
+        } else {
+          if (this.hoveredSpaceRow === w.id) this.hoveredSpaceRow = null;
+          if (this.hoveredPathSpace === w.id && this.hoveredPathItem === null) this.hoveredPathSpace = null;
+        }
+        cx.notify();
+      })
+      .on_mouse_down("left", (_e, cx) => {
+        cx.stop_propagation();
+        this.pressed = w.id;
+        this.over = w.id;
+        this.dragging = false;
+      })
+      .on_mouse_move((e, cx) => {
+        if (this.pressed === null) return;
+        if (e.pressed_button !== "left") {
+          this.pressed = null;
+          this.over = null;
+          this.dragging = false;
+          cx.notify();
+          return;
+        }
+        const source = sp.find((s) => s.id === this.pressed);
+        const sameMachine = source && (source.machine ?? null) === (w.machine ?? null);
+        const over = sameMachine ? w.id : null;
+        const enterDrag = !this.dragging && this.pressed !== w.id;
+        if (this.over !== over || enterDrag) {
+          if (enterDrag) this.dragging = true;
+          this.over = over;
+          cx.notify();
+        }
+      })
+      .on_mouse_up("left", (_e, cx) => {
+        cx.stop_propagation();
+        const from = this.pressed;
+        const over = this.over;
+        const wasDragging = this.dragging;
+        this.pressed = null;
+        this.over = null;
+        this.dragging = false;
+        if (from !== null && over === w.id && from !== w.id) {
+          const index = spaces().findIndex((s) => s.id === w.id);
+          if (index !== -1) run("space.move", { id: from, index: index + 1 });
+        } else if (from === w.id && !wasDragging) {
+          if (!hasTabs) {
+            run("space.select", { id: w.id });
+          } else if (open) {
+            this.toggleSpaceOpen(w, cx);
+            return;
+          } else if (w.active) {
+            this.toggleSpaceOpen(w, cx);
+            return;
+          } else {
+            this.collapsedActive.delete(w.id);
+            this.filterCollapsed.delete(`space:${w.id}`);
+            run("space.select", { id: w.id });
+          }
+        }
+        cx.notify();
+      })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        this.menu(w);
+      })
+      .child(
+        h_flex()
+          .gap(7)
+          .items_center()
+          .child(h_flex()
+            .w(16)
+            .h(22)
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .child(markGlyph))
+          .child(div().flex_1().min_w(SIDE_MIN).truncate()
+            .when(on, (d) => d.font_medium())
+            .text_color(on ? t.foreground : (isActiveMachine ? t.muted : t.dim))
+            .child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
+          .when(!rowHovered && Boolean(gitEl), (el) => el.child(gitEl))
+          .child(h_flex().flex_none().gap(5).items_center()
+            .when(Boolean(showBubbled), (el) => el.child(mark(t, spaceStatus, true)))
+            .when(rowHovered, (el) => el.child(
+              div().id(`space-add-${w.id}`).flex_none().size(18).rounded_full()
+                .flex().items_center().justify_center().text_color(t.muted)
+                .hover((s) => s.bg(t.raised).text_color(t.foreground))
+                .tooltip(`New window in ${w.name}`)
+                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                .on_mouse_up("left", (_ev, cx) => cx.stop_propagation())
+                .on_click((_ev, cx) => {
+                  cx.stop_propagation();
+                  this.collapsedActive.delete(w.id);
+                  this.filterCollapsed.delete(`space:${w.id}`);
+                  run("tab.new", { space: w.id });
+                })
+                .child(svg(C("plus")).size(11.5)),
+            ))
+            .when(!rowHovered && hasTabs, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(String(activeTabCount))))
+            .when(hasTabs, (el) => el.child(svg(C(`chevron-${open ? "down" : "right"}`)).size(11).flex_none().text_color(t.dim)))),
+      );
+  }
+
+  compact({ w }, t, fill, snap) {
+    const emoji = EMOJI.exec(w.name)?.[0];
+    const st = snap.spaceStatusMap.get(w.id) ?? w.status;
+    return railCell(h_flex()
+      .id(`space-${w.id}`)
+      .relative()
+      .w(RAIL_CELL)
+      .h(26)
+      .rounded(6)
+      .justify_center()
+      .items_center()
+      .cursor_pointer()
+      .when(w.active, (el) => el.bg(t.selected))
+      .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_click(() => run("space.select", { id: w.id }))
+      .on_mouse_down("right", () => this.menu(w))
+      .tooltip(w.name)
+      .child(lettersOn() ? letterMark(w.name, fill, 18, 10.5, 5)
+        : emoji ? div().text_size(14).child(emoji)
+        : div().size(12).rounded(4).bg(fill).opacity(w.active ? 1 : 0.75))
+      .child(div().absolute().right(2).text_size(10).text_color(tone(t, st)).child(glyph(st))));
+  }
+
+  grouped(t, collapsed, sp, ms, colors, snap, width) {
+    const filtering = !collapsed && this.filterMode !== "all";
+    const allRows = this.ordered(sp, ms, snap.ps);
+    const rows = filtering ? allRows.filter((r) => this.spaceMatchesFilter(r.w, snap)) : allRows;
+    const fromIndex = this.pressed === null ? -1 : sp.findIndex((s) => s.id === this.pressed);
+    const remoteRaw = [...new Set([...allRows.map((r) => r.w.machine).filter(Boolean), ...this.machines.map((m) => m.name), ...Object.keys(this.reconnecting)])].sort();
+
+    this.activeAt = -1;
+    if (filtering && !rows.length) {
+      const msg = this.filterMode === "running" ? "当前没有运行中的工作项" : "当前没有活跃的 Agent";
+      return [
+        v_flex().px(10).py(16).gap(6).items_center().justify_center()
+          .child(div().text_size(12).text_color(t.dim).child(msg))
+          .child(div().id("sheet-filter-reset").px(8).py(3).rounded(5).cursor_pointer()
+            .bg(t.hover).text_size(11).text_color(t.muted).hover((s) => s.bg(t.selected).text_color(t.foreground))
+            .on_click((_e, cx) => this.setFilterMode("all", cx))
+            .child("显示全部")),
+      ];
+    }
+
+    const loading = (m) => {
+      const layoutState = ms.find((k) => k.name === m)?.layout;
+      return layoutState === "loading" || (!layoutState && this.machines.some((k) => k.name === m && k.state === "connected"))
+        || sp.some((s) => (s.machine ?? null) === m && !this.shown.has(s.id));
+    };
+    const loadingRow = (m) => h_flex().id(`machine-loading-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, (el) => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
+
+    const pushSpace = (r, nested, isActiveMachine, out) => {
+      const fill = markFill(t, colors[r.w.id]);
+      if (collapsed) {
+        if (r.w.active) this.activeAt = out.length;
+        out.push(this.compact(r, t, fill, snap));
+        return;
+      }
+      const open = this.isSpaceOpen(r.w);
+      if (r.w.active && !open) this.activeAt = out.length;
+      out.push(this.spaceRow(r, t, fill, fromIndex, sp, nested, isActiveMachine, snap, width, open));
+      if (open) this.pushSpaceChildren(t, snap, r.w, nested, width, out);
+    };
+
+    // Single-machine mode (no remote machines): zero L0 header, zero extra left indent
+    if (!remoteRaw.length) {
+      if (!filtering && loading(null) && !rows.length) return [loadingRow(null)];
+      const out = [];
+      for (const r of rows) pushSpace(r, false, true, out);
+      return out;
+    }
+
+    const profs = profiles();
+    const allMachines = [null, ...remoteRaw].sort((a, b) => {
+      const pa = Boolean(profs[foldKey(a)]?.pinned), pb = Boolean(profs[foldKey(b)]?.pinned);
+      if (pa !== pb) return pb - pa;
+      const ha = rows.some((r) => (r.w.machine ?? null) === a), hb = rows.some((r) => (r.w.machine ?? null) === b);
+      if (ha !== hb) return hb - ha;
+      if (a === null) return -1;
+      if (b === null) return 1;
+      return a.localeCompare(b);
+    });
+    const visibleMachines = filtering
+      ? allMachines.filter((m) => rows.some((r) => (r.w.machine ?? null) === m))
+      : allMachines;
+    const visuals = this.resolveVisuals(allMachines);
+
+    const out = [];
+    const renderMachine = (m) => {
+      const mKey = foldKey(m);
+      const mine = rows.filter((r) => (r.w.machine ?? null) === m);
+      const repair = this.reconnecting[m];
+      const machine = this.machines.find((k) => k.name === m) ?? repair?.machine;
+      const connected = !m || machine?.state === "connected";
+      const rebuilt = this.rebuilt(machine) || !!repair;
+      const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
+      const lingerWarn = machine?.keeps_running_after_logout === false;
+      const folded = this.isFolded(m, mine, machine, rebuilt, login);
+      const vis = visuals[mKey];
+      const hex = toneHex(vis.tone, t);
+      const hasActive = mine.some((r) => r.w.active);
+      const mStatus = maxStatus(...mine.map((r) => snap.spaceStatusMap.get(r.w.id)));
+      const urgencyStatus = mStatus && mStatus !== "idle" ? mStatus : null;
+      const label = m ?? (window()?.platform === "macos" ? "This Mac" : "This computer");
+      const tag = m ? (DEVICE_TAG[vis.kind] ?? "VPS") : null;
+      const endpoint = cleanEndpoint(machine?.target);
+      const hostHint = machine?.host && machine.host !== m ? `${machine.host}${endpoint ? ` · ${endpoint}` : ""}` : endpoint;
+      const stateText = rebuilt ? (repair?.error || "Rebuilt") : login ? "Needs login" : !connected ? (machine?.state ?? "offline").replace(/_/g, " ") : lingerWarn ? "Stops on logout" : "";
+      const subText = m ? (stateText || endpoint || machine?.host || "Remote machine") : (window()?.platform === "macos" ? "macOS · localhost" : "localhost");
+      const lat = m && connected && !stateText ? this.latency.get(latencyKey(machine)) : null;
+      const latText = lat ? formatLatency(lat.ms) : null;
+      const latWarn = lat && lat.ms >= 200;
+      const pipColor = (rebuilt || login || lingerWarn) ? t.blocked : connected ? t.ansi2 : t.dim;
+      const selectedHead = hasActive && folded;
+      const pipRing = selectedHead ? t.selected : t.chrome;
+      const isHovered = this.hoveredMachine === mKey;
+
+      const tip = login
+        ? `${m} needs login: run ${login}`
+        : m
+          ? [m, hostHint, latText ? `${latText} Herdr RPC` : null, connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText].filter(Boolean).join(" · ")
+          : `${label} · ${subText}`;
+
+      const head = h_flex()
+        .id(`machine-${m ?? "local"}`)
+        .h(collapsed ? 30 : 44)
+        .flex_none()
+        .px(collapsed ? 0 : 6)
+        .gap(9)
+        .items_center()
+        .rounded(9)
+        .cursor_pointer()
+        .tooltip(tip)
+        .when(collapsed, (el) => el.mt(3).w(RAIL_CELL).justify_center().rounded(8))
+        .when(selectedHead, (el) => el.bg(t.selected))
+        .when(!selectedHead, (el) => el.hover((s) => s.bg(t.hover)))
+        .on_hover((over, cx) => {
+          if (over) this.hoveredMachine = mKey;
+          else if (this.hoveredMachine === mKey) this.hoveredMachine = null;
+          cx.notify();
+        })
+        .on_click((_e, cx) => {
+          if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
+          this.toggleFold(m, folded, cx);
+        })
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          this.openMachineMenu(m, machine, vis);
+        })
+        .when(collapsed, (el) => el.child(this.deviceBadge(vis.kind, hex, pipColor, pipRing, hasActive, t, 24)))
+        .when(!collapsed, (el) => el
+          .child(this.deviceBadge(vis.kind, hex, pipColor, pipRing, hasActive, t, 28))
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(h_flex().gap(5).items_center()
+              .child(div().min_w(0).truncate().text_size(13).font_semibold()
+                .text_color(hasActive ? t.foreground : t.muted)
+                .child(label))
+              .when(Boolean(tag), (e) => e.child(div().flex_none().px(4).h(14).rounded(3).bg(t.foreground + "0D")
+                .flex().items_center().text_size(9).font_medium().text_color(t.dim).child(tag)))
+              .when(lingerWarn, (e) => e.child(div().id(`machine-logout-${m}`).flex_none().text_size(11).text_color(t.blocked)
+                .tooltip("Agents stop when you disconnect. Click for the fix.")
+                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                .on_click((_ev, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); })
+                .child("⚠"))))
+            .child(h_flex().min_w(0).items_center().gap(4).text_size(11)
+              .child(div().min_w(0).truncate()
+                .text_color(m && (rebuilt || login || lingerWarn) ? t.blocked : t.dim)
+                .child(subText))
+              .when(Boolean(latText), (e) => e.child(div().flex_none()
+                .text_color(latWarn ? t.ansi1 : t.dim)
+                .child(`· ${latText}`)))))
+          .when(rebuilt, (e) => e.child(div().id(`machine-connect-${m}`).flex_none().px(8).h(22).rounded_full()
+            .flex().items_center().justify_center()
+            .bg(t.raised).border_1().border_color(t.border)
+            .text_size(11).font_medium().text_color(repair?.error ? t.blocked : t.foreground)
+            .hover((s) => s.bg(t.hover))
+            .tooltip(repair?.error || "This machine was rebuilt or replaced. Click to connect to the new one.")
+            .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+            .on_click((_ev, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
+            .child(repair?.busy ? "Connecting…" : "Connect")))
+          .when(!rebuilt, (e) => e.child(h_flex().flex_none().gap(5).items_center()
+            .when(Boolean(urgencyStatus) && folded, (u) => u.child(mark(t, urgencyStatus, true)))
+            .when(connected && isHovered, (c) => c.child(div().id(`machine-add-${m ?? "local"}`).flex_none().size(18).rounded_full()
+              .flex().items_center().justify_center().text_color(t.muted)
+              .hover((s) => s.bg(t.raised).text_color(t.foreground))
+              .tooltip(`New space on ${label}`)
+              .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+              .on_click((_ev, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); })
+              .child(svg(C("plus")).size(11.5))))
+            .when(!isHovered && mine.length > 0, (c) => c.child(div().flex_none().text_size(11).text_color(t.dim).child(String(mine.length))))
+            .child(svg(C(`chevron-${folded ? "right" : "down"}`)).size(11).flex_none().text_color(t.dim)))));
+
+      const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(26).flex_none().ml(collapsed ? 0 : 8).px(collapsed ? 0 : 6).gap(7).items_center().rounded(6)
+        .text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click(() => run("space.new", { machine: m ?? "" }))
+        .when(collapsed, (el) => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${label}`)
+          .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
+            .child(svg(C("plus")).size(10))))
+        .when(!collapsed, (el) => el.child(svg(C("plus")).size(11.5)).child("New space there"));
+
+      const cell = collapsed ? railCell : (el) => el;
+      if (selectedHead) this.activeAt = out.length;
+      out.push(cell(head));
+      if (!collapsed && rebuilt) return;
+
+      if (!collapsed && login) {
+        out.push(v_flex().px(8).pb(6).gap(3).flex_none()
+          .child(div().text_size(11).text_color(t.blocked).child("needs a login: run"))
+          .child(h_flex().gap(5).items_center()
+            .child(div().flex_1().min_w(0).truncate().tooltip(login).text_size(11).text_color(t.muted).child(login))
+            .child(div().id(`machine-login-copy-${m}`).flex_none().px(5).py(2).rounded(4)
+              .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+              .on_click((_ev, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
+              .child(this.copiedLogin === login ? "Copied" : "Copy"))));
+      }
+
+      if (folded) return;
+
+      if (mine.length) {
+        for (const r of mine) pushSpace(r, true, hasActive, out);
+        if (!collapsed) out.push(div().h(4).flex_none());
+      } else if (loading(m)) {
+        out.push(loadingRow(m));
+      } else {
+        out.push(cell(empty));
+        if (!collapsed) out.push(div().h(4).flex_none());
+      }
+    };
+
+    for (let idx = 0; idx < visibleMachines.length; idx++) {
+      if (idx > 0 && !collapsed) out.push(div().h(2).flex_none());
+      renderMachine(visibleMachines[idx]);
+    }
+
+    return out;
+  }
+
+  build(t, collapsed, sp, width) {
+    const ms = machines();
+    const colors = { ...(shared("space.colors") ?? {}) };
+    let changed = false;
+    if (sp.length && this.machinesLoaded && ms.length && ms.every((m) => m.layout === "ready")
+      && this.machines.every((m) => m.state === "connected" && ms.some((slot) => slot.name === m.name))) {
+      const ids = new Set(sp.map((p) => p.id));
+      for (const id of Object.keys(colors)) {
+        if (ids.has(id)) continue;
+        delete colors[id];
+        changed = true;
+      }
+    }
+    const counts = new Map(PALETTE.map(([token]) => [token, 0]));
+    for (const color of Object.values(colors)) if (counts.has(color)) counts.set(color, counts.get(color) + 1);
+    for (const p of sp) {
+      if (colors[p.id] || p.name === "~") continue;
+      let color = DEFAULT_COLOR;
+      for (const [token, count] of counts) if (count < counts.get(color)) color = token;
+      colors[p.id] = color;
+      counts.set(color, counts.get(color) + 1);
+      changed = true;
+    }
+    if (changed) setShared("space.colors", colors);
+
+    const snap = this.snapshot(sp);
+    if (this.filterMode !== "all" && this.filterMode !== "pending" && this.filterMode !== "working") this.filterMode = "all";
+    const attention = collapsed ? this.railAgentStrip(t, snap) : (this.filterMode !== "all" ? null : this.attentionStrip(t, snap));
+    const listRows = !collapsed && this.filterMode !== "all"
+      ? this.inboxRows(t, snap, colors)
+      : this.grouped(t, collapsed, sp, ms, colors, snap, width);
+
+    return { snap, attention, rows: listRows };
+  }
+
+  // Backward-compatible wrapper if anything calls rows() directly
+  rows(t, collapsed, sp, width = 268) {
+    return this.build(t, collapsed, sp, width).rows;
+  }
+}

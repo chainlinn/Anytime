@@ -1,0 +1,20 @@
+{
+  "layouts": {
+    "anytime": {
+      "space_marks": "color",
+      "pane_gaps": "8",
+      "sidebar_button": "hide",
+      "helpers": "folded"
+    }
+  },
+  "option_as_alt": "auto",
+  "sounds": {
+    "enabled": true
+  },
+  "font_ligatures": false,
+  "terminal_rtl": false,
+  "terminal_line_height": 1,
+  "terminal_cell_width": 1,
+  "terminal_scroll_speed": 1,
+  "minimum_contrast": 1
+}
