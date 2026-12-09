@@ -11,10 +11,10 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, TextareaState, Textarea } from "gpui-base";
 import {
   agents, terminals, spaces, panes, run,
-  exec, hc, appHome, checking, props, shared, setShared,
+  exec, hc, appHome, checking, props, shared, setShared, settings,
 } from "herdr";
 import { appIcon, clean, urgency } from "./agents.js";
-import { activeSummaryModel, markFill } from "./spaces.js";
+import { activeSummaryModel } from "./spaces.js";
 
 const MOD = "anytime";
 const I = (name) => `mods/${MOD}/icons/${name}.svg`;
@@ -31,6 +31,39 @@ function luminance(hex) {
     .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
     .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function hex6(hex, fallback = "#888888") {
+  if (typeof hex !== "string") return fallback;
+  const m = hex.trim().match(/^#([0-9a-f]{6})/i);
+  return m ? `#${m[1]}` : fallback;
+}
+
+function mixHex(a, b, ratio) {
+  const ha = hex6(a, "#111317");
+  const hb = hex6(b, "#111317");
+  const k = Math.max(0, Math.min(1, ratio));
+  const ch = (i) => {
+    const va = parseInt(ha.slice(i, i + 2), 16);
+    const vb = parseInt(hb.slice(i, i + 2), 16);
+    return Math.round(va + (vb - va) * k).toString(16).padStart(2, "0");
+  };
+  return `#${ch(1)}${ch(3)}${ch(5)}`;
+}
+
+// Curated Telegram-inspired per-speaker name hues calibrated for dark (Obsidian) & light themes
+const TG_NAME_DARK = ["#84acd8", "#7ec49f", "#b69ad8", "#72bcc4", "#d9b472", "#e28a8d"];
+const TG_NAME_LIGHT = ["#2d6ea3", "#3d824b", "#7d4f94", "#1f7e91", "#9b701e", "#b84a42"];
+
+function senderTone(key, dark) {
+  const s = String(key ?? "");
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const pal = dark ? TG_NAME_DARK : TG_NAME_LIGHT;
+  return pal[(h >>> 0) % pal.length];
 }
 
 function isTellingTitle(lead) {
@@ -190,7 +223,7 @@ export class DispatchChat {
       if (m?.eventKey) this.seenEvents.add(m.eventKey);
     }
 
-    this.input = TextareaState.new({ placeholder: "@Agent 回复待处理或布置任务…", rows: 1 });
+    this.input = TextareaState.new({ placeholder: "@Agent 发送指令或回复…", rows: 1 });
     this.input.set_auto_grow(1, 5);
     this.input.set_soft_wrap(true);
     this.input.on("change", (_e, cx) => {
@@ -871,7 +904,7 @@ export class DispatchChat {
     });
   }
 
-  memberChip(t, m, colors, compact = false, dupNames = null) {
+  memberChip(t, m, colors, dark, dupNames = null) {
     const dotColor = m.status === "blocked"
       ? t.blocked
       : m.status === "done"
@@ -879,23 +912,25 @@ export class DispatchChat {
         : m.status === "working"
           ? t.working
           : t.dim;
-    const spaceFill = markFill(t, colors[m.spaceId]);
-    const pic = appIcon(m.program, 12.5, t) ?? svg(C("terminal")).size(11.5).flex_none().text_color(t.muted);
+    const tone = senderTone(m.addr || m.name, dark);
+    const pic = appIcon(m.program, 12.5, t) ?? svg(C("terminal")).size(11.5).flex_none().text_color(tone);
     const shortId = m.addr.includes("/") ? m.addr.split("/").pop() : m.addr;
     const displayName = dupNames?.has(m.name) ? `${m.name} (${shortId})` : m.name;
+    const fg = hex6(t.foreground);
     return h_flex()
-      .id(`chat-member-${compact ? "q-" : ""}${m.addr}`)
-      .h(24)
-      .px(7)
-      .gap(5)
-      .rounded(7)
+      .id(`chat-member-q-${m.addr}`)
+      .h(28)
+      .pl(6)
+      .pr(9)
+      .gap(6)
+      .rounded_full()
       .flex_none()
       .items_center()
       .cursor_pointer()
-      .bg(m.status === "blocked" ? t.blocked + "12" : t.foreground + "07")
+      .bg(dark ? mixHex(t.surface, t.selected, 0.25) : t.raised)
       .border_1()
-      .border_color(m.status === "blocked" ? t.blocked + "55" : t.foreground + "12")
-      .hover((s) => s.bg(t.hover).border_color(t.foreground + "28"))
+      .border_color(m.status === "blocked" ? hex6(t.blocked) + "52" : fg + (dark ? "12" : "14"))
+      .hover((s) => s.bg(t.hover).border_color(fg + "28"))
       .tooltip(`点击 @${m.name} · 右键跳转窗口（${m.spaceName} · ${m.addr}）`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => this.pickMention(m, cx))
@@ -903,50 +938,148 @@ export class DispatchChat {
         cx.stop_propagation();
         if (m.pane) run("pane.focus", { pane: m.pane });
       })
-      .child(div().size(5).rounded(1.5).flex_none().bg(spaceFill))
-      .child(pic)
-      .child(div().max_w(136).truncate().text_size(11).text_color(t.foreground).child(displayName))
+      .child(div().size(18).rounded_full().flex().items_center().justify_center()
+        .bg(hex6(tone) + (dark ? "24" : "1c"))
+        .child(pic))
+      .child(div().max_w(130).truncate().text_size(11.5).text_color(t.foreground).child(displayName))
       .when(m.status === "working", (el) => el.child(svg(C("spinner")).size(9.5).flex_none().text_color(t.working).spin(900)))
       .when(m.status !== "working", (el) => el.child(div().size(5).rounded_full().flex_none().bg(dotColor).opacity(m.status === "idle" || !m.status ? 0.5 : 1)));
   }
 
-  renderUserBubble(t, msg, grouped, liveByAddr) {
+  memberRosterRow(t, m, dark, dupNames, monoFont) {
+    const dotColor = m.status === "blocked"
+      ? t.blocked
+      : m.status === "done"
+        ? t.done
+        : m.status === "working"
+          ? t.working
+          : t.dim;
+    const tone = senderTone(m.addr || m.name, dark);
+    const pic = appIcon(m.program, 13.5, t) ?? svg(C("terminal")).size(12).flex_none().text_color(tone);
+    const shortId = m.addr.includes("/") ? m.addr.split("/").pop() : m.addr;
+    const displayName = dupNames?.has(m.name) ? `${m.name} (${shortId})` : m.name;
+    const loc = [m.machine, m.spaceName].filter(Boolean).join(" · ");
+    const statusLabel = m.status === "blocked"
+      ? (m.blockKind === "permission" ? "待审批" : "待确认")
+      : m.status === "done"
+        ? "待处理"
+        : m.status === "working"
+          ? "处理中"
+          : "";
+    return h_flex()
+      .id(`chat-roster-${m.addr}`)
+      .h(40)
+      .px(8)
+      .gap(9)
+      .rounded(8)
+      .flex_none()
+      .items_center()
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(`点击 @${m.name} · 右键前往窗口`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        this.membersOpen = false;
+        this.pickMention(m, cx);
+      })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        if (m.pane) run("pane.focus", { pane: m.pane });
+      })
+      .child(div()
+        .relative()
+        .size(26)
+        .flex_none()
+        .rounded_full()
+        .bg(hex6(tone) + (dark ? "22" : "1a"))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(pic)
+        .child(div().absolute().right(-1).bottom(-1).size(7).rounded_full().border(1.5).border_color(t.background).bg(dotColor)))
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(div().truncate().text_size(12).font_medium().text_color(t.foreground).child(displayName))
+        .when(Boolean(loc), (el) => el.child(div().truncate().font_family(monoFont).text_size(10).text_color(t.dim).child(loc))))
+      .when(m.status === "working", (el) => el.child(h_flex().gap(4).items_center().flex_none()
+        .child(svg(C("spinner")).size(10).text_color(t.working).spin(900))
+        .child(div().text_size(10.5).text_color(t.working).child("处理中"))))
+      .when(m.status === "blocked" || m.status === "done", (el) => el.child(div()
+        .flex_none()
+        .px(6)
+        .py(1.5)
+        .rounded_full()
+        .bg(hex6(dotColor) + "1c")
+        .text_size(10)
+        .font_medium()
+        .text_color(dotColor)
+        .child(statusLabel)))
+      .when(m.status !== "working" && m.status !== "blocked" && m.status !== "done", (el) => el.child(div()
+        .flex_none()
+        .text_size(11.5)
+        .text_color(t.dim)
+        .opacity(0.6)
+        .child("@")));
+  }
+
+  renderUserBubble(t, msg, isFirst, isLast, dark, liveByAddr, monoFont) {
     const failed = msg.targets.filter((tg) => tg.ok === false);
-    const showReceipt = msg.delivery === "sending" || failed.length > 0 || !grouped;
+    const accentHex = hex6(t.accent);
+    const outBg = dark ? mixHex(t.popover, t.accent, 0.27) : mixHex(t.raised, t.accent, 0.14);
+    const outBorder = accentHex + (dark ? "34" : "2a");
     return v_flex()
       .id(msg.id)
       .w_full()
-      .mt(grouped ? 3 : 10)
-      .pl(34)
+      .mt(isFirst ? 10 : 2.5)
+      .pl(42)
       .items_end()
       .gap(3)
       .child(v_flex()
         .max_w_full()
-        .px(11)
-        .py(7.5)
-        .gap(4)
-        .rounded(12)
-        .when(!grouped, (el) => el.rounded_tr(4))
-        .bg(t.solid)
-        .shadow_xs()
+        .px(11.5)
+        .pt(7)
+        .pb(5.5)
+        .gap(3.5)
+        .rounded(15)
+        .when(!isFirst, (el) => el.rounded_tr(5))
+        .rounded_br(isLast ? 4 : 5)
+        .bg(outBg)
+        .border_1()
+        .border_color(outBorder)
+        .when(!dark, (el) => el.shadow_xs())
+        // Telegram 2-line accent-bar quoted reply block
         .when(Boolean(msg.quote), (el) => el.child(h_flex()
-          .gap(5).px(6).py(3).rounded(6).bg(t.solid_foreground + "18").items_center()
-          .child(div().w(2).h(12).rounded_full().flex_none().bg(t.solid_foreground + "88"))
-          .child(div().min_w(0).truncate().text_size(10.5).text_color(t.solid_foreground).opacity(0.88)
-            .child(`${msg.quote.name}: ${msg.quote.text}`))))
+          .gap(7)
+          .px(7.5)
+          .py(4.5)
+          .rounded(7)
+          .bg(accentHex + (dark ? "22" : "18"))
+          .child(div().w(2.5).rounded_full().flex_none().bg(t.accent))
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(div().truncate().text_size(10.5).font_semibold().text_color(t.accent).child(msg.quote.name))
+            .child(div().truncate().text_size(11).text_color(t.foreground).opacity(0.76).child(msg.quote.text)))))
+        // Target @mention badges
         .child(h_flex().gap(4).flex_wrap().items_center().children(msg.targets.map((tg) => div()
-          .px(5).py(0.5).rounded(4).bg(t.solid_foreground + "24").text_size(11).font_medium().text_color(t.solid_foreground)
+          .px(5.5)
+          .py(0.5)
+          .rounded(5)
+          .bg(accentHex + (dark ? "2a" : "1e"))
+          .text_size(11)
+          .font_medium()
+          .text_color(t.accent)
           .child(`@${tg.name}`))))
-        .child(div().text_size(12.5).line_height("18px").text_color(t.solid_foreground).child(msg.text)))
-      .when(showReceipt, (el) => el.child(h_flex().gap(5).items_center().px(2)
-        .child(div().text_size(10).text_color(t.dim).child(formatClock(msg.at)))
-        .when(msg.delivery === "sending", (s) => s.child(div().text_size(10).text_color(t.dim).child("发送中…")))
-        .when(msg.delivery === "sent", (s) => s.child(div().text_size(10).text_color(t.dim).child("✓")))
-        .when(failed.length > 0, (s) => s.child(div().text_size(10).text_color(t.blocked).child(failed.length === msg.targets.length ? "发送失败" : "部分失败")))))
+        // Message body
+        .child(div().text_size(12.5).line_height("18.5px").text_color(t.foreground).child(msg.text))
+        // In-bubble bottom-right clock + Telegram delivery checkmarks (no w_full so short bubbles hug text!)
+        .child(h_flex().justify_end().items_center().gap(3.5)
+          .child(div().font_family(monoFont).text_size(10).text_color(t.muted).opacity(0.78).child(formatClock(msg.at)))
+          .when(msg.delivery === "sending", (s) => s.child(svg(C("spinner")).size(9.5).flex_none().text_color(t.muted).spin(900)))
+          .when(msg.delivery === "sent", (s) => s.child(svg(I("check-double")).size(12.5).flex_none().text_color(t.accent)))
+          .when(failed.length > 0, (s) => s.child(div().text_size(10).font_medium().text_color(t.blocked)
+            .child(failed.length === msg.targets.length ? "发送失败" : "部分失败")))))
       .when(failed.length > 0, (el) => el.child(v_flex().w_full().gap(2).items_end().children(failed.map((tg) => {
         const live = liveByAddr.get(tg.addr);
         const paneId = live?.pane ?? tg.pane;
-        return h_flex().gap(6).px(7).py(3.5).rounded(7).bg(t.blocked + "14").border_1().border_color(t.blocked + "33").items_center()
+        return h_flex().gap(6).px(8).py(4).rounded(8).bg(hex6(t.blocked) + "14").border_1().border_color(hex6(t.blocked) + "33").items_center()
           .child(div().min_w(0).truncate().text_size(10.5).text_color(t.blocked).child(`${tg.name}: ${tg.error || "发送失败"}`))
           .when(Boolean(paneId), (b) => b.child(div()
             .id(`err-jump-${msg.id}-${tg.addr}`)
@@ -957,7 +1090,7 @@ export class DispatchChat {
       }))));
   }
 
-  renderAgentBubble(t, msg, grouped, dark, liveByAddr, colors, latestMsgIdByAddr) {
+  renderAgentBubble(t, msg, isFirst, isLast, dark, liveByAddr, colors, latestMsgIdByAddr, monoFont, canvasBg) {
     const live = liveByAddr.get(msg.addr);
     const isAlive = Boolean(live);
     const kind = msgKind(msg);
@@ -975,36 +1108,40 @@ export class DispatchChat {
     const hovered = this.hoveredMsg === msg.id || this.hoveredToolbar === msg.id;
     const screenOpen = this.expandedScreens.has(msg.id);
 
+    const fgHex = hex6(t.foreground);
+    const nameColor = senderTone(msg.addr || msg.name, dark);
+    const baseInBg = dark ? mixHex(t.popover, t.selected, 0.28) : t.raised;
+    const settledBg = dark ? mixHex(t.background, t.surface, 0.72) : mixHex(t.raised, t.surface, 0.52);
+
     const railColor = isReplying
       ? t.accent
       : isBlockedPending
         ? t.blocked
-        : isActionPending
-          ? t.done
-          : null;
+        : null;
     const bubbleBg = isBlockedPending
-      ? (dark ? t.blocked + "13" : t.blocked + "0B")
+      ? mixHex(baseInBg, t.blocked, dark ? 0.11 : 0.08)
       : isActionPending
-        ? (dark ? t.done + "10" : t.done + "09")
+        ? mixHex(baseInBg, t.done, dark ? 0.09 : 0.065)
         : isResolved
-          ? (dark ? t.foreground + "04" : t.surface)
-          : (dark ? t.foreground + "06" : t.surface);
+          ? settledBg
+          : baseInBg;
     const bubbleBorder = isReplying
       ? t.accent
       : isBlockedPending
-        ? t.blocked + "52"
+        ? hex6(t.blocked) + "46"
         : isActionPending
-          ? t.done + "45"
-          : (dark ? t.foreground + "12" : t.border);
+          ? hex6(t.done) + "38"
+          : fgHex + (dark ? "0a" : "0e");
+    const avatarBg = dark ? mixHex(t.popover, t.selected, 0.45) : t.raised;
     const avatarBorder = isBlockedPending
-      ? t.blocked + "60"
+      ? hex6(t.blocked) + "66"
       : isActionPending
-        ? t.done + "50"
-        : t.border;
+        ? hex6(t.done) + "52"
+        : fgHex + (dark ? "16" : "14");
+
     const pic = appIcon(live?.program ?? msg.program, 14, t)
-      ?? svg(C("terminal")).size(12.5).flex_none().text_color(t.muted);
+      ?? svg(C("terminal")).size(12.5).flex_none().text_color(nameColor);
     const paneId = live?.pane ?? msg.pane;
-    const spaceFill = markFill(t, colors[live?.spaceId ?? msg.spaceId]);
     const loc = [msg.machine, msg.spaceName].filter(Boolean).join(" · ");
     const livePipColor = !isAlive
       ? t.dim
@@ -1015,52 +1152,66 @@ export class DispatchChat {
           : live.status === "working"
             ? t.working
             : t.dim;
+    const clockEl = div()
+      .flex_none()
+      .font_family(monoFont)
+      .text_size(10)
+      .text_color(t.dim)
+      .opacity(0.82)
+      .child(formatClock(msg.at));
 
-    const floatBtn = (id, label, onClick) => div()
+    const floatBtn = (id, icon, label, tip, onClick) => h_flex()
       .id(id)
       .h(20)
-      .px(6)
-      .rounded(5)
-      .flex()
+      .px(label ? 6 : 5)
+      .gap(3.5)
+      .rounded(5.5)
       .items_center()
       .text_size(10.5)
       .text_color(t.muted)
       .cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .when(Boolean(tip), (el) => el.tooltip(tip))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(onClick)
-      .child(label);
+      .when(Boolean(icon), (el) => el.child(svg(I(icon)).size(11).flex_none()))
+      .when(Boolean(label), (el) => el.child(label));
 
-    // Compact, always-visible status + reversible checkmark pill on every bubble's bottom-right
-    const statusFooter = () => {
+    // Telegram-native in-bubble bottom-right metadata: status pill / checkmarks + timestamp
+    const statusCluster = () => {
       if (isReplying) {
-        return h_flex()
-          .h(18).px(6).gap(3.5).rounded_full().items_center()
-          .bg(t.accent + "18").text_size(10).font_medium().text_color(t.accent)
-          .child("✎ 回复中…");
+        return h_flex().gap(5.5).items_center()
+          .child(div()
+            .h(17).px(6).rounded_full().flex().items_center()
+            .bg(hex6(t.accent) + "1c").text_size(10).font_medium().text_color(t.accent)
+            .child("回复中…"))
+          .child(clockEl);
       }
       if (isActionPending) {
         const tone = isBlockedPending ? t.blocked : t.done;
+        const toneHex = hex6(tone);
         const lbl = isPermissionPending ? "待审批" : isBlockedPending ? "待确认" : "待处理";
-        return h_flex()
-          .id(`msg-check-${msg.id}`)
-          .h(19).px(6.5).gap(4).rounded_full().items_center().cursor_pointer()
-          .bg(tone + "16")
-          .border_1().border_color(tone + "36")
-          .text_size(10).font_medium().text_color(tone)
-          .hover((s) => s.bg(tone + "28").border_color(tone + "66"))
-          .tooltip("点击打勾标为已处理")
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => this.toggleResolved(msg, cx))
-          .child(div().size(9).rounded_full().border(1.3).border_color(tone))
-          .child(lbl);
+        return h_flex().gap(5.5).items_center()
+          .child(h_flex()
+            .id(`msg-check-${msg.id}`)
+            .h(18).px(6.5).gap(4).rounded_full().items_center().cursor_pointer()
+            .bg(toneHex + "18")
+            .border_1().border_color(toneHex + "3a")
+            .text_size(10).font_medium().text_color(tone)
+            .hover((s) => s.bg(toneHex + "2c").border_color(toneHex + "68"))
+            .tooltip("点击打勾标为已处理")
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => this.toggleResolved(msg, cx))
+            .child(div().size(8.5).rounded_full().border(1.3).border_color(tone))
+            .child(lbl))
+          .child(clockEl);
       }
       if (isFyiPending) {
-        return h_flex().gap(4).items_center()
+        return h_flex().gap(4.5).items_center()
           .child(div()
             .id(`msg-fyi-${msg.id}`)
-            .h(18).px(6).rounded_full().flex().items_center().cursor_pointer()
-            .bg(t.foreground + "07")
+            .h(17).px(5.5).rounded_full().flex().items_center().cursor_pointer()
+            .bg(fgHex + "09")
             .text_size(10).text_color(t.dim)
             .hover((s) => s.bg(t.hover).text_color(t.muted))
             .tooltip("AI 判定无需后续处理 · 点击转为待处理")
@@ -1069,63 +1220,80 @@ export class DispatchChat {
             .child("通知"))
           .child(div()
             .id(`msg-check-${msg.id}`)
-            .size(18).rounded_full().flex().items_center().justify_center().cursor_pointer()
-            .border_1().border_color(t.border)
-            .text_size(10).text_color(t.dim)
-            .hover((s) => s.bg(t.done + "18").border_color(t.done + "55").text_color(t.done))
+            .size(17).rounded_full().flex().items_center().justify_center().cursor_pointer()
+            .bg(fgHex + "0a")
+            .border_1().border_color(fgHex + "1c")
+            .text_color(t.muted)
+            .hover((s) => s.bg(hex6(t.done) + "20").border_color(hex6(t.done) + "58").text_color(t.done))
             .tooltip("打勾归档")
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_click((_e, cx) => this.toggleResolved(msg, cx))
-            .child("✓"));
+            .child(svg(I("check")).size(10)))
+          .child(clockEl);
       }
       if (isRunningReply) {
-        return h_flex()
-          .id(`msg-check-${msg.id}`)
-          .h(18).px(6).gap(4).rounded_full().items_center().cursor_pointer()
-          .bg(t.working + "16")
-          .text_size(10).font_medium().text_color(t.working)
-          .hover((s) => s.bg(t.working + "24"))
-          .tooltip("Agent 正在处理你的回复 · 点击可取消勾选")
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => this.toggleResolved(msg, cx))
-          .child(svg(C("spinner")).size(9).flex_none().text_color(t.working).spin(900))
-          .child("执行中");
+        return h_flex().gap(5.5).items_center()
+          .child(h_flex()
+            .id(`msg-check-${msg.id}`)
+            .h(17).px(6).gap(4).rounded_full().items_center().cursor_pointer()
+            .bg(hex6(t.working) + "18")
+            .text_size(10).font_medium().text_color(t.working)
+            .hover((s) => s.bg(hex6(t.working) + "28"))
+            .tooltip("Agent 正在处理你的回复 · 点击可取消勾选")
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => this.toggleResolved(msg, cx))
+            .child(svg(C("spinner")).size(9).flex_none().text_color(t.working).spin(900))
+            .child("执行中"))
+          .child(clockEl);
       }
-      const resolvedLabel = msg.resolvedBy === "reply" ? "✓ 已回复" : "✓ 已处理";
+      const isReplied = msg.resolvedBy === "reply";
+      const tip = kind === "fyi"
+        ? "已归档 · 点击取消归档"
+        : isReplied
+          ? "已回复 · 点击恢复为待处理"
+          : "已处理 · 点击恢复为待处理";
       return h_flex()
         .id(`msg-check-${msg.id}`)
-        .h(18).px(5.5).rounded_full().items_center().cursor_pointer()
-        .text_size(10).text_color(t.dim)
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip(kind === "fyi" ? "点击取消归档" : "点击取消勾选，恢复为待处理")
+        .h(17)
+        .px(4.5)
+        .gap(3.5)
+        .rounded_full()
+        .items_center()
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(tip)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => this.toggleResolved(msg, cx))
-        .child(resolvedLabel);
+        .child(clockEl)
+        .child(svg(I(isReplied ? "check-double" : "check"))
+          .size(isReplied ? 12.5 : 11)
+          .flex_none()
+          .text_color(isReplied ? t.accent : t.dim)
+          .opacity(isReplied ? 0.85 : 0.72));
     };
 
     return h_flex()
       .id(msg.id)
       .w_full()
-      .mt(grouped ? 3 : 10)
-      .pr(14)
-      .gap(8)
-      .items_start()
+      .mt(isFirst ? 10 : 2.5)
+      .pr(18)
+      .gap(7.5)
+      .items_end()
       .on_hover((over, cx) => {
         if (over) this.hoveredMsg = msg.id;
         else if (this.hoveredMsg === msg.id) this.hoveredMsg = null;
         cx.notify();
       })
-      // Left 26px avatar column (collapses cleanly when grouped)
-      .child(grouped
-        ? div().w(26).flex_none()
+      // Telegram bottom-aligned 28px avatar column (appears on LAST bubble of each consecutive group)
+      .child(!isLast
+        ? div().w(28).flex_none()
         : div()
           .id(`msg-avatar-${msg.id}`)
           .relative()
-          .mt(1)
-          .size(26)
+          .size(28)
           .flex_none()
           .rounded_full()
-          .bg(t.foreground + "09")
+          .bg(avatarBg)
           .border_1()
           .border_color(avatarBorder)
           .flex()
@@ -1135,40 +1303,29 @@ export class DispatchChat {
           .tooltip(paneId ? `点击跳转 ${msg.name} 窗口（不改变消息状态）` : msg.name)
           .on_click(() => { if (paneId) run("pane.focus", { pane: paneId }); })
           .child(pic)
-          .child(div().absolute().right(-1).bottom(-1).size(7).rounded_full().border(1.5).border_color(t.background).bg(livePipColor)))
-      // Right content stack (clean identity header + bubble + zero-shift floating hover toolbar)
-      .child(v_flex().flex_1().min_w(0).gap(3.5)
-        .when(!grouped, (el) => el.child(h_flex().gap(5).px(1).items_center()
-          .child(div()
-            .id(`msg-name-${msg.id}`)
-            .min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.foreground)
-            .when(isResolved, (s) => s.opacity(0.8))
-            .cursor_pointer().hover((s) => s.text_color(t.accent))
-            .on_click(() => { if (paneId) run("pane.focus", { pane: paneId }); })
-            .child(msg.name))
-          .when(Boolean(loc), (s) => s.child(h_flex().gap(3.5).min_w(0).items_center()
-            .child(div().size(5).rounded(1.5).flex_none().bg(spaceFill))
-            .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(loc))))
-          .child(div().flex_1())
-          .child(div().flex_none().text_size(10).text_color(t.dim).child(formatClock(msg.at)))))
-        // Speech bubble with floating zero-shift hover action pill
+          .child(div().absolute().right(-1).bottom(-1).size(7.5).rounded_full().border(1.5).border_color(canvasBg).bg(livePipColor)))
+      // Content-hugging Telegram incoming speech bubble
+      .child(v_flex().flex_1().min_w(0).items_start()
         .child(v_flex()
           .relative()
-          .w_full()
-          .pl(railColor ? 12 : 11)
+          .max_w_full()
+          .when(screenOpen, (el) => el.w_full())
+          .pl(railColor ? 13 : 11.5)
           .pr(11)
-          .pt(8)
-          .pb(6.5)
-          .gap(6)
-          .rounded(12)
-          .when(!grouped, (el) => el.rounded_tl(4))
+          .pt(isFirst ? 7 : 6.5)
+          .pb(5.5)
+          .gap(3)
+          .rounded(15)
+          .when(!isFirst, (el) => el.rounded_tl(5))
+          .rounded_bl(isLast ? 4 : 5)
           .border_1()
           .bg(bubbleBg)
           .border_color(bubbleBorder)
+          .when(!dark && !isResolved, (el) => el.shadow_xs())
           .when(Boolean(railColor), (el) => el.child(
-            div().absolute().left(3).top(8).bottom(8).w(2.5).rounded_full().bg(railColor),
+            div().absolute().left(3.5).top(8).bottom(8).w(2.5).rounded_full().bg(railColor),
           ))
-          // Slack-style floating hover toolbar (absolute positioned -> ZERO vertical jump!)
+          // Zero-shift floating Telegram hover action capsule
           .when(hovered && !isPermissionPending, (el) => el.child(h_flex()
             .id(`msg-toolbar-${msg.id}`)
             .absolute()
@@ -1177,7 +1334,7 @@ export class DispatchChat {
             .h(24)
             .px(3)
             .gap(1)
-            .rounded(7)
+            .rounded(8)
             .items_center()
             .bg(t.popover)
             .border_1()
@@ -1188,55 +1345,80 @@ export class DispatchChat {
               else if (this.hoveredToolbar === msg.id) this.hoveredToolbar = null;
               cx.notify();
             })
-            .when(isAlive, (b) => b.child(floatBtn(`msg-reply-${msg.id}`, "回复", (_e, cx) => this.replyTo(msg, cx))))
-            .when(isAlive || Boolean(msg.screen), (b) => b.child(floatBtn(`msg-screen-${msg.id}`, screenOpen ? "收起" : "原屏", (_e, cx) => this.toggleScreen(msg, cx))))
-            .when(Boolean(paneId), (b) => b.child(floatBtn(`msg-focus-${msg.id}`, "窗口 ↗", () => run("pane.focus", { pane: paneId }))))))
-          // Main conversational report text (subtly recedes once resolved so active items pop instantly)
+            .when(isAlive, (b) => b.child(floatBtn(`msg-reply-${msg.id}`, "reply", "回复", "引用并 @ 回复", (_e, cx) => this.replyTo(msg, cx))))
+            .when(isAlive || Boolean(msg.screen), (b) => b.child(floatBtn(`msg-screen-${msg.id}`, null, screenOpen ? "收起" : "原屏", "查看最近 16 行终端输出", (_e, cx) => this.toggleScreen(msg, cx))))
+            .when(Boolean(paneId), (b) => b.child(floatBtn(`msg-focus-${msg.id}`, "arrow-up-right", "", `前往 ${msg.name} 窗口`, () => run("pane.focus", { pane: paneId }))))))
+          // Iconic Telegram colored sender name INSIDE top of first bubble in a group
+          .when(isFirst, (el) => el.child(h_flex().gap(5.5).items_center().min_w(0)
+            .child(div()
+              .id(`msg-name-${msg.id}`)
+              .min_w(0).truncate().text_size(11.5).font_semibold().text_color(nameColor)
+              .when(isResolved, (s) => s.opacity(0.84))
+              .cursor_pointer().hover((s) => s.opacity(1))
+              .tooltip(paneId ? `点击跳转 ${msg.name} 窗口` : msg.name)
+              .on_click(() => { if (paneId) run("pane.focus", { pane: paneId }); })
+              .child(msg.name))
+            .when(Boolean(loc), (s) => s.child(div()
+              .min_w(0).truncate().text_size(10).text_color(t.dim).opacity(0.75)
+              .child(loc)))))
+          // Main report text (subtly settled once resolved)
           .child(div()
             .text_size(12.5)
             .line_height("18.5px")
             .text_color(t.foreground)
-            .when(isResolved, (s) => s.opacity(0.72))
-            .when(isFyiPending, (s) => s.opacity(0.9))
+            .when(isResolved, (s) => s.opacity(0.76))
+            .when(isFyiPending, (s) => s.opacity(0.92))
             .child(msg.text))
-          // Inline collapsible raw terminal preview (pure browsing — never alters resolution state)
+          // Inline collapsible Telegram code-block terminal screen preview (never alters resolution state)
           .when(screenOpen, (el) => el.child(v_flex()
             .w_full()
-            .rounded(7)
-            .bg(t.background)
+            .mt(2)
+            .rounded(9)
+            .bg(dark ? t.chrome : t.surface)
             .border_1()
             .border_color(t.border)
             .overflow_hidden()
-            .child(h_flex().h(22).px(8).items_center().justify_between().border_b(1).border_color(t.border)
-              .child(div().text_size(10).text_color(t.dim).child("终端原屏 · 最近 16 行"))
+            .child(h_flex().h(24).px(8.5).items_center().justify_between().bg(fgHex + "05").border_b(1).border_color(t.border)
+              .child(div().font_family(monoFont).text_size(10).text_color(t.dim).child("终端原屏 · 16 行"))
               .child(div().id(`msg-screen-close-${msg.id}`).text_size(10).text_color(t.dim).cursor_pointer()
                 .hover((s) => s.text_color(t.foreground))
                 .on_click((_e, cx) => this.toggleScreen(msg, cx))
                 .child("收起")))
-            .child(v_flex().p(7).gap(1).children(this.loadingScreens.has(msg.id)
-              ? [div().text_size(10.5).text_color(t.dim).child("读取屏幕中…")]
+            .child(v_flex().p(8).gap(1).children(this.loadingScreens.has(msg.id)
+              ? [div().font_family(monoFont).text_size(10.5).text_color(t.dim).child("读取屏幕中…")]
               : (msg.screen || "(无屏幕输出)").split("\n").map((ln) => div()
-                .w_full().min_w(0).truncate().text_size(10.5).line_height("15px").text_color(t.muted).child(ln || " "))))))
-          // Bottom row: always-visible permission CTA (when pending) + universal reversible state pill
-          .child(h_flex().w_full().items_center().gap(5)
+                .w_full().min_w(0).truncate().font_family(monoFont).text_size(10.5).line_height("15.5px").text_color(t.muted).child(ln || " "))))))
+          // In-bubble bottom row: optional permission CTA (left) + Telegram timestamp/status (right)
+          // Omit w_full so short bubbles hug their content organically like Telegram
+          .child(h_flex().items_center().justify_end().gap(5)
             .when(isPermissionPending, (el) => el
               .when(Boolean(paneId), (b) => b.child(div()
                 .id(`msg-approve-${msg.id}`)
-                .h(22).px(8).rounded(6).flex().items_center().cursor_pointer()
+                .h(22).px(8.5).rounded(7).flex().items_center().cursor_pointer()
                 .bg(t.blocked).text_size(10.5).font_medium().text_color("#ffffff")
                 .hover((s) => s.opacity(0.9))
                 .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                 .on_click(() => run("pane.focus", { pane: paneId }))
                 .child("前往审批 ↗")))
-              .when(isAlive, (b) => b.child(floatBtn(`msg-reply-${msg.id}`, "回复", (_e, cx) => this.replyTo(msg, cx))))
-              .when(isAlive || Boolean(msg.screen), (b) => b.child(floatBtn(`msg-screen-${msg.id}`, screenOpen ? "收起" : "原屏", (_e, cx) => this.toggleScreen(msg, cx)))))
-            .child(div().flex_1())
-            .child(statusFooter()))));
+              .when(isAlive, (b) => b.child(floatBtn(`msg-reply-${msg.id}`, "reply", "回复", null, (_e, cx) => this.replyTo(msg, cx))))
+              .when(isAlive || Boolean(msg.screen), (b) => b.child(floatBtn(`msg-screen-${msg.id}`, null, screenOpen ? "收起" : "原屏", null, (_e, cx) => this.toggleScreen(msg, cx))))
+              .child(div().flex_1().min_w(8)))
+            .child(statusCluster()))));
   }
 
   render(t, cx) {
     const bare = props()?.bare === true;
     const dark = luminance(t?.background) < 0.2;
+    const monoFont = settings()?.font_family ?? "JetBrains Mono";
+    const fgHex = hex6(t.foreground);
+    const accentHex = hex6(t.accent);
+    const canvasBg = dark
+      ? mixHex(t.chrome, t.background, 0.30)
+      : mixHex(t.chrome, t.surface, 0.35);
+    const dividerBg = dark
+      ? hex6(mixHex(t.surface, t.selected, 0.55)) + "cc"
+      : fgHex + "0c";
+
     const colors = shared("space.colors") ?? {};
     const members = this.collectMembers();
     this.syncEvents(members, cx);
@@ -1249,7 +1431,7 @@ export class DispatchChat {
     const draftingList = [...this.drafting.values()];
     const hasBlockedMember = members.some((m) => m.status === "blocked");
     const hasDoneMember = members.some((m) => m.status === "done");
-    const headerDotColor = hasBlockedMember ? t.blocked : workingMembers.length ? t.working : hasDoneMember ? t.done : t.ansi2;
+    const headerDotColor = hasBlockedMember ? t.blocked : workingMembers.length ? t.working : hasDoneMember ? t.done : t.done;
 
     const mentionCands = this.mentionCandidates();
     if (this.mention && mentionCands.length > 0 && this.mention.index >= mentionCands.length) {
@@ -1262,7 +1444,7 @@ export class DispatchChat {
     const rawVal = (content?.text ?? "").trim();
     const canSend = (targetAddrs.size > 0 || rawVal.startsWith("@")) && rawVal.length > 0;
 
-    // Build timeline children with 5-min time dividers & consecutive sender grouping
+    // Build timeline children with 5-min Telegram date/time pills & two-sided (isFirst / isLast) sender grouping
     const timelineEls = [];
     let firstPendingIdx = -1;
     const badgeStats = this.reconcileAndPublish(members);
@@ -1280,23 +1462,43 @@ export class DispatchChat {
         timelineEls.push(h_flex()
           .id(`chat-div-${msg.id}`)
           .w_full()
-          .mt(prev ? 12 : 2)
-          .mb(4)
+          .mt(prev ? 14 : 4)
+          .mb(6)
           .justify_center()
-          .child(div().px(8).py(1.5).rounded_full().bg(t.foreground + "07")
-            .text_size(10).text_color(t.dim).child(formatDividerTime(msg.at))));
+          .child(div()
+            .px(9.5)
+            .py(2)
+            .rounded_full()
+            .bg(dividerBg)
+            .border_1()
+            .border_color(fgHex + (dark ? "0a" : "0d"))
+            .font_family(monoFont)
+            .text_size(10)
+            .font_medium()
+            .text_color(t.muted)
+            .child(formatDividerTime(msg.at))));
       }
-      const sameSender = Boolean(
+      const samePrev = Boolean(
         !needDivider && prev && prev.role === msg.role
         && (msg.at - prev.at < GROUP_WINDOW_MS)
         && (msg.role === "user" || prev.addr === msg.addr),
       );
+      const next = i + 1 < this.messages.length ? this.messages[i + 1] : null;
+      const nextDivider = !next || (next.at - msg.at >= DIVIDER_GAP_MS);
+      const sameNext = Boolean(
+        !nextDivider && next && next.role === msg.role
+        && (next.at - msg.at < GROUP_WINDOW_MS)
+        && (msg.role === "user" || next.addr === msg.addr),
+      );
+      const isFirst = !samePrev;
+      const isLast = !sameNext;
+
       if (firstPendingIdx === -1 && this.isActivePendingAction(msg, liveByAddr)) {
         firstPendingIdx = timelineEls.length;
       }
       timelineEls.push(msg.role === "user"
-        ? this.renderUserBubble(t, msg, sameSender, liveByAddr)
-        : this.renderAgentBubble(t, msg, sameSender, dark, liveByAddr, colors, latestMsgIdByAddr));
+        ? this.renderUserBubble(t, msg, isFirst, isLast, dark, liveByAddr, monoFont)
+        : this.renderAgentBubble(t, msg, isFirst, isLast, dark, liveByAddr, colors, latestMsgIdByAddr, monoFont, canvasBg));
       prev = msg;
     }
 
@@ -1309,7 +1511,17 @@ export class DispatchChat {
     }
     if (this.unreadBelow > 0 && this.isNearBottom()) this.unreadBelow = 0;
 
-    // Combined quiet status strip above composer: drafting summary takes priority over working
+    // Live Telegram header subtitle + quiet canvas typing strip
+    let headerSubtitle = members.length > 0 ? `${members.length} 位成员在线` : "暂无在线成员";
+    let headerSubColor = t.dim;
+    if (draftingList.length > 0) {
+      headerSubtitle = `${draftingList[0].name} 正在整理汇报…`;
+      headerSubColor = t.accent;
+    } else if (workingMembers.length > 0) {
+      headerSubtitle = `${members.length} 位成员 · ${workingMembers.length} 处理中`;
+      headerSubColor = t.muted;
+    }
+
     let typingLabel = "";
     let typingColor = t.working;
     if (draftingList.length > 0) {
@@ -1323,70 +1535,78 @@ export class DispatchChat {
       typingColor = t.working;
     }
 
+    const rosterHeight = Math.min(220, Math.max(46, members.length * 40 + 12));
+
     return v_flex()
       .id("dispatch-chat")
       .relative()
       .size_full()
       .min_h(0)
       .overflow_hidden()
+      .bg(t.background)
       .text_color(t.foreground)
       .text_size(12.5)
       .on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); run("anytime.back"); })
       .on_scroll_wheel((e) => this.handleSwipeBack(e))
-      .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
-      // 1. Minimal header matching Files / Changes (`32px` in bare mode)
+      .when(!bare, (el) => el.rounded(10).border_1().border_color(t.border))
+      // 1. Telegram-style two-tier group header
       .child(h_flex()
-        .h(bare ? 32 : 42)
+        .h(bare ? 42 : 46)
         .flex_none()
-        .px(14)
-        .gap(7)
+        .px(10)
+        .gap(8)
         .items_center()
-        .when(bare, (el) => el.text_size(12.5))
-        .when(!bare, (el) => el.border_b(1).border_color(t.border))
-        .child((bare ? div().font_medium() : div().font_semibold()).child("中央调度"))
-        .child(h_flex()
+        .bg(t.background)
+        .border_b(1)
+        .border_color(t.border)
+        .child(v_flex()
           .id("chat-members-toggle")
-          .h(20)
-          .px(6)
-          .gap(4.5)
-          .rounded(5.5)
-          .items_center()
+          .min_w(0)
+          .px(4)
+          .py(3)
+          .gap(1)
+          .rounded(7)
           .cursor_pointer()
-          .text_size(11)
-          .text_color(this.membersOpen ? t.foreground : t.dim)
           .when(this.membersOpen, (el) => el.bg(t.hover))
-          .when(!this.membersOpen, (el) => el.hover((s) => s.bg(t.hover).text_color(t.muted)))
-          .tooltip("展开群成员（左键 @它 · 右键跳转窗口）")
+          .when(!this.membersOpen, (el) => el.hover((s) => s.bg(t.hover)))
+          .tooltip("展开群成员（左键 @它 · 右键前往窗口）")
           .on_click((_e, cx) => { this.membersOpen = !this.membersOpen; cx.notify(); })
-          .when(members.length > 0, (el) => el.child(div().size(5).rounded_full().bg(headerDotColor)))
-          .child(`${members.length} 人`)
-          .child(svg(C(`chevron-${this.membersOpen ? "down" : "right"}`)).size(10)))
+          .child(h_flex().gap(5).items_center()
+            .child(div().text_size(12.5).font_semibold().line_height("15px").text_color(t.foreground).child("中央调度"))
+            .child(svg(C(`chevron-${this.membersOpen ? "down" : "right"}`)).size(9.5).flex_none().text_color(t.dim).opacity(0.7)))
+          .child(h_flex().gap(5).items_center().min_w(0)
+            .when(members.length > 0, (el) => el.child(div().size(5).rounded_full().flex_none().bg(headerDotColor)))
+            .child(div().min_w(0).truncate().text_size(10.5).line_height("13px").text_color(headerSubColor).child(headerSubtitle))))
         .child(div().flex_1())
         .when(unrepliedPendingCount > 0 && firstPendingIdx >= 0, (el) => el.child(h_flex()
           .id("chat-jump-pending")
-          .h(20)
-          .px(6.5)
-          .gap(4)
+          .h(22)
+          .px(8)
+          .gap(4.5)
           .rounded_full()
           .items_center()
           .cursor_pointer()
-          .bg(unrepliedBlockedCount > 0 ? t.blocked + "1C" : t.done + "1A")
+          .bg(hex6(unrepliedBlockedCount > 0 ? t.blocked : t.done) + "1c")
+          .border_1()
+          .border_color(hex6(unrepliedBlockedCount > 0 ? t.blocked : t.done) + "38")
           .text_size(10.5)
           .font_medium()
           .text_color(unrepliedBlockedCount > 0 ? t.blocked : t.done)
-          .hover((s) => s.opacity(0.85))
+          .hover((s) => s.opacity(0.86))
           .tooltip("定位到最早一条待处理的汇报")
           .on_click((_e, cx) => {
             this.pendingScrollItem = firstPendingIdx;
             cx.notify();
           })
+          .child(div().size(5).rounded_full().bg(unrepliedBlockedCount > 0 ? t.blocked : t.done))
           .child(`待处理 ${unrepliedPendingCount}`)))
         .when(this.messages.length > 0, (el) => el.child(div()
           .id("chat-clear")
-          .px(5)
-          .py(2)
-          .rounded(5)
-          .text_size(11)
+          .size(26)
+          .rounded_full()
+          .flex()
+          .items_center()
+          .justify_center()
           .text_color(t.dim)
           .cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1400,132 +1620,110 @@ export class DispatchChat {
             this.reconcileAndPublish(this.collectMembers());
             cx.notify();
           })
-          .child("清空"))))
-      // Collapsible member roster drawer
-      .when(this.membersOpen, (el) => el.child(h_flex()
+          .child(svg(I("trash")).size(13)))))
+      // Collapsible Telegram member roster sheet
+      .when(this.membersOpen, (el) => el.child(v_flex()
+        .id("chat-roster-sheet")
         .flex_none()
-        .px(12)
-        .pb(9)
-        .pt(3)
-        .gap(5)
-        .flex_wrap()
+        .h(rosterHeight)
+        .px(6)
+        .py(5)
+        .gap(1)
+        .bg(t.background)
         .border_b(1)
         .border_color(t.border)
-        .children(members.length
-          ? members.map((m) => this.memberChip(t, m, colors, false, dupNames))
-          : [div().text_size(11).text_color(t.dim).child("当前没有在线 Agent 或已钉选终端")])))
-      // 2. Scrollable group chat timeline
-      .child(v_flex()
-        .id("chat-timeline")
-        .flex_1()
-        .min_h(0)
-        .px(12)
-        .pt(6)
-        .pb(10)
         .overflow_y_scrollbar()
         .mode("hover")
-        .track_scroll(this.scroll)
-        .when(timelineEls.length === 0, (el) => el.child(v_flex()
+        .children(members.length
+          ? members.map((m) => this.memberRosterRow(t, m, dark, dupNames, monoFont))
+          : [div().px(10).py(12).text_size(11.5).text_color(t.dim).child("当前没有在线 Agent 或已钉选终端")])))
+      // 2. Recessed Telegram chat canvas + floating scroll-to-bottom FAB + live typing strip
+      .child(v_flex()
+        .relative()
+        .flex_1()
+        .min_h(0)
+        .bg(canvasBg)
+        .child(v_flex()
+          .id("chat-timeline")
           .flex_1()
-          .px(16)
-          .py(32)
-          .gap(9)
+          .min_h(0)
+          .px(11)
+          .pt(6)
+          .pb(12)
+          .overflow_y_scrollbar()
+          .mode("hover")
+          .track_scroll(this.scroll)
+          .when(timelineEls.length === 0, (el) => el.child(v_flex()
+            .flex_1()
+            .px(18)
+            .py(36)
+            .gap(10)
+            .items_center()
+            .justify_center()
+            .child(div().size(44).rounded_full().bg(accentHex + "14").border_1().border_color(accentHex + "28")
+              .flex().items_center().justify_center()
+              .child(svg(I("chat")).size(19).text_color(t.accent)))
+            .child(div().text_size(13).font_semibold().text_color(t.foreground).child("群里暂时安静"))
+            .child(v_flex().items_center().gap(2.5)
+              .child(div().text_size(11).text_color(t.dim).child("Agent 完工或求助并整理好汇报后自动发言"))
+              .child(div().text_size(11).text_color(t.dim).child("点击下方成员或输入 @ 随时派活")))
+            .when(members.length > 0, (q) => q.child(h_flex().mt(6).gap(6).flex_wrap().justify_center()
+              .children(members.slice(0, 6).map((m) => this.memberChip(t, m, colors, dark, dupNames)))))))
+          .when(timelineEls.length > 0, (el) => el.children(timelineEls)))
+        // Quiet typing / drafting strip resting cleanly at the foot of the chat canvas
+        .when(Boolean(typingLabel), (el) => el.child(h_flex()
+          .flex_none()
+          .h(22)
+          .px(13)
+          .gap(6)
+          .items_center()
+          .child(svg(C("spinner")).size(10).flex_none().text_color(typingColor).spin(900))
+          .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(typingLabel))))
+        // Iconic Telegram circular scroll-to-bottom FAB with unread counter badge
+        .when(this.unreadBelow > 0, (el) => el.child(div()
+          .id("chat-scroll-bottom")
+          .absolute()
+          .bottom(typingLabel ? 32 : 12)
+          .right(14)
+          .size(34)
+          .rounded_full()
+          .flex()
           .items_center()
           .justify_center()
-          .child(div().size(38).rounded_full().bg(t.foreground + "08").border_1().border_color(t.border)
-            .flex().items_center().justify_center()
-            .child(svg(I("chat")).size(17).text_color(t.muted)))
-          .child(div().text_size(13).font_medium().text_color(t.foreground).child("群里暂时安静"))
-          .child(v_flex().items_center().gap(2)
-            .child(div().text_size(11).text_color(t.dim).child("Agent 完工或求助并整理好汇报后自动发言"))
-            .child(div().text_size(11).text_color(t.dim).child("点击下方成员或输入 @ 随时派活")))
-          .when(members.length > 0, (q) => q.child(h_flex().mt(6).gap(6).flex_wrap().justify_center()
-            .children(members.slice(0, 6).map((m) => this.memberChip(t, m, colors, true, dupNames)))))))
-        .when(timelineEls.length > 0, (el) => el.children(timelineEls)))
-      // Floating "new messages below" jump pill when scrolled up
-      .when(this.unreadBelow > 0, (el) => el.child(h_flex()
-        .flex_none()
-        .justify_center()
-        .pb(4)
-        .child(h_flex()
-          .id("chat-scroll-bottom")
-          .h(22)
-          .px(10)
-          .gap(4)
-          .rounded_full()
-          .items_center()
           .cursor_pointer()
           .bg(t.popover)
           .border_1()
-          .border_color(t.accent + "66")
+          .border_color(t.border)
           .shadow_sm()
-          .text_size(11)
-          .font_medium()
-          .text_color(t.accent)
-          .hover((s) => s.bg(t.hover))
+          .text_color(t.foreground)
+          .hover((s) => s.bg(t.selected))
+          .tooltip(`${this.unreadBelow} 条新汇报 · 回到底部`)
           .on_click((_e, cx) => {
             this.unreadBelow = 0;
             this.pendingScrollItem = "bottom";
             cx.notify();
           })
-          .child(`↓ ${this.unreadBelow} 条新汇报`))))
-      // 3. Quiet typing / drafting indicator directly above composer
-      .when(Boolean(typingLabel), (el) => el.child(h_flex()
-        .flex_none()
-        .h(22)
-        .px(14)
-        .gap(5.5)
-        .items_center()
-        .child(svg(C("spinner")).size(10).flex_none().text_color(typingColor).spin(900))
-        .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(typingLabel))))
-      // 4. Inline @ mention autocomplete popover
-      .when(Boolean(this.mention) && mentionCands.length > 0, (el) => el.child(v_flex()
-        .id("chat-mention-menu")
-        .flex_none()
-        .mx(10)
-        .mb(5)
-        .p(4)
-        .gap(1)
-        .rounded(10)
-        .bg(t.popover)
-        .border_1()
-        .border_color(t.border)
-        .shadow_sm()
-        .children(mentionCands.map((m, idx) => {
-          const active = idx === this.mention.index;
-          const pic = appIcon(m.program, 13, t) ?? svg(C("terminal")).size(12).flex_none().text_color(t.muted);
-          const spaceFill = markFill(t, colors[m.spaceId]);
-          const dotColor = m.status === "blocked" ? t.blocked : m.status === "done" ? t.done : m.status === "working" ? t.working : t.dim;
-          const shortId = m.addr.includes("/") ? m.addr.split("/").pop() : m.addr;
-          const candName = dupNames.has(m.name) ? `${m.name} (${shortId})` : m.name;
-          return h_flex()
-            .id(`chat-cand-${m.addr}`)
-            .h(30)
-            .px(8)
-            .gap(7)
-            .rounded(7)
-            .flex_none()
+          .child(svg(I("arrow-down")).size(14))
+          .child(div()
+            .absolute()
+            .top(-8)
+            .h(17)
+            .px(5.5)
+            .rounded_full()
+            .flex()
             .items_center()
-            .cursor_pointer()
-            .when(active, (r) => r.bg(t.selected))
-            .when(!active, (r) => r.hover((s) => s.bg(t.hover)))
-            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-            .on_click((_e, cx) => this.pickMention(m, cx))
-            .child(pic)
-            .child(div().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(candName))
-            .child(h_flex().flex_1().min_w(0).gap(4).items_center()
-              .child(div().size(5).rounded(1.5).flex_none().bg(spaceFill))
-              .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(m.spaceName)))
-            .when(m.status === "working", (s) => s.child(svg(C("spinner")).size(10).flex_none().text_color(t.working).spin(900)))
-            .when(m.status !== "working", (s) => s.child(div().size(5.5).rounded_full().flex_none().bg(dotColor).opacity(m.status === "idle" || !m.status ? 0.5 : 1)));
-        }))))
-      // 5. Unified tactile group-chat composer card
+            .justify_center()
+            .bg(t.accent)
+            .text_size(10)
+            .font_semibold()
+            .text_color(t.accent_foreground)
+            .child(String(this.unreadBelow))))))
+      // 3. Telegram Desktop composer dock (mention menu + reply banner + pill input + paper-plane send)
       .child(v_flex()
         .flex_none()
-        .px(10)
-        .pb(10)
-        .pt(3)
-        .gap(4)
+        .bg(t.background)
+        .border_t(1)
+        .border_color(t.border)
         .on_key_down((e, cx) => {
           if (this.mention && mentionCands.length > 0) {
             if (e.key === "up" || e.key === "down") {
@@ -1551,97 +1749,146 @@ export class DispatchChat {
             cx.notify();
           }
         })
-        .when(Boolean(this.sendHint), (el) => el.child(div().px(4).text_size(10.5).text_color(t.blocked).child(this.sendHint)))
-        .child(v_flex()
-          .w_full()
-          .rounded(12)
+        // Inline Telegram @ mention autocomplete menu
+        .when(Boolean(this.mention) && mentionCands.length > 0, (el) => el.child(v_flex()
+          .id("chat-mention-menu")
+          .flex_none()
+          .mx(8)
+          .mt(6)
+          .p(4)
+          .gap(1)
+          .rounded(11)
+          .bg(t.popover)
           .border_1()
-          .bg(dark ? t.surface : t.raised)
-          .border_color(this.inputFocused ? t.accent : t.input)
-          .shadow_xs()
-          .overflow_hidden()
-          // Quoted reply context strip (shown when replying to a specific bubble)
-          .when(Boolean(this.replyQuote), (el) => el.child(h_flex()
-            .px(9)
-            .py(5)
-            .gap(6)
-            .items_center()
-            .bg(t.foreground + "05")
-            .border_b(1)
-            .border_color(t.border)
-            .child(div().w(2).h(12).rounded_full().flex_none().bg(t.accent))
-            .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted)
-              .child(`回复 ${this.replyQuote.name}：${this.replyQuote.text}`))
-            .child(div()
-              .id("chat-quote-clear")
-              .size(16)
-              .rounded(4)
-              .flex()
+          .border_color(t.border)
+          .shadow_sm()
+          .children(mentionCands.map((m, idx) => {
+            const active = idx === this.mention.index;
+            const tone = senderTone(m.addr || m.name, dark);
+            const pic = appIcon(m.program, 12.5, t) ?? svg(C("terminal")).size(11.5).flex_none().text_color(tone);
+            const dotColor = m.status === "blocked" ? t.blocked : m.status === "done" ? t.done : m.status === "working" ? t.working : t.dim;
+            const shortId = m.addr.includes("/") ? m.addr.split("/").pop() : m.addr;
+            const candName = dupNames.has(m.name) ? `${m.name} (${shortId})` : m.name;
+            const loc = [m.machine, m.spaceName].filter(Boolean).join(" · ");
+            return h_flex()
+              .id(`chat-cand-${m.addr}`)
+              .h(34)
+              .px(8)
+              .gap(8)
+              .rounded(7.5)
+              .flex_none()
               .items_center()
-              .justify_center()
-              .text_color(t.dim)
               .cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_click((_e, cx) => { this.replyQuote = null; cx.notify(); })
-              .child(svg(I("x")).size(9)))))
-          // Auto-growing native Textarea with atomic @Agent InlineTokens
-          .child(div().w_full().px(10).pt(7).pb(4)
+              .when(active, (r) => r.bg(t.selected))
+              .when(!active, (r) => r.hover((s) => s.bg(t.hover)))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => this.pickMention(m, cx))
+              .child(div().relative().size(22).flex_none().rounded_full()
+                .bg(hex6(tone) + (dark ? "24" : "1c"))
+                .flex().items_center().justify_center()
+                .child(pic)
+                .child(div().absolute().right(-1).bottom(-1).size(6).rounded_full().border(1.5).border_color(t.popover).bg(dotColor)))
+              .child(div().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(candName))
+              .child(div().flex_1().min_w(0).truncate().font_family(monoFont).text_size(10).text_color(t.dim).child(loc))
+              .when(m.status === "working", (s) => s.child(svg(C("spinner")).size(10).flex_none().text_color(t.working).spin(900)));
+          }))))
+        // Telegram slide-up reply quote banner
+        .when(Boolean(this.replyQuote), (el) => el.child(h_flex()
+          .px(12)
+          .py(6.5)
+          .gap(8)
+          .items_center()
+          .border_b(1)
+          .border_color(t.border)
+          .child(svg(I("reply")).size(13).flex_none().text_color(t.accent))
+          .child(div().w(2.5).h(24).rounded_full().flex_none().bg(t.accent))
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(div().truncate().text_size(11).font_semibold().text_color(t.accent).child(`回复 ${this.replyQuote.name}`))
+            .child(div().truncate().text_size(11).text_color(t.muted).child(this.replyQuote.text)))
+          .child(div()
+            .id("chat-quote-clear")
+            .size(22)
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(t.dim)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => { this.replyQuote = null; cx.notify(); })
+            .child(svg(I("x")).size(10)))))
+        // Validation hint or multi-target broadcast status
+        .when(Boolean(this.sendHint) || targetAddrs.size > 1, (el) => el.child(h_flex()
+          .px(14)
+          .pt(5)
+          .gap(6)
+          .items_center()
+          .when(Boolean(this.sendHint), (s) => s.child(div().text_size(10.5).text_color(t.blocked).child(this.sendHint)))
+          .when(!this.sendHint && targetAddrs.size > 1, (s) => s.child(div().text_size(10.5).text_color(t.accent).child(`并行发给 ${targetAddrs.size} 位成员`)))))
+        // Unified single-row Telegram input capsule + @ button + circular paper-plane send button
+        .child(h_flex()
+          .w_full()
+          .px(10)
+          .py(8)
+          .gap(7)
+          .items_end()
+          .child(div()
+            .id("chat-at-trigger")
+            .size(30)
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(14)
+            .font_medium()
+            .text_color(this.mention ? t.accent : t.muted)
+            .when(Boolean(this.mention), (el) => el.bg(accentHex + "1e"))
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .cursor_pointer()
+            .tooltip("点名成员 (@)")
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => this.triggerAtPicker(cx))
+            .child("@"))
+          .child(v_flex()
+            .flex_1()
+            .min_w(0)
+            .min_h(30)
+            .justify_center()
+            .px(12)
+            .py(5)
+            .rounded(15)
+            .border_1()
+            .bg(dark ? t.surface : t.chrome)
+            .border_color(this.inputFocused ? accentHex + "78" : t.border)
             .child(Textarea.new(this.input)
               .w_full()
               .min_w(0)
               .text_size(12.5)
               .text_color(t.foreground)
               .token((ctx) => h_flex()
-                .px(5)
+                .px(5.5)
                 .py(0.5)
                 .rounded(5)
-                .bg(t.accent + "20")
+                .bg(accentHex + "24")
                 .text_color(t.accent)
                 .text_size(11.5)
                 .font_medium()
                 .child(ctx.token.label ?? ctx.token.text))))
-          // Compact bottom toolbar: @ trigger + quiet whisper + Send button
-          .child(h_flex().h(30).px(7).pb(5).items_center().justify_between().gap(6)
-            .child(h_flex().gap(6).items_center().min_w(0)
-              .child(div()
-                .id("chat-at-trigger")
-                .h(22)
-                .px(6)
-                .rounded(6)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(12)
-                .font_medium()
-                .text_color(this.mention ? t.accent : t.muted)
-                .when(Boolean(this.mention), (el) => el.bg(t.accent + "1A"))
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .cursor_pointer()
-                .tooltip("点名成员 (@)")
-                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                .on_click((_e, cx) => this.triggerAtPicker(cx))
-                .child("@"))
-              .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim)
-                .child(targetAddrs.size > 1
-                  ? `并行发给 ${targetAddrs.size} 位成员`
-                  : (this.inputFocused ? "Enter 发送 · ⇧↵ 换行" : ""))))
-            .child(div()
-              .id("chat-send-btn")
-              .flex_none()
-              .h(23)
-              .px(10)
-              .rounded(7)
-              .flex()
-              .items_center()
-              .justify_center()
-              .text_size(11.5)
-              .font_medium()
-              .cursor_pointer()
-              .when(canSend, (b) => b.bg(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.88)))
-              .when(!canSend, (b) => b.bg(t.hover).text_color(t.dim))
-              .tooltip("发送 (Enter)")
-              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-              .on_click((_e, cx) => this.send(cx))
-              .child("发送")))));
+          .child(div()
+            .id("chat-send-btn")
+            .size(30)
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(canSend, (b) => b.bg(t.accent).text_color(t.accent_foreground).shadow_xs().hover((s) => s.opacity(0.88)))
+            .when(!canSend, (b) => b.bg(fgHex + "09").text_color(t.dim))
+            .tooltip(canSend ? "发送 (Enter · ⇧↵ 换行)" : "输入 @成员 与内容后发送")
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => this.send(cx))
+            .child(svg(I("send")).size(14)))));
   }
 }
