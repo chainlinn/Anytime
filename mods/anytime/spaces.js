@@ -929,6 +929,7 @@ export class SpaceList {
     this.locateFlashTab = null;
     this.locateFlashGen = 0;
     this.pendingLocateScroll = false;
+    this.suppressRevealUntil = 0;
     this.attentionExpanded = false;
     this.filterMode = "all";
     this.filterCollapsed = new Set();
@@ -983,9 +984,31 @@ export class SpaceList {
     if (this.persist) localStorage.setItem(key, JSON.stringify(value));
   }
 
+  markUserClick() {
+    this.suppressRevealUntil = Date.now() + 450;
+  }
+
+  hasOtherSpacesOpen(sp = spaces()) {
+    return sp.some((s) => !s.active && (s.tabs?.length ?? 0) > 0 && this.manualExpanded.has(s.id));
+  }
+
+  // Explicit tree organizer: if extra non-active spaces are open, collapse them to keep only current;
+  // otherwise expand all spaces with tabs. Never auto-collapses behind the user's back on click!
   toggleExpandAll(cx) {
-    this.expandAll = !this.expandAll;
+    const all = spaces();
+    const active = all.find((s) => s.active);
+    if (this.hasOtherSpacesOpen(all)) {
+      this.manualExpanded.clear();
+      if (active) this.manualExpanded.add(active.id);
+      this.expandAll = false;
+    } else {
+      for (const s of all) {
+        if ((s.tabs?.length ?? 0) > 0) this.manualExpanded.add(s.id);
+      }
+      this.expandAll = true;
+    }
     this.collapsedActive.clear();
+    this.save("tree.expandedSpaces", [...this.manualExpanded]);
     if (this.persist) localStorage.setItem("tree.expandAll", String(this.expandAll));
     cx.notify();
   }
@@ -1134,8 +1157,6 @@ export class SpaceList {
   isSpaceOpen(w) {
     if (this.dragging) return false;
     if (this.filterMode !== "all") return !this.filterCollapsed.has(`space:${w.id}`);
-    if (this.expandAll) return !this.collapsedActive.has(w.id);
-    if (w.active) return !this.collapsedActive.has(w.id);
     return this.manualExpanded.has(w.id);
   }
 
@@ -1148,17 +1169,12 @@ export class SpaceList {
       cx.notify();
       return;
     }
-    if (this.expandAll || w.active) {
-      if (open) {
-        this.collapsedActive.add(w.id);
-        this.manualExpanded.delete(w.id);
-      } else {
-        this.collapsedActive.delete(w.id);
-      }
-    } else if (open) {
+    if (open) {
       this.manualExpanded.delete(w.id);
+      this.collapsedActive.add(w.id);
     } else {
       this.manualExpanded.add(w.id);
+      this.collapsedActive.delete(w.id);
     }
     this.save("tree.expandedSpaces", [...this.manualExpanded]);
     cx.notify();
@@ -1169,6 +1185,8 @@ export class SpaceList {
     this.filterCollapsed.clear();
     this.filterSubsState.clear();
     this.collapsedActive.delete(spaceId);
+    this.manualExpanded.add(spaceId);
+    this.save("tree.expandedSpaces", [...this.manualExpanded]);
     const mk = foldKey(machine ?? null);
     if (this.foldState[mk]) {
       this.foldState[mk] = false;
@@ -1205,10 +1223,8 @@ export class SpaceList {
       }
     }
     this.collapsedActive.delete(sp.id);
-    if (!sp.active && !this.expandAll) {
-      this.manualExpanded.add(sp.id);
-      this.save("tree.expandedSpaces", [...this.manualExpanded]);
-    }
+    this.manualExpanded.add(sp.id);
+    this.save("tree.expandedSpaces", [...this.manualExpanded]);
     if (tabObj?.settled) this.settledOpen.add(sp.id);
 
     // 3. If focus is currently on a bg sub or kept child sub-window, fan open its parent's L3 deck
@@ -1263,10 +1279,8 @@ export class SpaceList {
       }
     }
     this.collapsedActive.delete(sp.id);
-    if (!sp.active && !this.expandAll) {
-      this.manualExpanded.add(sp.id);
-      this.save("tree.expandedSpaces", [...this.manualExpanded]);
-    }
+    this.manualExpanded.add(sp.id);
+    this.save("tree.expandedSpaces", [...this.manualExpanded]);
     if (tabObj?.settled) this.settledOpen.add(sp.id);
     if (paneId) run("pane.focus", { pane: paneId });
     this.locateFlashTab = tabId;
@@ -1623,8 +1637,13 @@ export class SpaceList {
         const turn = termByAddr.get(a.address)?.turn ?? 0;
         if (cur === "done" && prev !== "done") {
           record(a.address, a.since ?? now, turn);
-        } else if ((prev === "done" || prev === "working") && cur === "idle") {
+        } else if (prev === "working" && cur === "idle") {
           record(a.address, now, turn);
+        } else if (prev === "done" && cur === "idle") {
+          // Clicking a `done` agent merely views it: preserve its existing slot so `近期完成` never jumps on click
+          if (!this.recentCompleted.some((e) => e.addr === a.address)) {
+            record(a.address, a.since ?? now, turn);
+          }
         }
       }
       this.prevAgentStatus.set(a.address, cur);
@@ -2203,6 +2222,14 @@ export class SpaceList {
     if (activeSpace !== this.lastActiveSpace) {
       this.lastActiveSpace = activeSpace;
       this.collapsedActive.clear();
+      // Explicit tree memory: only open the newly focused Space; never auto-collapse previously open Spaces above!
+      if (activeSpace && !this.manualExpanded.has(activeSpace)) {
+        this.manualExpanded.add(activeSpace);
+        this.save("tree.expandedSpaces", [...this.manualExpanded]);
+      }
+    } else if (activeSpace && this.manualExpanded.size === 0 && !this.collapsedActive.has(activeSpace)) {
+      this.manualExpanded.add(activeSpace);
+      this.save("tree.expandedSpaces", [...this.manualExpanded]);
     }
 
     const agentList = agents().map((agent) => {
@@ -2581,7 +2608,7 @@ export class SpaceList {
     }
     pendingItems.sort((a, b) => b.sortKey - a.sortKey);
     workingItems.sort((a, b) => b.sortKey - a.sortKey);
-    pinnedItems.sort((a, b) => b.sortKey - a.sortKey);
+    // Keep pinnedItems in stable Space/Tab/Pane order so clicking a `done` pinned card never re-sorts & jumps!
     recentCandidates.sort((a, b) => b.sortKey - a.sortKey);
     const recentItems = recentCandidates.slice(0, RECENT_CAP);
     this.lastSummarySnap = { pendingItems, workingItems, pinnedItems, recentItems };
@@ -2641,23 +2668,24 @@ export class SpaceList {
       .id(item.id)
       .relative()
       .w_full()
-      .pl(isBlocked ? (isHero ? 13 : 14) : (isHero ? 11 : 12))
-      .pr(isHero ? 11 : 12)
+      // Constant-height box model: identical my(2) + border_1() + padding in BOTH focused and resting states -> 0px shift!
+      .my(2)
+      .pl(isBlocked ? 13 : 11)
+      .pr(11)
       .py(hasSummary ? 9.5 : 8.5)
       .gap(hasSummary ? 3.5 : 2.5)
+      .rounded(isHero ? 12 : 11)
+      .border_1()
       .flex_none()
       .cursor_pointer()
       .tooltip([item.title, summaryText, locText, item.blockKind].filter(Boolean).join(" · "))
-      // Only the focused item lifts into a sculpted elevated card; resting items stay clean & borderless
+      // Only the focused item paints an elevated surface & border; resting items keep a transparent 1px border
       .when(isHero, (el) => el
-        .my(3)
-        .rounded(12)
-        .border_1()
         .bg(dark ? t.raised : t.background)
         .border_color(dark ? fgBase + "18" : t.border)
         .shadow_xs())
       .when(!isHero, (el) => el
-        .rounded(11)
+        .border_color("#00000000")
         .hover((s) => s.bg(t.hover)))
       .on_hover((over, cx) => {
         if (over) this.hoveredInboxCard = item.id;
@@ -2666,6 +2694,7 @@ export class SpaceList {
       })
       .on_click((_e, cx) => {
         cx.stop_propagation();
+        this.markUserClick();
         // Focus the Pane while staying inside Pending/Working/Recent for smooth Inbox Zero & review flow
         run("pane.focus", { pane: item.pane.pane });
       })
@@ -3250,6 +3279,7 @@ export class SpaceList {
               .on_click((_e, cx) => {
                 if (this.pressed !== null || killing) return;
                 cx.stop_propagation();
+                this.markUserClick();
                 if (item.listedPane) run("pane.focus", { pane: item.listedPane.pane });
                 else run("terminal.peek", { terminal: item.terminal.address });
               })
@@ -3416,6 +3446,7 @@ export class SpaceList {
             .on_click((_e, cx) => {
               if (this.pressed !== null) return;
               cx.stop_propagation();
+              this.markUserClick();
               if (!space.active) run("space.select", { id: space.id });
               run("tab.select", { id: tab.id });
             })
@@ -3477,6 +3508,7 @@ export class SpaceList {
             .on_click((_e, cx) => {
               if (this.pressed !== null) return;
               cx.stop_propagation();
+              this.markUserClick();
               if (!space.active) run("space.select", { id: space.id });
               run("tab.select", { id: tab.id });
             })
@@ -3666,6 +3698,7 @@ export class SpaceList {
           .on_click((_e, cx) => {
             if (this.pressed !== null) return;
             cx.stop_propagation();
+            this.markUserClick();
             if (hasSubs) {
               if (pFocused) {
                 this.toggleSubs(p.terminal, subs, filtering, cx);
@@ -3876,6 +3909,7 @@ export class SpaceList {
           const index = spaces().findIndex((s) => s.id === w.id);
           if (index !== -1) run("space.move", { id: from, index: index + 1 });
         } else if (from === w.id && !wasDragging) {
+          this.markUserClick();
           if (!hasTabs) {
             run("space.select", { id: w.id });
           } else if (open) {
@@ -3887,6 +3921,8 @@ export class SpaceList {
           } else {
             this.collapsedActive.delete(w.id);
             this.filterCollapsed.delete(`space:${w.id}`);
+            this.manualExpanded.add(w.id);
+            this.save("tree.expandedSpaces", [...this.manualExpanded]);
             run("space.select", { id: w.id });
           }
         }
@@ -4155,7 +4191,7 @@ export class SpaceList {
         .id(`machine-${m ?? "local"}`)
         .h(collapsed ? 30 : 46)
         .flex_none()
-        .px(collapsed ? 0 : (isFoldedFocusCard ? 9 : 8))
+        .when(!collapsed, (el) => el.my(1).px(8).border_1())
         .gap(9)
         .items_center()
         .rounded(isFoldedFocusCard ? 11 : 9)
@@ -4163,14 +4199,14 @@ export class SpaceList {
         .tooltip(tip)
         .when(collapsed, (el) => el.mt(3).w(RAIL_CELL).justify_center().rounded(8))
         .when(collapsed && hasActive && folded, (el) => el.bg(t.selected))
-        .when(isDragged, (el) => el.opacity(0.45).border_1().border_color(t.accent.slice(0, 7) + "66"))
+        .when(isDragged, (el) => el.opacity(0.45).border_color(t.accent.slice(0, 7) + "66"))
         .when(!isDragged && isFoldedFocusCard, (el) => el
-          .my(1)
           .bg(dark ? t.raised : t.background)
-          .border_1()
           .border_color(dark ? fgBase + "18" : t.border)
           .shadow_xs())
-        .when(!isDragged && !isFoldedFocusCard, (el) => el.hover((s) => s.bg(t.hover)))
+        .when(!isDragged && !isFoldedFocusCard, (el) => el
+          .when(!collapsed, (b) => b.border_color("#00000000"))
+          .hover((s) => s.bg(t.hover)))
         .on_hover((over, cx) => {
           if (over) this.hoveredMachine = mKey;
           else if (this.hoveredMachine === mKey) this.hoveredMachine = null;

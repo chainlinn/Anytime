@@ -35,7 +35,8 @@ git status && git diff
 
 - **Ideal Spaces Focus-Context Tree (`mods/anytime/`)**
   - Compressed 3-layer tree (`Machine → Space → Tab / Split-Group`) with interactive clickable vertical guide rails and 4-tier focus trail illumination.
-  - Whole-row click expand/collapse across L0/L1/L2 with unified right-side `count ⌄ / ▸` and hover `+` triggers.
+  - **Zero-Shift Spatial Stability**: explicit file-tree expand/collapse (clicking a lower Space never auto-collapses open Spaces above; top `layers` button offers 1-click "Keep current only / Expand all"), constant-height box models across all views (`0px` height jump on focus change), mouse-click auto-scroll suppression, and stable click-safe ordering in `已钉选` & `近期完成`.
+  - **Built-In In-App Notification Takeover (`"toast": "anytime"`)**: intercepts Herdr's duplicate Agent `done`/`blocked` popups right at the layout level (configurable in Settings → Look → **In-app toasts**: `Errors only` default / `Off` / `All`) so Central Dispatch & Chat remain your single calm notification surface.
   - Flat L2 peer split-group layout with a `2px` vertical split bracket and optional named-tab eyebrow.
   - **Playing-Card L3 Sub Deck**: default-folded background & derived sub-terminals fanning out into `34×28` quick-access tiles (`↗`), hover `×` kill (preserving terminal buffer for parent `hc read`), right-click context menu, and L2 `+` spawning background shells (`hc run --bg --no-notify --parent <id>`).
   - **Tab-Level Locate**: O(1) crosshair button to expand `Machine → Space → Settled / Sub`, scroll into view, and pulse the active Tab or split-group.

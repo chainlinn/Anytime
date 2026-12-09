@@ -1,6 +1,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, openOverlay, props, run, shared, spaces, theme, updates, window } from "herdr";
+import { agents, checking, closeOverlay, keys, layout, layoutOptions, openOverlay, props, run, shared, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList, SpacesSettingsMenu, MachineShelfMenu, profiles, renderMachineMenu, renderSubMenu } from "./spaces.js";
@@ -17,6 +17,27 @@ export default class SheetSide extends View {
     if (options?.machineShelf) { this.machineShelf = new MachineShelfMenu(options.overlay, cx); return; }
     if (options?.hidden) { this.tabs = new AnytimeTabs(cx, options.hidden); return; }
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
+    // Layout-level `"toast": "anytime"` takeover: intercept Herdr's built-in in-app popups.
+    // Default ("errors"): silently dismiss all Agent finished/blocked & info toasts immediately
+    // since Central Dispatch & Chat replace them cleanly, while preserving critical error alerts.
+    const isToast = Boolean(
+      options?.overlay
+      && !options.part && !options.menu && !options.machineMenu && !options.subMenu
+      && !options.spacesSettings && !options.machineShelf && !options.hidden
+      && ("title" in options || "body" in options || "level" in options),
+    );
+    if (isToast) {
+      this.toast = options;
+      const toastMode = layoutOptions()?.in_app_toasts ?? "errors";
+      const isAgentPopup = options.action?.name === "agent.focus" || options.action?.name === "pane.focus";
+      this.suppressToast = toastMode === "off"
+        || (toastMode === "errors" && (options.level !== "error" || isAgentPopup));
+      if (this.suppressToast && !checking() && options.overlay) {
+        closeOverlay(options.overlay);
+        cx.timer.after(0, () => closeOverlay(options.overlay));
+      }
+      return;
+    }
     this.part = options?.part ?? "spaces";
     this.mounted = false;
     this.lastNarrow = null;
@@ -169,18 +190,18 @@ export default class SheetSide extends View {
         .px(8)
         .gap(4)
         .rounded(6.5)
+        .border_1()
         .flex_none()
         .items_center()
         .cursor_pointer()
         .text_size(11.5)
         .when(on, (el) => el
           .bg(dark ? t.raised : t.background)
-          .border_1()
           .border_color(dark ? fgBase + "1E" : t.border)
           .shadow_xs()
           .text_color(t.foreground)
           .font_medium())
-        .when(!on, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.muted)))
+        .when(!on, (el) => el.border_color("#00000000").text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.muted)))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => this.spaces.setFilterMode(id, cx))
         .when(Boolean(dotColor), (el) => el.child(div().size(5.5).rounded_full().bg(dotColor)))
@@ -215,9 +236,11 @@ export default class SheetSide extends View {
       this.narrow = narrow;
       const forceLocate = this.spaces.pendingLocateScroll;
       this.spaces.pendingLocateScroll = false;
-      if (forceLocate || this.spaces.filterMode === "all") this.revealSpace();
+      const userClicked = Date.now() < this.spaces.suppressRevealUntil;
+      if (forceLocate || (this.spaces.filterMode === "all" && !userClicked)) this.revealSpace();
     }
 
+    const hasOtherSpaces = !narrow && this.spaces.filterMode === "all" && this.spaces.hasOtherSpacesOpen(allSpaces);
     const actions = h_flex().flex_none().gap(2).items_center()
       .when(!narrow, (el) => el.child(
         h_flex().id("sheet-locate-active").size(24).flex_none().items_center().justify_center().rounded(6)
@@ -233,9 +256,9 @@ export default class SheetSide extends View {
           t,
           "sheet-tree-expand-all",
           "layers",
-          this.spaces.expandAll ? "Focus mode (auto-fold inactive spaces)" : "Expand all spaces",
+          hasOtherSpaces ? "仅保留当前，折叠其余工作区" : "展开全部工作区",
           (_e, cx) => this.spaces.toggleExpandAll(cx),
-        ).when(this.spaces.expandAll, (b) => b.bg(t.hover).text_color(t.foreground)),
+        ).when(hasOtherSpaces, (b) => b.bg(t.hover).text_color(t.foreground)),
       ))
       .when(!narrow, (el) => el.child(
         h_flex().id("sheet-spaces-settings").size(24).flex_none().items_center().justify_center().rounded(6)
@@ -298,8 +321,44 @@ export default class SheetSide extends View {
           .on_click(toggleSidebar).child("»"))));
   }
 
+  renderToast(t) {
+    if (this.suppressToast) return div().size(0);
+    const p = this.toast ?? {};
+    const dot = { error: "blocked", warning: "working", success: "done", info: "accent" }[p.level] ?? "accent";
+    const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run hc machine login \1$/.exec(p.body ?? "");
+    const command = login ? `hc machine login ${login[1]}` : null;
+    const text = (value) => p.fitHeight
+      ? div().child(value)
+      : div().truncate().child(typeof value === "string" ? value.split("\n", 1)[0] : value);
+    return h_flex()
+      .id("anytime-toast")
+      .when(p.fitHeight, (el) => el.w_full().min_h(64).flex_none().py(10))
+      .when(!p.fitHeight, (el) => el.size_full())
+      .px(16)
+      .gap(11)
+      .items_center()
+      .bg(t.popover)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click(() => {
+        if (p.action?.name) run(p.action.name, p.action.args ?? {});
+        if (p.overlay) closeOverlay(p.overlay);
+      })
+      .child(p.icon ? image(p.icon).w(16).h(16).flex_none() : div().size(7).rounded_full().flex_none().bg(t[dot] ?? t.accent))
+      .child(v_flex().flex_1().overflow_hidden().gap(2)
+        .child(text(login ? `${login[1]} needs a login: run` : p.title ?? "").font_semibold().text_size(12.5).text_color(t.foreground))
+        .when(!login && Boolean(p.body), (el) => el.child(text(p.body).text_size(11.5).text_color(t.muted)))
+        .when(Boolean(login), (el) => el.child(h_flex().gap(8).items_center()
+          .child(div().flex_1().min_w(0).truncate().tooltip(command).text_size(11.5).text_color(t.muted).child(command))
+          .child(div().id("anytime-toast-copy").flex_none().px(6).py(2.5).rounded(4).bg(t.raised)
+            .text_size(11).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(command); this.toastCopied = true; cx.notify(); })
+            .child(this.toastCopied ? "Copied" : "Copy")))));
+  }
+
   render(cx) {
     const t = theme();
+    if (this.toast) return this.renderToast(t);
     if (this.machineMenuData) return renderMachineMenu(t, this.machineMenuData, props().overlay);
     if (this.subMenuData) return renderSubMenu(t, this.subMenuData, props().overlay);
     if (this.spacesSettings) return this.spacesSettings.render(t);

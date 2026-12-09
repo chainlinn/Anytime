@@ -206,8 +206,29 @@
           "label": "Folded"
         }
       ]
+    },
+    "in_app_toasts": {
+      "kind": "choice",
+      "label": "In-app toasts",
+      "description": "Anytime replaces Herdr's agent popups with Central Dispatch & Chat.",
+      "default": "errors",
+      "choices": [
+        {
+          "value": "errors",
+          "label": "Errors only"
+        },
+        {
+          "value": "off",
+          "label": "Off"
+        },
+        {
+          "value": "all",
+          "label": "All"
+        }
+      ]
     }
   },
+  "toast": "anytime",
   "preview": "mods/anytime/preview.svg",
   "titlebar": "none",
   "traffic_lights": [
