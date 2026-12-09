@@ -91,6 +91,8 @@ export class AnytimeTabs {
         for (;;) {
           const cmd = await nextCommand();
           if (cmd === "back") this.goBack(cx);
+          else if (cmd === "settings") openOverlay({ mod: MOD, kind: "popup", frame: "none", width: 492, height: 340, props: { spacesSettings: true } });
+          else if (cmd === "settings.models") openOverlay({ mod: MOD, kind: "popup", frame: "none", width: 492, height: 340, props: { spacesSettings: true, openModelSubmenu: true } });
           else if (cmd === "scope.local") setRelayScope(null);
           else if (typeof cmd === "string" && cmd.startsWith("scope.")) setRelayScope(cmd.slice(6) || null);
         }

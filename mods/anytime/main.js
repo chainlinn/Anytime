@@ -14,7 +14,7 @@ export default class SheetSide extends View {
     const options = props();
     if (options?.machineMenu) { this.machineMenuData = options.machineMenu; return; }
     if (options?.subMenu) { this.subMenuData = options.subMenu; return; }
-    if (options?.spacesSettings) { this.spacesSettings = new SpacesSettingsMenu(options.overlay, cx); return; }
+    if (options?.spacesSettings) { this.spacesSettings = new SpacesSettingsMenu(options.overlay, cx, Boolean(options.openModelSubmenu)); return; }
     if (options?.machineShelf) { this.machineShelf = new MachineShelfMenu(options.overlay, cx); return; }
     if (options?.backStack) { this.tabs = new AnytimeTabs(cx, null, true); return; }
     if (options?.hidden) { this.tabs = new AnytimeTabs(cx, options.hidden); return; }
@@ -291,9 +291,9 @@ export default class SheetSide extends View {
       .when(!narrow, (el) => el.child(
         h_flex().id("sheet-spaces-settings").size(24).flex_none().items_center().justify_center().rounded(6)
           .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
-          .tooltip("Spaces & summary settings")
+          .tooltip("设置")
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(() => openOverlay({ mod: "anytime", kind: "popup", width: 256, height: 264, props: { spacesSettings: true } }))
+          .on_click(() => openOverlay({ mod: "anytime", kind: "popup", frame: "none", width: 492, height: 340, props: { spacesSettings: true } }))
           .child(svg("mods/anytime/icons/sliders.svg").size(13.5).flex_none()),
       ))
       .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new")));

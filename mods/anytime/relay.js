@@ -14,6 +14,7 @@ const MOD = "anytime";
 const SPLIT_MARK = "__ANYTIME_SPLIT__";
 const NO_HC_MARK = "__ANYTIME_NO_HC__";
 const ROUTES_LS_KEY = "anytime.relay.routes.v1";
+const AUTO_DISCOVER_LS_KEY = "anytime.relay.autoDiscover.v1";
 
 const HC_NAME_RE = /^[a-z0-9][a-z0-9_.-]{0,31}$/;
 const TERM_ID_RE = /^t[0-9a-z]+$/;
@@ -31,6 +32,27 @@ export function setRelayScope(scope) {
   const next = typeof scope === "string" && scope.length > 0 ? scope : null;
   if (relayScope() === next) return;
   setShared("relay.scope", next);
+}
+
+export function relayAutoDiscover() {
+  const s = shared("relay.autoDiscover");
+  if (typeof s === "boolean") return s;
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(AUTO_DISCOVER_LS_KEY) : null;
+    if (raw === "false") return false;
+  } catch {}
+  return true;
+}
+
+export function setRelayAutoDiscover(enabled, persist = true) {
+  const next = Boolean(enabled);
+  setShared("relay.autoDiscover", next);
+  if (persist) {
+    try {
+      if (typeof localStorage !== "undefined") localStorage.setItem(AUTO_DISCOVER_LS_KEY, String(next));
+    } catch {}
+  }
+  if (next) setShared("relay.rescan", Date.now());
 }
 
 function readStoredRoutes() {

@@ -27,6 +27,7 @@ import {
   readAllLocalMachines,
   readLocalCoreId,
   registerRelayMachine,
+  relayAutoDiscover,
   relayDiscoveryState,
   relayRoutes,
   relayScope,
@@ -34,6 +35,7 @@ import {
   safeReconnectRelayMachine,
   saveRelayRoutes,
   setParentDiscoveryState,
+  setRelayAutoDiscover,
   setRelayIdDismissed,
   setRelayScope,
 } from "./relay.js";
@@ -346,6 +348,35 @@ export function setMachineArchived(name, archived) {
   updateProfile(foldKey(name), archived ? { archived: true, pinned: null } : { archived: null });
 }
 
+function collectRemoteOfflineItems(allMachines) {
+  const registeredIds = new Set((allMachines ?? []).map((m) => m?.id).filter(Boolean));
+  const parentNames = new Set((allMachines ?? []).map((m) => m?.name).filter(Boolean));
+  const discAll = relayDiscoveryState();
+  const seenIds = new Set();
+  const out = [];
+  for (const [parentName, state] of Object.entries(discAll)) {
+    if (!parentNames.has(parentName)) continue;
+    for (const it of state?.items ?? []) {
+      if (!it || it.eligibility !== "offline_remote") continue;
+      if (it.localName || (it.id && registeredIds.has(it.id))) continue;
+      const dedupeKey = it.id || `${parentName}:${it.remoteName}`;
+      if (seenIds.has(dedupeKey)) continue;
+      seenIds.add(dedupeKey);
+      out.push({ parentName, item: it });
+    }
+  }
+  return out;
+}
+
+function viaTagEl(parentName, t, monoFont, size = 10.5) {
+  return h_flex()
+    .flex_none()
+    .items_center()
+    .gap(3)
+    .child(svg(I("corner-down-right")).size(size + 0.5).flex_none().text_color(t.dim))
+    .child(div().font_family(monoFont).text_size(size).text_color(t.muted).child(parentName));
+}
+
 export function renderMachineMenu(t, info, overlayId) {
   const m = info.name;
   const key = foldKey(m);
@@ -378,7 +409,13 @@ export function renderMachineMenu(t, info, overlayId) {
   return v_flex().w_full().p(6).bg(t.popover).text_size(12.5).gap(2)
     .child(v_flex().px(8).pt(4).pb(6).gap(1)
       .child(div().font_semibold().text_color(t.foreground).truncate().child(title))
-      .when(Boolean(subtitle), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(subtitle))))
+      .when(Boolean(route), (el) => el.child(h_flex().min_w(0).items_center().gap(3)
+        .child(svg(I("corner-down-right")).size(11).flex_none().text_color(t.dim))
+        .child(div().flex_none().text_size(11).text_color(t.muted).child(route.parentName))
+        .when(Boolean(endpoint), (e) => e
+          .child(div().flex_none().text_size(11).text_color(t.dim).opacity(0.6).child("·"))
+          .child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(endpoint)))))
+      .when(!route && Boolean(subtitle), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(subtitle))))
     .child(div().h(1).mx(4).my(2).bg(t.border))
     .child(div().px(8).pt(4).pb(3).text_size(10.5).font_medium().text_color(t.dim).child("Icon"))
     .child(h_flex().px(6).pb(4).gap(4).flex_wrap().children(kinds.map((k) => {
@@ -546,11 +583,53 @@ export function activeSummaryModel() {
   return typeof saved === "string" && saved.trim() ? saved.trim() : SUMMARY_MODEL_DEFAULT;
 }
 
+function shortModelLabel(id) {
+  if (!id || typeof id !== "string") return "";
+  const idx = id.indexOf("/");
+  return idx >= 0 && idx < id.length - 1 ? id.slice(idx + 1) : id;
+}
+
+function modelProviderTag(id) {
+  if (!id || typeof id !== "string") return "";
+  const idx = id.indexOf("/");
+  if (idx <= 0) return "";
+  const prefix = id.slice(0, idx).toLowerCase();
+  if (prefix === "llama-cpp" || prefix === "ollama" || prefix === "lmstudio") return "local";
+  return prefix;
+}
+
+function formatAgoShort(ts) {
+  if (!ts || ts <= 0) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 60) return "刚刚";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m 前`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h 前`;
+  return `${Math.floor(hr / 24)}d 前`;
+}
+
+function liveSummaryCount() {
+  const s = shared("spaces.summaryCount");
+  if (typeof s === "number") return s;
+  try {
+    const saved = JSON.parse(localStorage.getItem("card.summaries.v1") ?? "{}");
+    if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+      return Object.values(saved).filter((v) => v && typeof v.text === "string" && v.text.trim()).length;
+    }
+  } catch {}
+  return 0;
+}
+
 export class SpacesSettingsMenu {
-  constructor(overlayId, cx) {
+  constructor(overlayId, cx, initialOpen = false) {
     this.overlayId = overlayId;
+    this.modelOpen = Boolean(initialOpen);
     this.models = [{ id: SUMMARY_MODEL_DEFAULT, name: "DeepSeek V4.1 Flash", provider: "magpie", reasoning: true }];
     this.loadError = null;
+    this.scroll = ScrollHandle.new();
+    this.focus = cx.focus_handle();
+    this.focus.focus();
     if (checking()) return;
     cx.spawn(async (cx) => {
       try {
@@ -573,7 +652,7 @@ export class SpacesSettingsMenu {
         }
         if (list.length) this.models = list;
       } catch {
-        this.loadError = "Failed to read ~/.pi/agent/models.json";
+        this.loadError = "无法读取 ~/.pi/agent/models.json";
       }
       cx.notify();
     });
@@ -581,73 +660,218 @@ export class SpacesSettingsMenu {
 
   render(t) {
     const current = activeSummaryModel();
+    const autoDiscover = relayAutoDiscover();
+    const dark = luminance(t?.popover) < 0.2;
+    const monoFont = settings()?.font_family ?? "JetBrains Mono";
+    const fgBase = typeof t?.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
 
-    const item = (id, glyphEl, label, rightEl, action, active = false) => h_flex()
+    // Live scan recency across direct jump hosts
+    const discAll = relayDiscoveryState();
+    const discList = Object.values(discAll);
+    const isScanning = discList.some((d) => d?.status === "loading");
+    const lastScanAt = discList.reduce((max, d) => Math.max(max, Number(d?.at ?? 0)), 0);
+    const scanMeta = isScanning ? "扫描中…" : formatAgoShort(lastScanAt);
+
+    // Live cached summary count
+    const summaryCount = liveSummaryCount();
+    const summaryMeta = summaryCount > 0 ? `${summaryCount} 条` : "";
+
+    const cardFrame = (el) => el
+      .p(5)
+      .rounded(11)
+      .bg(t.popover)
+      .border_1()
+      .border_color(dark ? fgBase + "12" : t.border)
+      .shadow_lg()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => cx.stop_propagation());
+
+    const divider = () => div().h(1).mx(7).my(3.5).flex_none().bg(t.border).opacity(0.6);
+
+    const closeSubmenu = (cx) => {
+      if (!this.modelOpen) return;
+      this.modelOpen = false;
+      cx.notify();
+    };
+
+    const menuRow = (id, iconPath, label, rightEl, { active = false, onHover = null, onClick = null } = {}) => h_flex()
       .id(id)
-      .h(29)
+      .h(33)
       .px(8)
-      .gap(8)
-      .rounded(7)
+      .gap(8.5)
+      .rounded(7.5)
+      .border_1()
+      .flex_none()
       .items_center()
       .cursor_pointer()
-      .when(active, (el) => el.bg(t.selected))
-      .when(!active, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(action)
-      .child(h_flex().w(14).flex_none().items_center().justify_center().child(glyphEl))
-      .child(div().flex_1().min_w(0).truncate()
-        .when(active, (d) => d.font_medium())
-        .text_color(active ? t.foreground : t.muted)
-        .child(label))
+      .when(active, (el) => el
+        .bg(dark ? t.raised : t.selected)
+        .border_color(dark ? fgBase + "12" : t.border))
+      .when(!active, (el) => el
+        .border_color("#00000000")
+        .hover((s) => s.bg(t.hover)))
+      .when(Boolean(onHover), (el) => el.on_hover(onHover))
+      .when(Boolean(onClick), (el) => el.on_click(onClick))
+      .child(svg(iconPath).size(13.5).flex_none().text_color(active ? t.foreground : t.muted))
+      .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(label))
       .when(Boolean(rightEl), (el) => el.child(rightEl));
 
-    return v_flex()
-      .w_full()
-      .p(6)
-      .bg(t.popover)
-      .text_size(12.5)
-      .gap(2)
-      .child(v_flex().px(8).pt(4).pb(5).gap(1)
-        .child(div().font_semibold().text_color(t.foreground).child("Spaces Settings"))
-        .child(div().text_size(10.5).text_color(t.dim).child("中央调度 · 摘要与显示")))
-      .child(div().h(1).mx(4).my(2).bg(t.border))
-      .child(h_flex().px(8).pt(3).pb(2).items_center().justify_between()
-        .child(div().text_size(10.5).font_medium().text_color(t.dim).child("摘要模型"))
-        .child(div().text_size(10).text_color(t.dim).opacity(0.75).child("models.json")))
-      .children(this.models.map((m) => {
-        const on = m.id === current;
-        const shortTag = m.id.startsWith("llama-cpp/") ? "local" : m.id.includes("flash") ? "fast" : "";
-        return item(
-          `ss-model-${m.id}`,
-          on ? div().text_size(11.5).font_bold().text_color(t.accent).child("✓") : div(),
-          m.id,
-          shortTag
-            ? div().flex_none().px(4).h(15).rounded(3.5).bg(t.foreground + "0D")
-              .flex().items_center().text_size(9.5).text_color(t.dim).child(shortTag)
-            : null,
-          () => {
-            if (m.id !== current) {
-              setShared("spaces.summaryModel", m.id);
-              setShared("spaces.summaryRefresh", Date.now());
-            }
+    const toggleSwitch = (on) => h_flex()
+      .w(28)
+      .h(16)
+      .p(2)
+      .flex_none()
+      .rounded_full()
+      .items_center()
+      .when(on, (el) => el.justify_end().bg(t.accent))
+      .when(!on, (el) => el.justify_start().bg(fgBase + "22"))
+      .child(div().size(12).rounded_full().bg("#ffffff"));
+
+    const mainCard = cardFrame(v_flex().w(244).flex_none().gap(1))
+      // Group 1: Remote host topology discovery
+      .child(menuRow(
+        "ss-auto-discover",
+        I("relay"),
+        "自动发现主机",
+        toggleSwitch(autoDiscover),
+        {
+          onHover: (over, cx) => { if (over) closeSubmenu(cx); },
+          onClick: (_e, cx) => {
+            cx.stop_propagation();
+            setRelayAutoDiscover(!autoDiscover);
+            cx.notify();
+          },
+        },
+      ))
+      .child(menuRow(
+        "ss-rescan-relay",
+        I("scan"),
+        "扫描远端主机",
+        scanMeta
+          ? div().flex_none().font_family(monoFont).text_size(11)
+            .text_color(isScanning ? t.accent : t.dim)
+            .child(scanMeta)
+          : null,
+        {
+          onHover: (over, cx) => { if (over) closeSubmenu(cx); },
+          onClick: (_e, cx) => {
+            cx.stop_propagation();
+            setShared("relay.rescan", Date.now());
             closeOverlay(this.overlayId);
           },
-          on,
-        );
-      }))
-      .when(Boolean(this.loadError), (el) => el.child(
-        div().px(8).py(2).text_size(10.5).text_color(t.blocked).child(this.loadError),
+        },
       ))
-      .child(div().h(1).mx(4).my(2).bg(t.border))
-      .child(item(
+      .child(divider())
+      // Group 2: AI Summary
+      .child(menuRow(
+        "ss-nav-model",
+        I("sparkle"),
+        "摘要模型",
+        h_flex().flex_none().items_center().gap(3.5)
+          .child(div().max_w(108).truncate().font_family(monoFont).text_size(11.5).text_color(t.dim).child(shortModelLabel(current)))
+          .child(svg(C("chevron-right")).size(11).flex_none().text_color(this.modelOpen ? t.muted : t.dim)),
+        {
+          active: this.modelOpen,
+          onHover: (over, cx) => {
+            if (over && !this.modelOpen) {
+              this.modelOpen = true;
+              cx.notify();
+            }
+          },
+          onClick: (_e, cx) => {
+            cx.stop_propagation();
+            this.modelOpen = !this.modelOpen;
+            cx.notify();
+          },
+        },
+      ))
+      .child(menuRow(
         "ss-refresh-summaries",
-        svg(I("sliders")).size(12.5).text_color(t.muted),
-        "立即刷新全部摘要",
-        null,
-        () => {
-          setShared("spaces.summaryRefresh", Date.now());
-          closeOverlay(this.overlayId);
+        I("refresh"),
+        "刷新摘要",
+        summaryMeta
+          ? div().flex_none().font_family(monoFont).text_size(11).text_color(t.dim).child(summaryMeta)
+          : null,
+        {
+          onHover: (over, cx) => { if (over) closeSubmenu(cx); },
+          onClick: (_e, cx) => {
+            cx.stop_propagation();
+            setShared("spaces.summaryRefresh", Date.now());
+            closeOverlay(this.overlayId);
+          },
         },
       ));
+
+    // Cascading right-side model submenu (5px transparent hover-safe bridge, crisp flat rows)
+    const modelSubmenu = div()
+      .id("ss-models-bridge")
+      .pl(5)
+      .pt(72)
+      .flex_none()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(cardFrame(v_flex().w(222).flex_none().gap(1))
+        .child(v_flex()
+          .id("ss-models-list")
+          .w_full()
+          .min_h(0)
+          .gap(1)
+          .when(this.models.length > 7, (s) => s.h(224).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll))
+          .children(this.models.map((m) => {
+            const on = m.id === current;
+            const shortName = shortModelLabel(m.id);
+            const provTag = modelProviderTag(m.id);
+            return h_flex()
+              .id(`ss-model-${m.id}`)
+              .h(32)
+              .px(8)
+              .gap(8)
+              .rounded(7)
+              .flex_none()
+              .items_center()
+              .cursor_pointer()
+              .tooltip(m.id)
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                if (m.id !== current) {
+                  setShared("spaces.summaryModel", m.id);
+                  setShared("spaces.summaryRefresh", Date.now());
+                }
+                closeOverlay(this.overlayId);
+              })
+              .child(h_flex().w(14).flex_none().items_center().justify_center()
+                .when(on, (c) => c.child(svg(C("check")).size(12.5).text_color(t.accent))))
+              .child(div().flex_1().min_w(0).truncate().text_size(12.5)
+                .when(on, (d) => d.font_medium())
+                .text_color(on ? t.foreground : t.muted)
+                .child(shortName))
+              .when(Boolean(provTag), (el) => el.child(
+                div().flex_none().font_family(monoFont).text_size(11).text_color(t.dim).child(provTag),
+              ));
+          })))
+        .when(Boolean(this.loadError), (el) => el.child(
+          div().px(8).py(3).text_size(10.5).text_color(t.blocked).child(this.loadError),
+        )));
+
+    return h_flex()
+      .id("spaces-settings-popover")
+      .track_focus(this.focus)
+      .w_full()
+      .p(4)
+      .items_start()
+      .on_mouse_down("left", () => closeOverlay(this.overlayId))
+      .on_key_down((e, cx) => {
+        if (e.key !== "escape") return;
+        cx.stop_propagation();
+        if (this.modelOpen) {
+          this.modelOpen = false;
+          cx.notify();
+        } else {
+          closeOverlay(this.overlayId);
+        }
+      })
+      .child(mainCard)
+      .when(this.modelOpen, (el) => el.child(modelSubmenu));
   }
 }
 
@@ -751,7 +975,36 @@ export class MachineShelfMenu {
       const needsAttn = Boolean(rebuilt || login || hasBlocked);
       const kind = DEVICE_KIND_IDS.has(prof.kind) ? prof.kind : inferKind(name, machine, route);
       const tone = prof.tone ?? preferredTone(kind);
-      entries.push({ name, machine, route, parentOffline, mine, isManual, rebuilt, login, hasBlocked, needsAttn, kind, tone });
+      entries.push({ rowKey: name, name, machine, route, parentOffline, mine, isManual, isRemoteOffline: false, rebuilt, login, hasBlocked, needsAttn, kind, tone });
+    }
+    if (this.loaded) {
+      for (const { parentName, item } of collectRemoteOfflineItems(this.machines)) {
+        const parentMachine = byName.get(parentName) ?? null;
+        const parentOffline = Boolean(parentMachine && parentMachine.state !== "connected");
+        const displayName = item.remoteName || item.host || "node";
+        const route = {
+          parentName,
+          displayEndpoint: item.via ? (item.host || "") : (item.target || ""),
+          remoteHost: item.host ?? null,
+          managed: false,
+        };
+        entries.push({
+          rowKey: `remote-${parentName}-${item.id || displayName}`,
+          name: displayName,
+          machine: null,
+          route,
+          parentOffline,
+          mine: [],
+          isManual: false,
+          isRemoteOffline: true,
+          rebuilt: false,
+          login: null,
+          hasBlocked: false,
+          needsAttn: false,
+          kind: "relay",
+          tone: preferredTone("relay"),
+        });
+      }
     }
     entries.sort((a, b) => (b.needsAttn - a.needsAttn)
       || ((a.isManual ? 0 : 1) - (b.isManual ? 0 : 1))
@@ -827,16 +1080,21 @@ export class MachineShelfMenu {
             const canJump = entry.mine.length > 0;
 
             return h_flex()
-              .id(`ms-row-${entry.name}`)
+              .id(`ms-row-${entry.rowKey}`)
               .h(40)
               .px(8)
               .gap(8)
               .rounded(7)
               .flex_none()
               .items_center()
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
-              .tooltip([entry.name, entry.route ? `via ${entry.route.parentName}` : null, endpoint, statusText, canJump ? "点击跳转其工作区" : null].filter(Boolean).join(" · "))
+              .when(canJump, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
+              .tooltip([
+                entry.name,
+                entry.route ? `↳ ${entry.route.parentName}` : null,
+                endpoint,
+                entry.isRemoteOffline ? "远端离线 · 上线后自动接入" : statusText,
+                canJump ? "点击跳转其工作区" : null,
+              ].filter(Boolean).join(" · "))
               .on_click(() => {
                 if (!canJump) return;
                 const target = entry.mine.find((s) => s.active) ?? entry.mine[0];
@@ -857,9 +1115,19 @@ export class MachineShelfMenu {
                   .child(div().flex_none().px(4).h(14).rounded(3).bg(t.foreground + "0D")
                     .flex().items_center().text_size(9.5).text_color(statusColor).child(statusText))
                   .when(entry.mine.length > 0, (s) => s.child(div().flex_none().text_size(10).text_color(t.dim).child(`${entry.mine.length}`))))
-                .child(div().min_w(0).truncate().text_size(10.5)
-                  .text_color(entry.login || entry.rebuilt ? t.blocked : t.dim)
-                  .child(subLine)))
+                .when(!entry.login && !( !connected && entry.route && entry.parentOffline ) && Boolean(entry.route), (el) => el.child(
+                  h_flex().min_w(0).items_center().gap(3)
+                    .child(svg(I("corner-down-right")).size(10.5).flex_none().text_color(t.dim))
+                    .child(div().flex_none().text_size(10.5).text_color(t.muted).child(entry.route.parentName))
+                    .when(Boolean(endpoint), (e) => e
+                      .child(div().flex_none().text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
+                      .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(endpoint))),
+                ))
+                .when(Boolean(entry.login) || (!connected && Boolean(entry.route) && entry.parentOffline) || !entry.route, (el) => el.child(
+                  div().min_w(0).truncate().text_size(10.5)
+                    .text_color(entry.login || entry.rebuilt ? t.blocked : t.dim)
+                    .child(subLine),
+                )))
               .when(entry.rebuilt, (r) => r.child(div()
                 .id(`ms-connect-${entry.name}`)
                 .flex_none().px(7).h(22).rounded(6).flex().items_center().justify_center()
@@ -888,7 +1156,7 @@ export class MachineShelfMenu {
                 .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                 .on_click((_ev, cx) => { cx.stop_propagation(); setMachineArchived(entry.name, false); cx.notify(); })
                 .child("移回")))
-              .when(!entry.rebuilt && !entry.login && !entry.isManual, (r) => r.child(div()
+              .when(!entry.rebuilt && !entry.login && !entry.isManual && !entry.isRemoteOffline, (r) => r.child(div()
                 .id(`ms-pin-${entry.name}`)
                 .flex_none().size(22).rounded(6).flex().items_center().justify_center()
                 .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
@@ -1023,10 +1291,12 @@ export class SpaceList {
     this.connectingRelayIds = new Set();
     this.bridgeFailCooldown = new Map();
     this.lastRelayRefreshToken = Number(shared("relay.refresh") ?? 0);
+    this.lastRelayRescanToken = Number(shared("relay.rescan") ?? 0);
     this.lastSeenScope = relayScope();
-    // Hydrate persisted relay routes from localStorage into shared state on boot
+    // Hydrate persisted relay routes & auto-discover flag from localStorage into shared state on boot
     const bootRoutes = relayRoutes();
     if (!shared("relay.routes") && Object.keys(bootRoutes).length > 0) saveRelayRoutes(bootRoutes, false);
+    if (typeof shared("relay.autoDiscover") !== "boolean") setRelayAutoDiscover(relayAutoDiscover(), false);
 
     try {
       const saved = JSON.parse(localStorage.getItem("recent.completed.v1") ?? "[]");
@@ -1059,6 +1329,10 @@ export class SpaceList {
       const saved = JSON.parse(localStorage.getItem("card.summaries.v1") ?? "{}");
       this.summaries = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
     } catch { this.summaries = {}; }
+    if (!checking() && persist) {
+      const n = Object.values(this.summaries).filter((v) => v && typeof v.text === "string" && v.text.trim()).length;
+      setShared("spaces.summaryCount", n);
+    }
 
     if (checking() || !persist) return;
     this.refreshMachines(cx);
@@ -1123,6 +1397,7 @@ export class SpaceList {
       this.summaries = {};
       this.summaryCooldown.clear();
       this.save("card.summaries.v1", {});
+      setShared("spaces.summaryCount", 0);
       cx.notify();
     }
     const modelId = activeSummaryModel();
@@ -1213,6 +1488,7 @@ export class SpaceList {
           if (!liveSet.has(k) && now - (v?.at ?? 0) > 86400000) delete this.summaries[k];
         }
         this.save("card.summaries.v1", this.summaries);
+        setShared("spaces.summaryCount", Object.values(this.summaries).filter((v) => v && typeof v.text === "string" && v.text.trim()).length);
         cx.notify();
       } catch {
         this.summaryCooldown.set(addr, Date.now() + SUMMARY_ERR_COOLDOWN_MS);
@@ -1896,15 +2172,15 @@ export class SpaceList {
           if (scope) {
             const roots = directScopeRoots(known, spaces());
             if (!roots.includes(scope)) setRelayScope(null);
-            else this.ensureScopeDiscovery(scope, cx);
           }
+          if (relayAutoDiscover()) this.ensureAllDirectDiscovery(cx, false);
         }
       } catch {}
       cx.notify();
     });
   }
 
-  // Called reactively on render & timer so bottom-left Scope Switcher changes take effect immediately
+  // Called reactively on timer so scope switches, disconnects, and manual rescan triggers take effect promptly
   syncScope(cx) {
     if (checking() || !this.persist) return;
     const tok = Number(shared("relay.refresh") ?? 0);
@@ -1912,21 +2188,39 @@ export class SpaceList {
       this.lastRelayRefreshToken = tok;
       this.refreshMachines(cx);
     }
+    const rescanTok = Number(shared("relay.rescan") ?? 0);
+    if (rescanTok !== this.lastRelayRescanToken) {
+      this.lastRelayRescanToken = rescanTok;
+      this.ensureAllDirectDiscovery(cx, true);
+    }
     const scope = relayScope();
     if (scope !== this.lastSeenScope) {
       this.lastSeenScope = scope;
-      if (scope) this.ensureScopeDiscovery(scope, cx);
+      if (scope && relayAutoDiscover()) this.ensureScopeDiscovery(scope, cx, false);
+    }
+  }
+
+  // Default auto-discover across ALL connected direct jump hosts (explicit force rescan still updates inventory)
+  ensureAllDirectDiscovery(cx, force = false) {
+    if (checking() || !this.persist) return;
+    if (!force && !relayAutoDiscover()) return;
+    const directParents = this.machines.filter((m) => (
+      m?.name && !m.temporary && !m.via && m.state === "connected" && !isBridgedMachine(m.name, m, this.machines)
+    ));
+    for (const parent of directParents) {
+      this.ensureScopeDiscovery(parent.name, cx, force);
     }
   }
 
   ensureScopeDiscovery(scope, cx, force = false) {
     if (!scope || checking() || !this.persist) return;
+    if (!force && !relayAutoDiscover()) return;
     const parent = this.machines.find((m) => m.name === scope) ?? null;
     if (!parent || parent.state !== "connected" || parent.via || isBridgedMachine(scope, parent, this.machines)) return;
     if (this.discoveryInFlight.has(scope)) return;
     const prev = relayDiscoveryState()[scope] ?? null;
     if (!force && prev?.status === "ok" && Date.now() - (prev.at ?? 0) < DISCOVERY_TTL_MS) {
-      this.autoBridgeScope(parent, prev.items ?? [], cx, false);
+      if (relayAutoDiscover()) this.autoBridgeScope(parent, prev.items ?? [], cx, false);
       return;
     }
 
@@ -1948,7 +2242,7 @@ export class SpaceList {
         const result = await probeParentDownstream(parent, this.localCoreId, allLocal);
         setParentDiscoveryState(scope, { ...result, at: Date.now() });
         cx.notify();
-        if (result.status === "ok" && result.items.length > 0) {
+        if (result.status === "ok" && result.items.length > 0 && relayAutoDiscover()) {
           this.autoBridgeScope(parent, result.items, cx, force);
         }
       } catch (e) {
@@ -1967,7 +2261,7 @@ export class SpaceList {
 
   autoBridgeScope(parentMachine, items, cx, force = false) {
     const scope = parentMachine?.name;
-    if (!scope || !Array.isArray(items) || !items.length) return;
+    if (!scope || !Array.isArray(items) || !items.length || !relayAutoDiscover()) return;
     if (this.autoBridgeInFlight.has(scope)) return;
     const dismissed = dismissedRelayIds();
     const now = Date.now();
@@ -4360,6 +4654,23 @@ export class SpaceList {
       globalShelvedEntries.push({ m, reason, machine, repair, mine, hasActive, rebuilt, login, mStatus, needsAttn });
       shelvedNames.add(m);
     }
+    if (!filtering && this.machinesLoaded) {
+      for (const { parentName, item } of collectRemoteOfflineItems(this.machines)) {
+        globalShelvedEntries.push({
+          m: item.remoteName || item.host || `${parentName}-node`,
+          reason: "offline",
+          machine: null,
+          repair: null,
+          mine: [],
+          hasActive: false,
+          rebuilt: false,
+          login: null,
+          mStatus: null,
+          needsAttn: false,
+          isRemoteOffline: true,
+        });
+      }
+    }
     globalShelvedEntries.sort((a, b) => (b.needsAttn - a.needsAttn)
       || ((a.reason === "manual" ? 0 : 1) - (b.reason === "manual" ? 0 : 1))
       || a.m.localeCompare(b.m));
@@ -4513,14 +4824,14 @@ export class SpaceList {
 
       const line2 = route && !stateText
         ? h_flex().min_w(0).items_center().gap(3)
-          .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.muted).child(`↳ ${route.parentName}`))
+          .child(viaTagEl(route.parentName, t, monoFont))
           .when(Boolean(endpoint), (e) => e
             .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
             .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim).child(endpoint)))
           .when(Boolean(m && connected && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight, route)))
         : route && stateText
           ? h_flex().min_w(0).items_center().gap(3)
-            .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.muted).child(`↳ ${route.parentName}`))
+            .child(viaTagEl(route.parentName, t, monoFont))
             .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
             .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
               .text_color((rebuilt || login || lingerWarn || parentOffline) ? t.blocked : t.dim)
@@ -4662,7 +4973,10 @@ export class SpaceList {
       const disc = relayDiscoveryState()[activeScope] ?? null;
       const registeredIds = new Set(this.machines.map((k) => k.id).filter(Boolean));
       const dismissed = dismissedRelayIds();
-      const pendingItems = (disc?.items ?? []).filter((it) => it && !it.localName && !registeredIds.has(it.id));
+      const pendingItems = (disc?.items ?? []).filter((it) => it
+        && !it.localName
+        && !registeredIds.has(it.id)
+        && it.eligibility !== "offline_remote");
 
       for (const item of pendingItems) {
         const isConnecting = this.connectingRelayIds.has(item.id);
@@ -4721,7 +5035,7 @@ export class SpaceList {
               .child(div().min_w(0).truncate().text_size(13).font_semibold().text_color(t.muted).child(item.remoteName || item.host || "node"))
               .child(div().size(5.5).rounded_full().flex_none().bg(pip)))
             .child(h_flex().min_w(0).items_center().gap(3)
-              .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.muted).child(`↳ ${activeScope}`))
+              .child(viaTagEl(activeScope, t, monoFont))
               .when(Boolean(endpoint), (e) => e
                 .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
                 .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim).child(endpoint)))
