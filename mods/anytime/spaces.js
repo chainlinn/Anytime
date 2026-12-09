@@ -2611,19 +2611,16 @@ export class SpaceList {
     };
   }
 
-  renderDispatchCard(t, item, colors, dark, out) {
-    const cardBg = dark ? t.foreground + "06" : t.background + "CC";
-    const cardBorder = dark ? t.foreground + "0F" : t.foreground + "14";
-    const cardHoverBg = dark ? t.foreground + "0E" : t.background;
-    const cardHoverBorder = dark ? t.foreground + "1E" : t.foreground + "24";
-
+  renderDispatchCard(t, item, colors, dark, out, { hidePinBadge = false, prevWasFlat = false } = {}) {
+    const fgBase = typeof t?.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
+    const monoFont = settings()?.font_family ?? "JetBrains Mono";
     const isBlocked = item.status === "blocked";
+    const isHero = Boolean(item.isFocused);
     const hovered = this.hoveredInboxCard === item.id;
-    const pic = appIcon(item.program, 13.5, t)
-      ?? svg(C(item.pane.terminal === null ? "file-text" : "terminal")).size(12.5).flex_none().text_color(item.isFocused ? t.foreground : t.muted);
-    const spaceColor = markFill(t, colors[item.space.id]);
+    const pic = appIcon(item.program, 14, t)
+      ?? svg(C(item.pane.terminal === null ? "file-text" : "terminal")).size(13.5).flex_none().text_color(isHero ? t.foreground : t.muted);
     const locParts = [
-      item.space.machine,
+      item.space.machine ?? (window()?.platform === "macos" ? "This Mac" : "local"),
       item.space.name,
       item.inSplit && item.tab.named ? item.tab.name : null,
     ].filter(Boolean);
@@ -2634,23 +2631,33 @@ export class SpaceList {
     const hasSummary = Boolean(summaryText);
     const canPin = Boolean(item.pane.terminal);
 
+    // Subtle hairline strictly between adjacent resting (unboxed) items — zero boxitis!
+    if (!isHero && prevWasFlat) {
+      out.push(div().mx(10).my(1).h(1).flex_none().bg(t.border).opacity(dark ? 0.45 : 0.65));
+    }
+
     const card = v_flex()
       .id(item.id)
       .relative()
       .w_full()
-      .h(hasSummary ? 66 : 46)
-      .mb(5)
-      .pl(isBlocked ? 11 : 9)
-      .pr(8)
-      .gap(hasSummary ? 3 : 2)
-      .justify_center()
-      .rounded(9)
-      .border_1()
+      .pl(isBlocked ? (isHero ? 13 : 14) : (isHero ? 11 : 12))
+      .pr(isHero ? 11 : 12)
+      .py(hasSummary ? 9.5 : 8.5)
+      .gap(hasSummary ? 3.5 : 2.5)
       .flex_none()
       .cursor_pointer()
       .tooltip([item.title, summaryText, locText, item.blockKind].filter(Boolean).join(" · "))
-      .when(item.isFocused, (el) => el.bg(t.selected).border_color(t.accent + "66"))
-      .when(!item.isFocused, (el) => el.bg(cardBg).border_color(cardBorder).hover((s) => s.bg(cardHoverBg).border_color(cardHoverBorder)))
+      // Only the focused item lifts into a sculpted elevated card; resting items stay clean & borderless
+      .when(isHero, (el) => el
+        .my(3)
+        .rounded(12)
+        .border_1()
+        .bg(dark ? t.raised : t.background)
+        .border_color(dark ? fgBase + "18" : t.border)
+        .shadow_xs())
+      .when(!isHero, (el) => el
+        .rounded(11)
+        .hover((s) => s.bg(t.hover)))
       .on_hover((over, cx) => {
         if (over) this.hoveredInboxCard = item.id;
         else if (this.hoveredInboxCard === item.id) this.hoveredInboxCard = null;
@@ -2667,19 +2674,21 @@ export class SpaceList {
         else this.tabMenu(item.tab, item.space);
       })
       .when(isBlocked, (el) => el.child(
-        div().absolute().left(3).top(8).bottom(8).w(2.5).rounded_full().bg(t.blocked),
+        div().absolute().left(3.5).top(11).bottom(11).w(2).rounded_full().bg(t.blocked),
       ))
-      // Line 1: App icon + Title + Hover (Pin + Locate) / Rest (Pinned indicator + Age) + Status
-      .child(h_flex().h(19).gap(6).items_center()
-        .child(div().flex_none().opacity(item.isFocused ? 1 : 0.85).child(pic))
-        .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium()
-          .text_color(t.foreground)
+      // Line 1: Bare icon + Crisp title + Hover (Pin + Locate) / Rest (Mono duration) + Status
+      .child(h_flex().h(20).gap(8).items_center()
+        .child(h_flex().w(16).flex_none().items_center().justify_center()
+          .opacity(isHero ? 1 : 0.78).child(pic))
+        .child(div().flex_1().min_w(0).truncate().text_size(13)
+          .when(isHero, (d) => d.font_semibold().text_color(t.foreground))
+          .when(!isHero, (d) => d.font_medium().text_color(dark ? fgBase + "E0" : t.foreground))
           .child(item.title))
         .when(hovered && canPin, (el) => el.child(
           div().id(`pin-card-${item.pane.pane}`).flex_none().size(18).rounded_full()
             .flex().items_center().justify_center()
             .text_color(item.pinned ? t.accent : t.dim)
-            .hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
             .tooltip(item.pinned ? "取消钉选" : "钉选到近期顶部")
             .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
             .on_click((_ev, cx) => {
@@ -2692,7 +2701,7 @@ export class SpaceList {
         .when(hovered, (el) => el.child(
           div().id(`locate-card-${item.pane.pane}`).flex_none().size(18).rounded_full()
             .flex().items_center().justify_center().text_color(t.dim)
-            .hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
             .tooltip("在树中定位")
             .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
             .on_click((_ev, cx) => {
@@ -2702,35 +2711,33 @@ export class SpaceList {
             })
             .child(svg(I("crosshair")).size(11.5)),
         ))
-        .when(!hovered && item.pinned, (el) => el.child(
-          svg(C("pin")).size(10.5).flex_none().text_color(t.accent).opacity(0.8),
+        .when(!hovered && item.pinned && !hidePinBadge, (el) => el.child(
+          svg(C("pin")).size(10.5).flex_none().text_color(t.accent).opacity(0.75),
         ))
         .when(!hovered && Boolean(metricText), (el) => el.child(
-          div().flex_none().text_size(11)
+          div().flex_none().font_family(monoFont).text_size(11)
             .when(item.longRunning, (d) => d.font_medium())
             .text_color(item.longRunning ? t.working : t.dim)
             .child(metricText),
         ))
         .when(Boolean(item.status), (el) => el.child(mark(t, item.status, true))))
-      // Line 2 (optional): Live 1-line summary of progress / completion / blocker
+      // Line 2 (optional): Clean 1-line summary aligned cleanly under title text
       .when(hasSummary, (el) => el.child(
-        h_flex().h(16).pl(19.5).pr(2).items_center()
-          .child(div().flex_1().min_w(0).truncate().text_size(11.5)
-            .text_color(isBlocked ? t.blocked : t.muted)
-            .child(summaryText)),
+        div().pl(24).pr(2).min_w(0).truncate().text_size(11.5).line_height("16px")
+          .text_color(isBlocked ? t.blocked : t.muted)
+          .child(summaryText),
       ))
-      // Line 3: Space color mark + 1-line location breadcrumb + optional blockKind / inline sub quick-peek
-      .child(h_flex().h(15).pl(19.5).gap(5).items_center()
-        .child(div().flex_none().size(6).rounded(2).bg(spaceColor))
-        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(locText))
+      // Line 3: Pure monospace location breadcrumb aligned under title & summary (zero noisy color squares)
+      .child(h_flex().pl(24).gap(6).items_center()
+        .child(div().flex_1().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim).child(locText))
         .when(Boolean(item.blockKind) && !item.leadSub, (el) => el.child(
-          div().flex_none().px(4).h(14).rounded(3.5).bg(t.blocked + "1A")
-            .flex().items_center().text_size(9.5).text_color(t.blocked)
+          div().flex_none().font_family(monoFont).text_size(10).text_color(t.blocked).opacity(0.9)
             .child(item.blockKind),
         ))
         .when(Boolean(item.leadSub), (el) => el.child(
-          h_flex().id(`card-sub-${item.pane.pane}`).flex_none().h(15).px(4).gap(2.5).rounded(4).items_center().cursor_pointer()
-            .bg(item.leadSub.status === "blocked" ? t.blocked + "1E" : t.foreground + "0A")
+          h_flex().id(`card-sub-${item.pane.pane}`).flex_none().h(16).px(4.5).gap(2.5).rounded(4).items_center().cursor_pointer()
+            .bg(item.leadSub.status === "blocked" ? t.blocked.slice(0, 7) + "1A" : fgBase + "0A")
+            .font_family(monoFont)
             .text_size(9.5)
             .text_color(item.leadSub.status === "blocked" ? t.blocked : t.muted)
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -2741,26 +2748,42 @@ export class SpaceList {
               if (item.leadSub.pane) run("pane.focus", { pane: item.leadSub.pane });
               else run("terminal.peek", { terminal: item.leadSub.address });
             })
-            .child(div().max_w(64).truncate().child(`↳ ${item.leadSub.label}`))
+            .child(div().max_w(68).truncate().child(`↳ ${item.leadSub.label}`))
             .child(svg(I("arrow-up-right")).size(7.5)),
         )));
 
-    if (item.isFocused) this.activeAt = out.length;
+    if (isHero) this.activeAt = out.length;
     out.push(card);
+    return !isHero;
   }
 
-  // Flat 1-level Pane-granularity cards for `待处理` (Pending), `执行中` (Working), and `近期` (Pinned + Recent 5)
+  // Flat 1-level Pane-granularity Linear/Raycast rows for `待处理` (Pending), `执行中` (Working), and `近期` (Pinned + Recent 5)
   inboxRows(t, snap, colors) {
     const dark = luminance(t?.chrome) < 0.2;
     this.activeAt = -1;
+
+    const sectionHeader = (text, count, rightMark = null) => h_flex()
+      .h(22).px(8).mb(2).gap(5).flex_none().items_center().justify_between()
+      .child(h_flex().gap(4).items_center().text_size(11).font_medium().text_color(t.dim)
+        .child(text)
+        .child(div().opacity(0.6).child("·"))
+        .child(div().opacity(0.85).child(String(count))))
+      .when(Boolean(rightMark), (el) => el.child(rightMark));
+
+    const pushList = (items, opts, out) => {
+      let prevWasFlat = false;
+      for (const item of items) {
+        prevWasFlat = this.renderDispatchCard(t, item, colors, dark, out, { ...opts, prevWasFlat });
+      }
+    };
 
     if (this.filterMode === "recent") {
       const { pinnedItems, recentItems } = snap;
       if (!pinnedItems.length && !recentItems.length) {
         return [
-          v_flex().px(12).py(22).gap(6).items_center().justify_center()
+          v_flex().px(12).py(24).gap(6).items_center().justify_center()
             .child(div().text_size(12).text_color(t.dim).child("暂无钉选或近期完成的窗口"))
-            .child(div().text_size(10.5).text_color(t.dim).opacity(0.8).child("点击卡片或树节点上的钉选图标可常驻顶部"))
+            .child(div().text_size(10.5).text_color(t.dim).opacity(0.8).child("悬停任意项点钉选图标即可常驻顶部"))
             .child(div().id("sheet-filter-reset").mt(4).px(9).py(4).rounded(6).cursor_pointer()
               .bg(t.hover).text_size(11).text_color(t.muted).hover((s) => s.bg(t.selected).text_color(t.foreground))
               .on_click((_e, cx) => this.setFilterMode("all", cx))
@@ -2768,22 +2791,16 @@ export class SpaceList {
         ];
       }
       const out = [];
-      const sectionLabel = (text, count) => h_flex()
-        .h(18).px(4).mb(3).gap(5).flex_none().items_center()
-        .text_size(10.5).font_medium().text_color(t.dim)
-        .child(text)
-        .child(div().opacity(0.75).child(String(count)));
-
       if (pinnedItems.length > 0) {
-        out.push(sectionLabel("已钉选", pinnedItems.length));
-        for (const item of pinnedItems) this.renderDispatchCard(t, item, colors, dark, out);
+        out.push(sectionHeader("已钉选", pinnedItems.length, svg(C("pin")).size(10.5).text_color(t.accent).opacity(0.75)));
+        pushList(pinnedItems, { hidePinBadge: true }, out);
       }
       if (pinnedItems.length > 0 && recentItems.length > 0) {
-        out.push(div().h(1).mx(4).mt(2).mb(6).flex_none().bg(t.border));
+        out.push(div().h(1).mx(8).mt(5).mb(7).flex_none().bg(t.border));
       }
       if (recentItems.length > 0) {
-        out.push(sectionLabel("近期完成", recentItems.length));
-        for (const item of recentItems) this.renderDispatchCard(t, item, colors, dark, out);
+        out.push(sectionHeader("近期完成", recentItems.length));
+        pushList(recentItems, {}, out);
       }
       return out;
     }
@@ -2793,7 +2810,7 @@ export class SpaceList {
     if (!items.length) {
       const msg = isPending ? "全部已处理 ✓" : "当前没有执行中的任务";
       return [
-        v_flex().px(10).py(22).gap(8).items_center().justify_center()
+        v_flex().px(10).py(24).gap(8).items_center().justify_center()
           .child(div().text_size(12).text_color(t.dim).child(msg))
           .child(div().id("sheet-filter-reset").px(9).py(4).rounded(6).cursor_pointer()
             .bg(t.hover).text_size(11).text_color(t.muted).hover((s) => s.bg(t.selected).text_color(t.foreground))
@@ -2803,7 +2820,15 @@ export class SpaceList {
     }
 
     const out = [];
-    for (const item of items) this.renderDispatchCard(t, item, colors, dark, out);
+    const dotTone = isPending
+      ? (snap.counts.pendingBlocked > 0 ? t.blocked : t.done)
+      : t.working;
+    out.push(sectionHeader(
+      isPending ? "待处理" : "执行中",
+      items.length,
+      div().size(5.5).rounded_full().bg(dotTone),
+    ));
+    pushList(items, {}, out);
     return out;
   }
 
