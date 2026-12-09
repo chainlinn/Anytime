@@ -15,10 +15,16 @@ import urllib.request
 DEFAULT_MODELS = ["cpa/deepseek-flash", "cpa/gpt-6.2-sol"]
 MODELS_PATH = os.path.expanduser("~/.pi/agent/models.json")
 
-SYSTEM_PROMPT = (
+SYSTEM_PROMPT_CARD = (
     "你是终端状态摘要器。根据最近一段终端屏幕内容，输出一行极简中文状态短语（严格控制在10-17字左右，极度精炼）。"
     "要求：直接陈述正在做什么、最新进展/进度百分比、刚刚完成了什么、或卡在什么确认/报错；"
     "突出关键对象与数字；不要任何前缀、不要引号、不要句号、不要换行、不要寒暄。"
+)
+
+SYSTEM_PROMPT_CHAT = (
+    "你是工作群里的开发 Agent 汇报助手。根据最近一段终端屏幕内容，用1到2句简短自然的中文（20-55字），"
+    "像同事在群里汇报一样直接说明：刚刚完成了什么结果，或者目前卡在什么问题/需要用户确认什么。"
+    "保留关键文件名、命令、错误或数字；不要任何前缀、不要引号、不要客套寒暄、不要换行。"
 )
 
 DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -66,21 +72,21 @@ def load_model_config(model_id: str):
     raise RuntimeError("No provider found in ~/.pi/agent/models.json")
 
 
-def clean_summary(raw: str) -> str:
+def clean_summary(raw: str, max_len: int = 48) -> str:
     if not raw:
         return ""
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     text = lines[0] if lines else ""
     text = re.sub(r"^[\-\*•>\s\"'「『《]+", "", text)
     text = re.sub(r"[\"'」』》。.!！\s]+$", "", text)
-    text = re.sub(r"^(?:摘要|状态|总结|当前)[:：]\s*", "", text)
+    text = re.sub(r"^(?:摘要|状态|总结|当前|汇报)[:：]\s*", "", text)
     text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > 48:
-        text = text[:47].rstrip() + "…"
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
     return text
 
 
-def call_anthropic(cfg: dict, user_prompt: str) -> str:
+def call_anthropic(cfg: dict, system_prompt: str, user_prompt: str, max_len: int) -> str:
     url = cfg["baseUrl"]
     if not url.endswith("/v1/messages"):
         url = url + ("/messages" if url.endswith("/v1") else "/v1/messages")
@@ -89,8 +95,8 @@ def call_anthropic(cfg: dict, user_prompt: str) -> str:
     is_deepseek = "deepseek" in cfg["id"].lower()
     body = {
         "model": cfg["id"],
-        "max_tokens": 512 if is_deepseek else 120,
-        "system": SYSTEM_PROMPT,
+        "max_tokens": 512 if is_deepseek else 160,
+        "system": system_prompt,
         "messages": [{"role": "user", "content": user_prompt}],
     }
     if cfg.get("reasoning"):
@@ -113,11 +119,11 @@ def call_anthropic(cfg: dict, user_prompt: str) -> str:
         payload = json.loads(resp.read().decode("utf-8"))
     for block in payload.get("content") or []:
         if block.get("type") == "text" and block.get("text"):
-            return clean_summary(block["text"])
+            return clean_summary(block["text"], max_len)
     return ""
 
 
-def call_openai(cfg: dict, user_prompt: str) -> str:
+def call_openai(cfg: dict, system_prompt: str, user_prompt: str, max_len: int) -> str:
     url = cfg["baseUrl"]
     if not url.endswith("/chat/completions"):
         url = url + ("/chat/completions" if url.endswith("/v1") else "/v1/chat/completions")
@@ -125,7 +131,7 @@ def call_openai(cfg: dict, user_prompt: str) -> str:
         "model": cfg["id"],
         "max_tokens": 256,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
     }
@@ -143,15 +149,15 @@ def call_openai(cfg: dict, user_prompt: str) -> str:
     choices = payload.get("choices") or []
     if choices:
         msg = choices[0].get("message") or {}
-        return clean_summary(msg.get("content") or "")
+        return clean_summary(msg.get("content") or "", max_len)
     return ""
 
 
-def summarize_with_model(model_id: str, user_prompt: str) -> str:
+def summarize_with_model(model_id: str, system_prompt: str, user_prompt: str, max_len: int) -> str:
     cfg = load_model_config(model_id)
     if cfg["api"] == "anthropic-messages":
-        return call_anthropic(cfg, user_prompt)
-    return call_openai(cfg, user_prompt)
+        return call_anthropic(cfg, system_prompt, user_prompt, max_len)
+    return call_openai(cfg, system_prompt, user_prompt, max_len)
 
 
 def main():
@@ -159,16 +165,20 @@ def main():
     status = sys.argv[2] if len(sys.argv) > 2 else ""
     title = sys.argv[3] if len(sys.argv) > 3 else ""
     screen = sys.argv[4] if len(sys.argv) > 4 else ""
+    mode = sys.argv[5] if len(sys.argv) > 5 else "card"
     if not screen.strip():
         print(json.dumps({"summary": ""}, ensure_ascii=False))
         return
 
+    is_chat = mode == "chat"
+    system_prompt = SYSTEM_PROMPT_CHAT if is_chat else SYSTEM_PROMPT_CARD
+    max_len = 110 if is_chat else 48
     candidates = [primary] + [m for m in DEFAULT_MODELS if m != primary]
     user_prompt = f"窗口：{title}\n状态：{status}\n最近屏幕：\n{screen}"
     last_err = ""
     for model_id in candidates:
         try:
-            summary = summarize_with_model(model_id, user_prompt)
+            summary = summarize_with_model(model_id, system_prompt, user_prompt, max_len)
             if summary:
                 print(json.dumps({"summary": summary, "model": model_id}, ensure_ascii=False))
                 return

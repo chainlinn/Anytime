@@ -43,6 +43,10 @@ git status && git diff
 - **Central Dispatch (`全部` / `待处理` / `执行中` / `近期`)**
   - Action-oriented 4-pill filter bar: `待处理` (`blocked` / unread `done`), `执行中` (`working`), and **`近期`** (two-section memory buffer: **`已钉选`** for pinned top-level agent or shell panes via native `herdr.pinned=1`, plus **`近期完成`** keeping the last `5` completed agents so clicked `done` items never evaporate) — all at flat 1-level top-pane granularity with Inbox Zero stay-in-queue focus and in-place card/tree Pin & Locate actions.
   - **Headless Status Summarizer (`summarize.py`)**: executes strictly outside `herdr-core` (zero `hc ls` pollution), reads `~/.pi/agent/models.json`, defaults to `cpa/deepseek-flash` with automatic fallback to `cpa/gpt-6.2-sol`, ANSI cleaning + content-hash caching, and a top Spaces Settings menu (`sliders`) for switching models on the fly.
+- **Central Dispatch Group Chat (`Chat` drawer beside `Files` & `Changes`)**
+  - Traditional group-chat workspace panel (`368px` default, stays open globally across Space switches) paired with `Chat | Files | Changes` in the top-right tab bar.
+  - Event-driven timeline (only `done` / `blocked` reports and user `@Agent` dispatches; idle members stay quietly in the member drawer; `working` agents appear in the `"正在处理…"` strip above the composer).
+  - Native GPUI `Textarea` with atomic `@Agent` `InlineToken` chips, `@` fuzzy autocomplete (with duplicate-name disambiguation), multi-`@` parallel `hc send` dispatch with delivery receipts, inline 16-line `原屏` preview, and 1-click `前往审批 ↗` on permission prompts.
 - **Companion Light Theme (`themes/coastal-linen.json`)**
   - Warm linen light palette tuned for long terminal & coding sessions (optional; `anytime.json` leaves root `theme` unset so it adapts to any light or dark theme).
 
@@ -55,16 +59,18 @@ Anytime/
 ├── layouts/
 │   └── anytime.json            # Herdr layout definition (title: "Anytime", out-of-the-box defaults)
 ├── mods/
-│   └── anytime/                # Unified sidebar mod (spaces, dispatch, menus, summarizer)
+│   └── anytime/                # Unified sidebar, tab bar & dispatch chat mod
 │       ├── mod.json
 │       ├── jsconfig.json
 │       ├── preview.svg         # Settings card vector thumbnail (144×92)
 │       ├── main.js
 │       ├── spaces.js
+│       ├── tabs.js             # Tab bar with Chat / Files / Changes peer toggles
+│       ├── chat.js             # Central Dispatch group chat drawer
 │       ├── agents.js
 │       ├── menus.js
 │       ├── sidebar.js
-│       ├── summarize.py        # Headless Python 3 summarizer (outside hc)
+│       ├── summarize.py        # Headless Python 3 summarizer (card & chat modes, outside hc)
 │       └── icons/              # Custom SVG icons
 ├── themes/
 │   └── coastal-linen.json      # Optional companion light theme

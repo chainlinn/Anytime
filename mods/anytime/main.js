@@ -4,6 +4,8 @@ import { agents, checking, keys, layout, openOverlay, props, run, shared, spaces
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList, SpacesSettingsMenu, MachineShelfMenu, profiles, renderMachineMenu, renderSubMenu } from "./spaces.js";
+import { AnytimeTabs } from "./tabs.js";
+import { DispatchChat } from "./chat.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 
 export default class SheetSide extends View {
@@ -13,6 +15,7 @@ export default class SheetSide extends View {
     if (options?.subMenu) { this.subMenuData = options.subMenu; return; }
     if (options?.spacesSettings) { this.spacesSettings = new SpacesSettingsMenu(options.overlay, cx); return; }
     if (options?.machineShelf) { this.machineShelf = new MachineShelfMenu(options.overlay, cx); return; }
+    if (options?.hidden) { this.tabs = new AnytimeTabs(cx, options.hidden); return; }
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
     this.part = options?.part ?? "spaces";
     this.mounted = false;
@@ -23,7 +26,15 @@ export default class SheetSide extends View {
       this.scroll = ScrollHandle.new();
     } else if (this.part === "agents") {
       this.agents = new AgentList(cx, persist);
+    } else if (this.part === "tabs") {
+      this.tabs = new AnytimeTabs(cx);
+    } else if (this.part === "chat") {
+      this.chat = new DispatchChat(cx, persist);
     }
+  }
+
+  close() {
+    this.chat?.close?.();
   }
 
   button(t, id, glyph, label, action) {
@@ -276,13 +287,15 @@ export default class SheetSide extends View {
           .on_click(toggleSidebar).child("»"))));
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     if (this.machineMenuData) return renderMachineMenu(t, this.machineMenuData, props().overlay);
     if (this.subMenuData) return renderSubMenu(t, this.subMenuData, props().overlay);
     if (this.spacesSettings) return this.spacesSettings.render(t);
     if (this.machineShelf) return this.machineShelf.render(t);
     if (this.menu) return this.menu.render(t);
+    if (this.tabs) return this.tabs.render(t, cx);
+    if (this.chat) return this.chat.render(t, cx);
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
     const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
