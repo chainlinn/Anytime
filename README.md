@@ -39,7 +39,7 @@ git status && git diff
   - Flat L2 peer split-group layout with a `2px` vertical split bracket and optional named-tab eyebrow.
   - **Playing-Card L3 Sub Deck**: default-folded background & derived sub-terminals fanning out into `34×28` quick-access tiles (`↗`), hover `×` kill (preserving terminal buffer for parent `hc read`), right-click context menu, and L2 `+` spawning background shells (`hc run --bg --no-notify --parent <id>`).
   - **Tab-Level Locate**: O(1) crosshair button to expand `Machine → Space → Settled / Sub`, scroll into view, and pulse the active Tab or split-group.
-  - **Machine RPC Latency**: lightweight `hc file read` probing every 30s (`-15ms` macro calibration, `>20ms` deviation instant re-probe, works transparently on non-22 SSH ports).
+  - **Machine RPC Latency & Auto-Shelving Drawer (`已收纳`)**: lightweight `hc file read` probing every 30s (`-15ms` macro calibration, `>20ms` deviation instant re-probe, non-22 SSH port safe), plus a single bottom shelf that automatically tucks offline VPSes (returning them when online, with `6s` anti-flicker debounce) and lets you drag-in or right-click archive unwanted remote machines into compact `28px` rows.
 - **Central Dispatch (`全部` / `待处理` / `执行中`)**
   - Action-oriented 3-pill filter bar focused on `blocked` / unread `done` (`待处理`) and `working` (`执行中`) panes at flat 1-level granularity with Inbox Zero stay-in-queue focus.
   - **Headless Status Summarizer (`summarize.py`)**: executes strictly outside `herdr-core` (zero `hc ls` pollution), reads `~/.pi/agent/models.json`, defaults to `cpa/deepseek-flash` with automatic fallback to `cpa/gpt-6.2-sol`, ANSI cleaning + content-hash caching, and a top Spaces Settings menu (`sliders`) for switching models on the fly.

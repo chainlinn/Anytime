@@ -153,6 +153,7 @@ const LATENCY_WINDOW = 3;
 const LATENCY_TIMEOUT_MS = 3000;
 const LATENCY_OFFSET_MS = -15; // Macro calibration offset (compensates local hc spawn + GPUI frame wakeup)
 const LATENCY_DEV_THRESHOLD_MS = 20; // Invalidate sample and retry immediately when |sample - avg| > 20ms
+const OFFLINE_DEBOUNCE_MS = 6000; // Wait 6s before auto-shelving a newly disconnected machine to avoid flicker
 
 function averageLatency(samples) {
   if (!samples.length) return null;
@@ -309,6 +310,11 @@ export function updateProfile(key, patch) {
   setShared("machine.profiles", all);
 }
 
+export function setMachineArchived(name, archived) {
+  if (!name) return;
+  updateProfile(foldKey(name), archived ? { archived: true, pinned: null } : { archived: null });
+}
+
 export function renderMachineMenu(t, info, overlayId) {
   const m = info.name;
   const key = foldKey(m);
@@ -316,6 +322,7 @@ export function renderMachineMenu(t, info, overlayId) {
   const activeKind = DEVICE_KIND_IDS.has(prof.kind) ? prof.kind : info.defaultKind;
   const activeTone = prof.tone ?? info.defaultTone;
   const isPinned = Boolean(prof.pinned);
+  const isArchived = Boolean(m && prof.archived);
   const kinds = DEVICE_KINDS;
   const title = m ?? (window()?.platform === "macos" ? "This Mac" : "This computer");
   const endpoint = cleanEndpoint(info.target);
@@ -358,9 +365,18 @@ export function renderMachineMenu(t, info, overlayId) {
       run("space.new", { machine: m ?? "" });
     }))
     .child(item("mm-pin", C(isPinned ? "pin-off" : "pin"), isPinned ? "Unpin device" : "Pin to top", () => {
-      updateProfile(key, { pinned: !isPinned ? true : null });
+      updateProfile(key, !isPinned ? { pinned: true, archived: null } : { pinned: null });
       closeOverlay(overlayId);
     }))
+    .when(Boolean(m), (el) => el.child(item(
+      "mm-archive",
+      isArchived ? I("arrow-up-right") : C("archive"),
+      isArchived ? "Restore to main" : "Move to shelf",
+      () => {
+        setMachineArchived(m, !isArchived);
+        closeOverlay(overlayId);
+      },
+    )))
     .when(Boolean(info.target), (el) => el.child(item("mm-copy-target", C("terminal"), "Copy SSH target", (_e, cx) => {
       cx.write_to_clipboard(info.target);
       closeOverlay(overlayId);
@@ -624,6 +640,14 @@ export class SpaceList {
     this.machinesLoaded = false;
     this.latency = new Map();
     this.latencyInFlight = new Set();
+    this.offlineSince = new Map();
+    this.initialOffline = new Set();
+    this.shelfOpen = false;
+    this.shelfExpandedMachines = new Set();
+    this.hoveredShelfMachine = null;
+    this.machineDrag = null;
+    this.shelfPulse = false;
+    this.shelfPulseGen = 0;
 
     // Unified tree + attention + patrol state
     this.lastActiveSpace = null;
@@ -894,6 +918,13 @@ export class SpaceList {
       this.foldState[mk] = false;
       this.save("machines.foldState", this.foldState);
     }
+    if (sp.machine) {
+      const mInfo = this.machines.find((k) => k.name === sp.machine) ?? this.reconnecting[sp.machine]?.machine;
+      if (this.machineShelfReason(sp.machine, mInfo, false) !== null) {
+        this.shelfOpen = true;
+        this.shelfExpandedMachines.add(sp.machine);
+      }
+    }
     this.collapsedActive.delete(sp.id);
     if (!sp.active && !this.expandAll) {
       this.manualExpanded.add(sp.id);
@@ -945,6 +976,13 @@ export class SpaceList {
     if (this.foldState[mk]) {
       this.foldState[mk] = false;
       this.save("machines.foldState", this.foldState);
+    }
+    if (sp.machine) {
+      const mInfo = this.machines.find((k) => k.name === sp.machine) ?? this.reconnecting[sp.machine]?.machine;
+      if (this.machineShelfReason(sp.machine, mInfo, false) !== null) {
+        this.shelfOpen = true;
+        this.shelfExpandedMachines.add(sp.machine);
+      }
     }
     this.collapsedActive.delete(sp.id);
     if (!sp.active && !this.expandAll) {
@@ -1355,6 +1393,29 @@ export class SpaceList {
       try {
         const known = await coreMachines();
         if (known) {
+          const firstLoad = !this.machinesLoaded;
+          const now = Date.now();
+          const knownNames = new Set(known.map((m) => m.name));
+          for (const name of [...this.offlineSince.keys()]) {
+            if (!knownNames.has(name)) {
+              this.offlineSince.delete(name);
+              this.initialOffline.delete(name);
+            }
+          }
+          let scheduleDebounce = false;
+          for (const machine of known) {
+            if (machine.state === "connected") {
+              this.offlineSince.delete(machine.name);
+              this.initialOffline.delete(machine.name);
+            } else if (!this.offlineSince.has(machine.name)) {
+              this.offlineSince.set(machine.name, now);
+              if (firstLoad) this.initialOffline.add(machine.name);
+              else scheduleDebounce = true;
+            }
+          }
+          if (scheduleDebounce && !checking()) {
+            cx.timer.after(OFFLINE_DEBOUNCE_MS + 120, (cx) => cx.notify());
+          }
           this.machines = known;
           this.machinesLoaded = true;
           let repaired = false;
@@ -1370,6 +1431,128 @@ export class SpaceList {
       } catch {}
       cx.notify();
     });
+  }
+
+  // Returns null (stay in primary) | "manual" | "offline"
+  machineShelfReason(m, machine, hasActive) {
+    if (!m) return null; // Local machine is never shelved
+    const prof = profiles()[foldKey(m)] ?? {};
+    if (prof.archived) return "manual";
+    if (!this.machinesLoaded) return null;
+    if (this.reconnecting[m]) return null;
+    if (prof.pinned) return null; // Explicit pin overrides auto-shelving offline machines
+    if (hasActive) return null; // Never yank the floor from under the currently focused space
+    if (!machine || machine.state === "connected") return null;
+    const since = this.offlineSince.get(m);
+    if (since && !this.initialOffline.has(m) && Date.now() - since < OFFLINE_DEBOUNCE_MS) return null;
+    return "offline";
+  }
+
+  pulseShelf(cx) {
+    this.shelfPulse = true;
+    const gen = ++this.shelfPulseGen;
+    cx.notify();
+    if (!checking()) {
+      cx.timer.after(650, (cx) => {
+        if (this.shelfPulseGen === gen) {
+          this.shelfPulse = false;
+          cx.notify();
+        }
+      });
+    }
+  }
+
+  archiveMachine(name, archived, cx) {
+    if (!name) return;
+    setMachineArchived(name, archived);
+    if (archived) {
+      this.shelfExpandedMachines.delete(name);
+      this.pulseShelf(cx);
+    } else {
+      cx.notify();
+    }
+  }
+
+  onWindowMouseMove(e, cx) {
+    const drag = this.machineDrag;
+    if (!drag) return;
+    if (e.pressed_button !== "left") {
+      this.machineDrag = null;
+      cx.notify();
+      return;
+    }
+    if (!drag.active) {
+      const dx = (e.position?.x ?? 0) - drag.startX;
+      const dy = (e.position?.y ?? 0) - drag.startY;
+      if (Math.hypot(dx, dy) >= 7) {
+        drag.active = true;
+        cx.notify();
+      }
+    }
+  }
+
+  setDragHit(slot, hit, cx) {
+    const drag = this.machineDrag;
+    if (!drag || !drag.active) return;
+    const prev = Boolean(drag.overDock || drag.overZone);
+    drag[slot] = Boolean(hit);
+    const next = Boolean(drag.overDock || drag.overZone);
+    if (prev !== next) cx.notify();
+  }
+
+  onWindowMouseUp(cx) {
+    const drag = this.machineDrag;
+    if (!drag) return;
+    this.machineDrag = null;
+    if (!drag.active) {
+      drag.onTap?.(cx);
+      return;
+    }
+    if (drag.overDock || drag.overZone) {
+      this.archiveMachine(drag.name, !drag.fromShelf, cx);
+      return;
+    }
+    cx.notify();
+  }
+
+  dragDockBar(t, position) {
+    const drag = this.machineDrag;
+    if (!drag?.active) return null;
+    const wantArchive = !drag.fromShelf;
+    if (position === "bottom" && !wantArchive) return null;
+    if (position === "top" && wantArchive) return null;
+    const over = Boolean(drag.overDock || drag.overZone);
+    const label = wantArchive
+      ? (over ? `松手收纳「${drag.name}」` : `拖到此处收纳「${drag.name}」`)
+      : (over ? `松手移回主区「${drag.name}」` : `拖到此处移回主区「${drag.name}」`);
+
+    return h_flex()
+      .id(wantArchive ? "machine-drop-shelf" : "machine-drop-restore")
+      .flex_none()
+      .mx(6)
+      .mt(wantArchive ? 4 : 0)
+      .mb(wantArchive ? 5 : 4)
+      .h(34)
+      .px(10)
+      .gap(7)
+      .rounded(8)
+      .border_1()
+      .items_center()
+      .justify_center()
+      .when(over, (el) => el.bg(t.accent + "22").border_color(t.accent).text_color(t.foreground).font_medium())
+      .when(!over, (el) => el.bg(t.surface).border_color(t.input).text_color(t.muted))
+      .on_window_mouse_move((e, cx) => {
+        if (!this.machineDrag?.active) return;
+        const lp = e.local_position;
+        const b = e.bounds;
+        const padTop = wantArchive ? 8 : 4;
+        const padBottom = wantArchive ? 6 : 10;
+        const hit = Boolean(lp && b && lp.x >= -4 && lp.x <= b.width + 4 && lp.y >= -padTop && lp.y <= b.height + padBottom);
+        this.setDragHit("overDock", hit, cx);
+      })
+      .child(svg(wantArchive ? C("archive") : I("arrow-up-right")).size(wantArchive ? 13 : 12).flex_none()
+        .text_color(over ? t.accent : t.muted))
+      .child(div().min_w(0).truncate().text_size(11.5).child(label));
   }
 
   recordLatency(key, ms, reset = false) {
@@ -1583,7 +1766,7 @@ export class SpaceList {
       mod: MOD,
       kind: "popup",
       width: 224,
-      height: 360,
+      height: m ? 392 : 360,
       props: {
         machineMenu: {
           name: m,
@@ -2188,8 +2371,8 @@ export class SpaceList {
 
   deviceBadge(kind, hex, pipColor, pipRing, active, t, size = 28) {
     const dark = luminance(t?.chrome) < 0.2;
-    const iconSize = size >= 28 ? 14 : 12;
-    const pipSize = size >= 28 ? 8 : 7;
+    const iconSize = size >= 28 ? 14 : size >= 24 ? 12 : 10.5;
+    const pipSize = size >= 28 ? 8 : size >= 24 ? 7 : 6;
     const bgFill = active ? hex + (dark ? "22" : "18") : t.hover;
     const iconColor = active ? hex : t.muted;
     return div()
@@ -3270,6 +3453,28 @@ export class SpaceList {
       : allMachines;
     const visuals = this.resolveVisuals(allMachines);
 
+    const primaryMachines = [];
+    const shelvedEntries = [];
+    for (const m of visibleMachines) {
+      const mine = rows.filter((r) => (r.w.machine ?? null) === m);
+      const repair = this.reconnecting[m];
+      const machine = this.machines.find((k) => k.name === m) ?? repair?.machine;
+      const hasActive = mine.some((r) => r.w.active);
+      const reason = filtering ? null : this.machineShelfReason(m, machine, hasActive);
+      if (reason) {
+        const rebuilt = this.rebuilt(machine) || !!repair;
+        const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
+        const mStatus = maxStatus(...mine.map((r) => snap.spaceStatusMap.get(r.w.id)));
+        const needsAttn = Boolean(rebuilt || login || mStatus === "blocked");
+        shelvedEntries.push({ m, reason, machine, repair, mine, hasActive, rebuilt, login, mStatus, needsAttn });
+      } else {
+        primaryMachines.push(m);
+      }
+    }
+    shelvedEntries.sort((a, b) => (b.needsAttn - a.needsAttn)
+      || ((a.reason === "manual" ? 0 : 1) - (b.reason === "manual" ? 0 : 1))
+      || a.m.localeCompare(b.m));
+
     const out = [];
     const renderMachine = (m) => {
       const mKey = foldKey(m);
@@ -3299,11 +3504,13 @@ export class SpaceList {
       const selectedHead = hasActive && folded;
       const pipRing = selectedHead ? t.selected : t.chrome;
       const isHovered = this.hoveredMachine === mKey;
+      const canDragMachine = !collapsed && Boolean(m);
+      const isDragged = Boolean(this.machineDrag?.active && !this.machineDrag.fromShelf && this.machineDrag.name === m);
 
       const tip = login
         ? `${m} needs login: run ${login}`
         : m
-          ? [m, hostHint, latText ? `${latText} Herdr RPC` : null, connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText].filter(Boolean).join(" · ")
+          ? [m, hostHint, latText ? `${latText} Herdr RPC` : null, connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText, "Drag down or right-click to shelf"].filter(Boolean).join(" · ")
           : `${label} · ${subText}`;
 
       const head = h_flex()
@@ -3317,17 +3524,31 @@ export class SpaceList {
         .cursor_pointer()
         .tooltip(tip)
         .when(collapsed, (el) => el.mt(3).w(RAIL_CELL).justify_center().rounded(8))
-        .when(selectedHead, (el) => el.bg(t.selected))
-        .when(!selectedHead, (el) => el.hover((s) => s.bg(t.hover)))
+        .when(isDragged, (el) => el.opacity(0.45).border_1().border_color(t.accent + "66"))
+        .when(!isDragged && selectedHead, (el) => el.bg(t.selected))
+        .when(!isDragged && !selectedHead, (el) => el.hover((s) => s.bg(t.hover)))
         .on_hover((over, cx) => {
           if (over) this.hoveredMachine = mKey;
           else if (this.hoveredMachine === mKey) this.hoveredMachine = null;
           cx.notify();
         })
-        .on_click((_e, cx) => {
+        .when(canDragMachine, (el) => el.on_mouse_down("left", (e, cx) => {
+          cx.stop_propagation();
+          this.machineDrag = {
+            name: m,
+            fromShelf: false,
+            startX: e.position?.x ?? 0,
+            startY: e.position?.y ?? 0,
+            active: false,
+            overDock: false,
+            overZone: false,
+            onTap: (cx) => this.toggleFold(m, folded, cx),
+          };
+        }))
+        .when(!canDragMachine, (el) => el.on_click((_e, cx) => {
           if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
           this.toggleFold(m, folded, cx);
-        })
+        }))
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
           this.openMachineMenu(m, machine, vis);
@@ -3413,9 +3634,261 @@ export class SpaceList {
       }
     };
 
-    for (let idx = 0; idx < visibleMachines.length; idx++) {
+    for (let idx = 0; idx < primaryMachines.length; idx++) {
       if (idx > 0 && !collapsed) out.push(div().h(2).flex_none());
-      renderMachine(visibleMachines[idx]);
+      renderMachine(primaryMachines[idx]);
+    }
+
+    // Unified bottom shelf ("已收纳"): auto-shelved offline VPSes + manually shelved machines
+    if (shelvedEntries.length > 0) {
+      const offlineCount = shelvedEntries.filter((e) => e.reason === "offline").length;
+      const manualCount = shelvedEntries.filter((e) => e.reason === "manual").length;
+      const attnCount = shelvedEntries.filter((e) => e.needsAttn).length;
+      const shelfTipParts = [
+        offlineCount > 0 ? `${offlineCount} 离线` : null,
+        manualCount > 0 ? `${manualCount} 已隐藏` : null,
+        attnCount > 0 ? `${attnCount} 待处理` : null,
+      ].filter(Boolean);
+
+      if (collapsed) {
+        out.push(railCell(div().w(20).h(1).my(4).bg(t.border)));
+        out.push(railCell(h_flex()
+          .id("machine-shelf-rail")
+          .relative()
+          .w(RAIL_CELL)
+          .h(26)
+          .rounded(6)
+          .items_center()
+          .justify_center()
+          .cursor_pointer()
+          .text_color(this.shelfOpen ? t.foreground : t.dim)
+          .when(this.shelfOpen, (el) => el.bg(t.selected))
+          .when(!this.shelfOpen, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
+          .tooltip(`已收纳 ${shelvedEntries.length} 台（${shelfTipParts.join(" · ")}）`)
+          .on_click((_e, cx) => {
+            this.shelfOpen = !this.shelfOpen;
+            cx.notify();
+          })
+          .child(svg(C("archive")).size(13).flex_none())
+          .when(attnCount > 0, (el) => el.child(div().absolute().top(3).right(4).size(5).rounded_full().bg(t.blocked)))));
+
+        if (this.shelfOpen) {
+          for (const entry of shelvedEntries) {
+            const mKey = foldKey(entry.m);
+            const vis = visuals[mKey];
+            const hex = toneHex(vis.tone, t);
+            const connected = entry.machine?.state === "connected";
+            const pipColor = (entry.rebuilt || entry.login) ? t.blocked : connected ? t.ansi2 : t.dim;
+            const statusLabel = entry.rebuilt ? "已重建" : entry.login ? "待登录" : !connected ? "离线" : "已隐藏";
+            out.push(railCell(h_flex()
+              .id(`shelf-rail-${entry.m}`)
+              .mt(2)
+              .w(RAIL_CELL)
+              .h(26)
+              .rounded(6)
+              .items_center()
+              .justify_center()
+              .opacity(connected ? 0.85 : 0.6)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).opacity(1))
+              .tooltip(`${entry.m} · ${statusLabel}`)
+              .on_click(() => {
+                if (entry.login) run("app.settings", { section: "machines" });
+                else this.openMachineMenu(entry.m, entry.machine, vis);
+              })
+              .on_mouse_down("right", (_e, cx) => {
+                cx.stop_propagation();
+                this.openMachineMenu(entry.m, entry.machine, vis);
+              })
+              .child(this.deviceBadge(vis.kind, hex, pipColor, t.chrome, entry.hasActive, t, 22))));
+          }
+        }
+      } else {
+        if (primaryMachines.length > 0) out.push(div().h(1).mx(4).mt(6).mb(4).flex_none().bg(t.border));
+
+        const draggingFromPrimary = Boolean(this.machineDrag?.active && !this.machineDrag.fromShelf);
+        const shelfHot = Boolean((draggingFromPrimary && this.machineDrag.overZone) || this.shelfPulse);
+
+        out.push(h_flex()
+          .id("machine-shelf-toggle")
+          .h(26)
+          .px(6)
+          .gap(6)
+          .rounded(7)
+          .flex_none()
+          .items_center()
+          .cursor_pointer()
+          .tooltip(`${shelfTipParts.join(" · ")} · 点击${this.shelfOpen ? "收起" : "展开"}（拖入机器或右键可收纳）`)
+          .when(shelfHot, (el) => el.bg(t.accent + "1E").border_1().border_color(t.accent + "88"))
+          .when(!shelfHot, (el) => el.hover((s) => s.bg(t.hover)))
+          .on_window_mouse_move((e, cx) => {
+            if (!this.machineDrag?.active || this.machineDrag.fromShelf) return;
+            const lp = e.local_position;
+            const b = e.bounds;
+            const hit = Boolean(lp && b && lp.x >= -4 && lp.x <= b.width + 4 && lp.y >= -4 && lp.y <= b.height + 6);
+            this.setDragHit("overZone", hit, cx);
+          })
+          .on_click((_e, cx) => {
+            this.shelfOpen = !this.shelfOpen;
+            cx.notify();
+          })
+          .child(svg(C("archive")).size(12).flex_none().text_color(shelfHot ? t.accent : t.dim))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5)
+            .when(this.shelfOpen || shelfHot, (d) => d.font_medium())
+            .text_color(shelfHot ? t.foreground : (this.shelfOpen ? t.muted : t.dim))
+            .child("已收纳"))
+          .when(attnCount > 0 && !this.shelfOpen, (el) => el.child(div().size(5.5).rounded_full().flex_none().bg(t.blocked)))
+          .child(div().flex_none().text_size(11).text_color(shelfHot ? t.accent : t.dim).child(String(shelvedEntries.length)))
+          .child(svg(C(`chevron-${this.shelfOpen ? "down" : "right"}`)).size(11).flex_none().text_color(t.dim)));
+
+        if (this.shelfOpen) {
+          for (const entry of shelvedEntries) {
+            const m = entry.m;
+            const mKey = foldKey(m);
+            const vis = visuals[mKey];
+            const hex = toneHex(vis.tone, t);
+            const connected = entry.machine?.state === "connected";
+            const pipColor = (entry.rebuilt || entry.login) ? t.blocked : connected ? t.ansi2 : t.dim;
+            const isHovered = this.hoveredShelfMachine === mKey;
+            const canExpand = entry.mine.length > 0 || Boolean(entry.login);
+            const isExpanded = canExpand && this.shelfExpandedMachines.has(m);
+            const isManual = entry.reason === "manual";
+            const isDragged = Boolean(this.machineDrag?.active && this.machineDrag.fromShelf && this.machineDrag.name === m);
+            const statusText = entry.rebuilt
+              ? "已重建"
+              : entry.login
+                ? "待登录"
+                : !connected
+                  ? "离线"
+                  : "已隐藏";
+            const statusColor = (entry.rebuilt || entry.login) ? t.blocked : t.dim;
+            const endpoint = cleanEndpoint(entry.machine?.target);
+            const rowTip = [
+              m,
+              endpoint,
+              statusText,
+              isManual ? "Drag up or click 移回 to restore" : "Automatically returns when online · Right-click to pin",
+            ].filter(Boolean).join(" · ");
+
+            const toggleRow = (cx) => {
+              if (!canExpand) return;
+              if (this.shelfExpandedMachines.has(m)) this.shelfExpandedMachines.delete(m);
+              else this.shelfExpandedMachines.add(m);
+              cx.notify();
+            };
+
+            const shelfRow = h_flex()
+              .id(`shelf-machine-${m}`)
+              .ml(4)
+              .h(28)
+              .px(6)
+              .gap(7)
+              .rounded(7)
+              .flex_none()
+              .items_center()
+              .cursor_pointer()
+              .tooltip(rowTip)
+              .when(isDragged, (el) => el.opacity(0.45).border_1().border_color(t.accent + "66"))
+              .when(!isDragged && entry.hasActive && !isExpanded, (el) => el.bg(t.selected))
+              .when(!isDragged && !(entry.hasActive && !isExpanded), (el) => el.hover((s) => s.bg(t.hover)))
+              .on_hover((over, cx) => {
+                if (over) this.hoveredShelfMachine = mKey;
+                else if (this.hoveredShelfMachine === mKey) this.hoveredShelfMachine = null;
+                cx.notify();
+              })
+              .when(isManual, (el) => el.on_mouse_down("left", (e, cx) => {
+                cx.stop_propagation();
+                this.machineDrag = {
+                  name: m,
+                  fromShelf: true,
+                  startX: e.position?.x ?? 0,
+                  startY: e.position?.y ?? 0,
+                  active: false,
+                  overDock: false,
+                  overZone: false,
+                  onTap: toggleRow,
+                };
+              }))
+              .when(!isManual, (el) => el.on_click((_e, cx) => toggleRow(cx)))
+              .on_mouse_down("right", (_e, cx) => {
+                cx.stop_propagation();
+                this.openMachineMenu(m, entry.machine, vis);
+              })
+              .child(this.deviceBadge(vis.kind, hex, pipColor, t.chrome, entry.hasActive || connected, t, 20))
+              .child(div().flex_1().min_w(0).truncate().text_size(12)
+                .text_color(entry.hasActive ? t.foreground : (connected ? t.muted : t.dim))
+                .child(m))
+              .when(entry.rebuilt, (el) => el.child(div()
+                .id(`shelf-connect-${m}`)
+                .flex_none()
+                .px(7)
+                .h(20)
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .text_size(10.5)
+                .font_medium()
+                .text_color(entry.repair?.error ? t.blocked : t.foreground)
+                .hover((s) => s.bg(t.selected))
+                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                .on_click((_ev, cx) => { cx.stop_propagation(); this.reconnect(entry.machine, cx); })
+                .child(entry.repair?.busy ? "Connecting…" : "Connect")))
+              .when(!entry.rebuilt && isManual && isHovered, (el) => el.child(div()
+                .id(`shelf-restore-${m}`)
+                .flex_none()
+                .px(6)
+                .h(19)
+                .rounded(5)
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .text_size(10.5)
+                .text_color(t.foreground)
+                .hover((s) => s.bg(t.selected))
+                .tooltip(`将 ${m} 移回主区`)
+                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                .on_click((_ev, cx) => {
+                  cx.stop_propagation();
+                  this.hoveredShelfMachine = null;
+                  this.archiveMachine(m, false, cx);
+                })
+                .child("移回")))
+              .when(!entry.rebuilt && !(isManual && isHovered), (el) => el.child(h_flex()
+                .flex_none()
+                .gap(4)
+                .items_center()
+                .when(entry.mStatus === "blocked", (u) => u.child(mark(t, "blocked", true)))
+                .child(div().text_size(10).text_color(statusColor).child(statusText))
+                .when(entry.mine.length > 0, (c) => c.child(div().text_size(10.5).text_color(t.dim).child(String(entry.mine.length))))
+                .when(canExpand, (c) => c.child(svg(C(`chevron-${isExpanded ? "down" : "right"}`)).size(10).flex_none().text_color(t.dim)))));
+
+            if (entry.hasActive && !isExpanded) this.activeAt = out.length;
+            out.push(shelfRow);
+
+            if (isExpanded) {
+              if (entry.login) {
+                out.push(v_flex().ml(12).px(8).py(4).gap(3).flex_none()
+                  .child(div().text_size(10.5).text_color(t.blocked).child("needs a login: run"))
+                  .child(h_flex().gap(5).items_center()
+                    .child(div().flex_1().min_w(0).truncate().tooltip(entry.login).text_size(10.5).text_color(t.muted).child(entry.login))
+                    .child(div().id(`shelf-login-copy-${m}`).flex_none().px(5).py(2).rounded(4)
+                      .text_size(10.5).text_color(t.foreground).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
+                      .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                      .on_click((_ev, cx) => { cx.stop_propagation(); cx.write_to_clipboard(entry.login); this.copiedLogin = entry.login; cx.notify(); })
+                      .child(this.copiedLogin === entry.login ? "Copied" : "Copy"))));
+              }
+              for (const r of entry.mine) pushSpace(r, true, entry.hasActive, out);
+            }
+          }
+        }
+      }
     }
 
     return out;
@@ -3452,8 +3925,10 @@ export class SpaceList {
     const listRows = !collapsed && this.filterMode !== "all"
       ? this.inboxRows(t, snap, colors)
       : this.grouped(t, collapsed, sp, ms, colors, snap, width);
+    const dragDockTop = !collapsed && this.filterMode === "all" ? this.dragDockBar(t, "top") : null;
+    const dragDockBottom = !collapsed && this.filterMode === "all" ? this.dragDockBar(t, "bottom") : null;
 
-    return { snap, attention, rows: listRows };
+    return { snap, attention, rows: listRows, dragDockTop, dragDockBottom };
   }
 
   // Backward-compatible wrapper if anything calls rows() directly

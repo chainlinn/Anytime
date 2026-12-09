@@ -145,7 +145,7 @@ export default class SheetSide extends View {
   spaceList(t, narrow, mac, width) {
     const searchRow = mac && !narrow && !window()?.fullscreen;
     const allSpaces = spaces();
-    const { snap, attention, rows: spaceRows } = this.spaces.build(t, narrow, allSpaces, width);
+    const { snap, attention, rows: spaceRows, dragDockTop, dragDockBottom } = this.spaces.build(t, narrow, allSpaces, width);
     const focusKey = snap.focusKey;
     if (focusKey !== this.revealed || this.narrow !== narrow || this.spaces.pendingLocateScroll) {
       this.revealed = focusKey;
@@ -187,6 +187,10 @@ export default class SheetSide extends View {
     return v_flex().size_full().min_h(0).text_size(12.5)
       .on_window_mouse_move((e, cx) => {
         if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
+        this.spaces.onWindowMouseMove(e, cx);
+      })
+      .on_window_mouse_up("left", (_e, cx) => {
+        this.spaces.onWindowMouseUp(cx);
       })
       .when(searchRow, el => el.child(h_flex().flex_none().px(6).child(this.search(t, mac, width))))
       .child(this.heading(t, narrow ? "" : "Spaces").mt(2).mx(narrow ? 0 : 6)
@@ -194,6 +198,7 @@ export default class SheetSide extends View {
         .child(actions))
       .when(!narrow, el => el.child(this.filterBar(t, snap.counts)))
       .when(Boolean(attention), el => el.child(attention))
+      .when(Boolean(dragDockTop), el => el.child(dragDockTop))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 6)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .on_size_change((_size, cx) => {
@@ -208,6 +213,7 @@ export default class SheetSide extends View {
         })
         .on_mouse_up("left", (_e, cx) => this.cancelSpaceDrag(cx))
         .children(spaceRows))
+      .when(Boolean(dragDockBottom), el => el.child(dragDockBottom))
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
         .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).cursor_pointer().tooltip("Expand sidebar")
           .on_click(toggleSidebar).child("»"))));
