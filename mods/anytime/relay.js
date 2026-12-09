@@ -154,19 +154,44 @@ export function relayAdapterPath() {
   return `${appHome()}/mods/${MOD}/relay-ssh.sh`;
 }
 
-export function buildRelayViaCommand(jumpTarget, destTarget) {
-  if (!isValidSshTarget(jumpTarget) || !isValidSshTarget(destTarget)) return null;
+let cachedShortViaAvailable = null;
+
+async function isShortViaAvailable() {
+  if (cachedShortViaAvailable === true) return true;
+  try {
+    const res = await exec("/bin/sh", ["-c", "command -v anytime-via >/dev/null 2>&1"], { timeout: 2000 });
+    if (res.code === 0) {
+      cachedShortViaAvailable = true;
+      return true;
+    }
+  } catch {}
+  cachedShortViaAvailable = false;
+  return false;
+}
+
+export function buildRelayViaCommand(jumpTarget, destTarget, parentName = null, useShort = false) {
+  if (!isValidSshTarget(destTarget)) return null;
+  if (useShort && isValidHcName(parentName)) {
+    return `anytime-via ${parentName} ${destTarget.trim()}`;
+  }
+  if (!isValidSshTarget(jumpTarget)) return null;
   const adapter = relayAdapterPath();
   return `${shellSingleQuote(adapter)} ${shellSingleQuote(jumpTarget.trim())} ${shellSingleQuote(destTarget.trim())}`;
 }
 
-// Self-healing fallback: reconstruct parent/endpoint if a managed relay-ssh.sh registration
-// exists in `hc machine ls --json` even when shared/localStorage metadata was cleared.
+// Self-healing fallback: reconstruct parent/endpoint from either the clean short
+// `anytime-via <jump> <dest>` format or legacy quoted absolute `relay-ssh.sh` format.
 export function parseRelayViaTarget(target) {
-  if (typeof target !== "string" || !target.includes("relay-ssh.sh")) return null;
-  const m = /^'([^']*relay-ssh\.sh)'\s+'([^']+)'\s+'([^']+)'$/.exec(target.trim());
-  if (!m) return null;
-  return { adapterPath: m[1], parentTarget: m[2], displayEndpoint: m[3] };
+  if (typeof target !== "string") return null;
+  const trimmed = target.trim();
+  const shortMatch = /^(?:(?:~\/\.local\/bin\/)?anytime-via)\s+([A-Za-z0-9._-]+)\s+([A-Za-z0-9._:@/\[\]-]+)$/.exec(trimmed);
+  if (shortMatch) {
+    return { adapterPath: "anytime-via", parentHint: shortMatch[1], parentTarget: shortMatch[1], displayEndpoint: shortMatch[2], isShort: true };
+  }
+  if (!trimmed.includes("relay-ssh.sh")) return null;
+  const legacyMatch = /^'([^']*relay-ssh\.sh)'\s+'([^']+)'\s+'([^']+)'$/.exec(trimmed);
+  if (!legacyMatch) return null;
+  return { adapterPath: legacyMatch[1], parentHint: legacyMatch[2], parentTarget: legacyMatch[2], displayEndpoint: legacyMatch[3], isShort: false };
 }
 
 export function resolveRelayRoute(machineName, machine, allMachines = []) {
@@ -175,16 +200,19 @@ export function resolveRelayRoute(machineName, machine, allMachines = []) {
   if (stored && stored.parentName) {
     // Guard against alias reuse for a totally different core ID
     if (machine?.id && stored.expectedCoreId && machine.id !== stored.expectedCoreId) return null;
+    if (machine?.via && machine.target && stored.viaTarget !== machine.target) {
+      return { ...stored, viaTarget: machine.target };
+    }
     return stored;
   }
   if (!machine?.via) return null;
   const parsed = parseRelayViaTarget(machine.target);
   if (!parsed) return null;
-  const parent = allMachines.find((k) => !k.via && k.target === parsed.parentTarget) ?? null;
+  const parent = allMachines.find((k) => !k.via && (k.name === parsed.parentHint || k.target === parsed.parentHint)) ?? null;
   return {
-    parentName: parent?.name ?? parsed.parentTarget,
+    parentName: parent?.name ?? parsed.parentHint,
     parentId: parent?.id ?? null,
-    parentTarget: parsed.parentTarget,
+    parentTarget: parent?.target ?? parsed.parentTarget,
     expectedCoreId: machine.id ?? null,
     remoteName: machineName,
     displayEndpoint: parsed.displayEndpoint,
@@ -417,7 +445,8 @@ export async function registerRelayMachine(parentMachine, item, allLocalMachines
     return { ok: false, error: "目标地址或会话名未通过安全校验" };
   }
 
-  const viaCmd = buildRelayViaCommand(parentMachine.target, item.target);
+  const useShort = await isShortViaAvailable();
+  const viaCmd = buildRelayViaCommand(parentMachine.target, item.target, parentMachine.name, useShort);
   if (!viaCmd) return { ok: false, error: "无法构建安全借道命令" };
 
   const usedNames = (allLocalMachines ?? []).map((m) => m.name).filter(Boolean);
@@ -478,7 +507,11 @@ export async function disconnectRelayMachine(localName, expectedCoreId = null) {
 export async function safeReconnectRelayMachine(machine, route) {
   const name = machine?.name;
   if (!name || !route) return { ok: false, error: "缺少借道路由信息" };
-  const viaCmd = route.viaTarget || machine.target;
+  const useShort = await isShortViaAvailable();
+  const preferred = route.parentName && route.displayEndpoint
+    ? buildRelayViaCommand(route.parentTarget || "", route.displayEndpoint, route.parentName, useShort)
+    : null;
+  const viaCmd = preferred || machine.target || route.viaTarget;
   if (!viaCmd) return { ok: false, error: "缺少借道命令" };
 
   const rmRes = await hc(["machine", "rm", name, "--json"]);

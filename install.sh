@@ -92,7 +92,11 @@ install_to_herdr() {
     --exclude='.DS_Store' \
     "$REPO_DIR/mods/anytime/" "$HERDR_HOME/mods/anytime/"
   [[ -f "$HERDR_HOME/mods/anytime/summarize.py" ]] && chmod 755 "$HERDR_HOME/mods/anytime/summarize.py"
-  [[ -f "$HERDR_HOME/mods/anytime/relay-ssh.sh" ]] && chmod 755 "$HERDR_HOME/mods/anytime/relay-ssh.sh"
+  if [[ -f "$HERDR_HOME/mods/anytime/relay-ssh.sh" ]]; then
+    chmod 755 "$HERDR_HOME/mods/anytime/relay-ssh.sh"
+    mkdir -p "$HOME/.local/bin"
+    ln -sf "$HERDR_HOME/mods/anytime/relay-ssh.sh" "$HOME/.local/bin/anytime-via"
+  fi
   for repo_theme in "$REPO_DIR"/themes/*.json; do
     [[ -f "$repo_theme" ]] || continue
     local tname
