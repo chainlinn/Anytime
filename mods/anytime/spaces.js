@@ -16,6 +16,27 @@ import {
   rank, urgency, clean, age, appIcon, mark,
   helperChoices, saveHelperChoices,
 } from "./agents.js";
+import {
+  AUTO_CONNECT_FAIL_COOLDOWN_MS,
+  DISCOVERY_TTL_MS,
+  directScopeRoots,
+  disconnectRelayMachine,
+  dismissedRelayIds,
+  isBridgedMachine,
+  probeParentDownstream,
+  readAllLocalMachines,
+  readLocalCoreId,
+  registerRelayMachine,
+  relayDiscoveryState,
+  relayRoutes,
+  relayScope,
+  resolveRelayRoute,
+  safeReconnectRelayMachine,
+  saveRelayRoutes,
+  setParentDiscoveryState,
+  setRelayIdDismissed,
+  setRelayScope,
+} from "./relay.js";
 
 const MOD = "anytime";
 const I = (name) => `mods/${MOD}/icons/${name}.svg`;
@@ -91,6 +112,7 @@ const DEVICE_KINDS = [
   { id: "lan", label: "LAN", tag: "LAN" },
   { id: "vlan", label: "VLAN", tag: "VLAN" },
   { id: "vps", label: "VPS", tag: "VPS" },
+  { id: "relay", label: "RELAY", tag: "RELAY" },
 ];
 const DEVICE_KIND_IDS = new Set(DEVICE_KINDS.map((k) => k.id));
 const DEVICE_TAG = Object.fromEntries(DEVICE_KINDS.map((k) => [k.id, k.tag]));
@@ -98,6 +120,12 @@ const DEVICE_TAG = Object.fromEntries(DEVICE_KINDS.map((k) => [k.id, k.tag]));
 function cleanEndpoint(target) {
   if (!target) return "";
   return target.replace(/^ssh:\/\//i, "").replace(/^[^@]+@/, "");
+}
+
+function displayTarget(machine, route) {
+  if (route?.displayEndpoint) return cleanEndpoint(route.displayEndpoint);
+  if (machine?.via) return machine.host || "";
+  return cleanEndpoint(machine?.target);
 }
 
 function cleanHost(target, host) {
@@ -114,18 +142,18 @@ function isPrivateLanHost(addr) {
 }
 
 function isVlanHost(addr, name, machine) {
-  if (machine?.via) return true;
   if (addr) {
     const m100 = /^100\.(\d+)\./.exec(addr);
     if (m100 && Number(m100[1]) >= 64 && Number(m100[1]) <= 127) return true;
     if (/\.(ts\.net|zt)$/.test(addr)) return true;
   }
-  const text = [name, machine?.host, machine?.target].filter(Boolean).join(" ").toLowerCase();
+  const text = [name, machine?.host, machine?.via ? null : machine?.target].filter(Boolean).join(" ").toLowerCase();
   return /\b(tailscale|zerotier|wireguard|headscale|vlan|vpn|mesh)\b/.test(text);
 }
 
-function inferKind(name, machine) {
+function inferKind(name, machine, route = null) {
   if (!name) return "local";
+  if (route || machine?.via) return "relay";
   const addr = cleanHost(machine?.target, machine?.host);
   if (isPrivateLanHost(addr) || isPrivateLanHost((machine?.host ?? "").toLowerCase())) return "lan";
   if (isVlanHost(addr, name, machine)) return "vlan";
@@ -136,6 +164,7 @@ function preferredTone(kind) {
   if (kind === "local") return "blue";
   if (kind === "lan") return "teal";
   if (kind === "vlan") return "indigo";
+  if (kind === "relay") return "teal";
   return "amber";
 }
 
@@ -145,8 +174,8 @@ function formatLatency(ms) {
   return `${Math.round(ms)}ms`;
 }
 
-function latencyKey({ name, id, target, via, session }) {
-  return JSON.stringify([name, id, target, via, session]);
+function latencyKey({ name, id, target, via, session }, route = null) {
+  return JSON.stringify([name, id, target, via, session, route?.revision ?? 0]);
 }
 
 const LATENCY_PROBE_PATH = ".herdr-rtt-probe-nonexistent";
@@ -321,25 +350,35 @@ export function renderMachineMenu(t, info, overlayId) {
   const m = info.name;
   const key = foldKey(m);
   const prof = profiles()[key] ?? {};
+  const route = info.route ?? null;
   const activeKind = DEVICE_KIND_IDS.has(prof.kind) ? prof.kind : info.defaultKind;
   const activeTone = prof.tone ?? info.defaultTone;
   const isPinned = Boolean(prof.pinned);
   const isArchived = Boolean(m && prof.archived);
   const kinds = DEVICE_KINDS;
   const title = m ?? (window()?.platform === "macos" ? "This Mac" : "This computer");
-  const endpoint = cleanEndpoint(info.target);
+  const endpoint = route
+    ? cleanEndpoint(route.displayEndpoint)
+    : (info.via ? (info.host || "") : cleanEndpoint(info.target));
+  const subtitle = route
+    ? `↳ ${route.parentName}${endpoint ? ` · ${endpoint}` : ""}`
+    : endpoint;
+  const copyTarget = route
+    ? (route.displayEndpoint || "")
+    : (info.via ? "" : (info.target || ""));
+  const canOpenScope = Boolean(m && !route && !info.via);
 
-  const item = (id, iconPath, label, action) => h_flex()
+  const item = (id, iconPath, label, action, danger = false) => h_flex()
     .id(id).h(29).px(8).gap(9).rounded(7).items_center().cursor_pointer()
-    .text_color(t.foreground).hover((s) => s.bg(t.hover))
+    .text_color(danger ? t.ansi1 : t.foreground).hover((s) => s.bg(danger ? t.ansi1 + "18" : t.hover))
     .on_click(action)
-    .child(svg(iconPath).size(13).flex_none().text_color(t.muted))
+    .child(svg(iconPath).size(13).flex_none().text_color(danger ? t.ansi1 : t.muted))
     .child(div().flex_1().truncate().child(label));
 
   return v_flex().w_full().p(6).bg(t.popover).text_size(12.5).gap(2)
     .child(v_flex().px(8).pt(4).pb(6).gap(1)
       .child(div().font_semibold().text_color(t.foreground).truncate().child(title))
-      .when(Boolean(endpoint), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(endpoint))))
+      .when(Boolean(subtitle), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(subtitle))))
     .child(div().h(1).mx(4).my(2).bg(t.border))
     .child(div().px(8).pt(4).pb(3).text_size(10.5).font_medium().text_color(t.dim).child("Icon"))
     .child(h_flex().px(6).pb(4).gap(4).flex_wrap().children(kinds.map((k) => {
@@ -366,6 +405,15 @@ export function renderMachineMenu(t, info, overlayId) {
       closeOverlay(overlayId);
       run("space.new", { machine: m ?? "" });
     }))
+    .when(canOpenScope, (el) => el.child(item(
+      "mm-scope",
+      I("relay"),
+      relayScope() === m ? "切回 This computer 视角" : `切换到 ${m} 下游视角`,
+      () => {
+        setRelayScope(relayScope() === m ? null : m);
+        closeOverlay(overlayId);
+      },
+    )))
     .child(item("mm-pin", C(isPinned ? "pin-off" : "pin"), isPinned ? "Unpin device" : "Pin to top", () => {
       updateProfile(key, !isPinned ? { pinned: true, archived: null } : { pinned: null });
       closeOverlay(overlayId);
@@ -379,8 +427,8 @@ export function renderMachineMenu(t, info, overlayId) {
         closeOverlay(overlayId);
       },
     )))
-    .when(Boolean(info.target), (el) => el.child(item("mm-copy-target", C("terminal"), "Copy SSH target", (_e, cx) => {
-      cx.write_to_clipboard(info.target);
+    .when(Boolean(copyTarget), (el) => el.child(item("mm-copy-target", C("terminal"), "Copy SSH target", (_e, cx) => {
+      cx.write_to_clipboard(copyTarget);
       closeOverlay(overlayId);
     })))
     .when(Boolean(prof.kind || prof.tone || prof.pinned), (el) => el.child(item("mm-reset", C("x"), "Reset appearance", () => {
@@ -390,7 +438,21 @@ export function renderMachineMenu(t, info, overlayId) {
     .when(Boolean(m), (el) => el.child(item("mm-settings", C("settings"), "Machine settings…", () => {
       closeOverlay(overlayId);
       run("app.settings", { section: "machines" });
-    })));
+    })))
+    .when(Boolean(m && route?.managed), (el) => el
+      .child(div().h(1).mx(4).my(2).bg(t.border))
+      .child(item("mm-disconnect-relay", I("x"), "断开借道连接", (_e, cx) => {
+        cx.spawn(async () => {
+          const res = await disconnectRelayMachine(m, route.expectedCoreId);
+          if (!res.ok) {
+            notify({ title: `无法断开 ${m}`, body: res.error || "Disconnect failed", level: "warning", timeout: 4000 });
+          } else {
+            updateProfile(key, { archived: null, pinned: null });
+            setShared("relay.refresh", Date.now());
+          }
+          closeOverlay(overlayId);
+        });
+      }, true)));
 }
 
 export function renderSubMenu(t, info, overlayId) {
@@ -624,23 +686,31 @@ export class MachineShelfMenu {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const ask = async (args) => {
-          const r = await hc([...args, "--json"]);
-          if (r.code !== 0) {
-            let error;
-            try { error = JSON.parse(r.stdout || r.stderr).error?.message; } catch {}
-            throw new Error(error || r.stderr || r.stdout || "Couldn't connect.");
-          }
-        };
-        await ask(["machine", "rm", name]);
-        const args = ["machine", "add"];
-        if (machine.via) args.push("--via", machine.target);
-        else args.push(machine.target);
-        args.push("--name", name);
-        if (machine.session) args.push("--session", machine.session);
-        if (machine.temporary) args.push("--temp");
-        await ask(args);
-        delete this.reconnecting[name];
+        const route = resolveRelayRoute(name, machine, this.machines);
+        if (route?.managed) {
+          const res = await safeReconnectRelayMachine(machine, route);
+          if (!res.ok) throw new Error(res.error || "Couldn't reconnect relay.");
+          delete this.reconnecting[name];
+          setShared("relay.refresh", Date.now());
+        } else {
+          const ask = async (args) => {
+            const r = await hc([...args, "--json"]);
+            if (r.code !== 0) {
+              let error;
+              try { error = JSON.parse(r.stdout || r.stderr).error?.message; } catch {}
+              throw new Error(error || r.stderr || r.stdout || "Couldn't connect.");
+            }
+          };
+          await ask(["machine", "rm", name]);
+          const args = ["machine", "add"];
+          if (machine.via) args.push("--via", machine.target);
+          else args.push(machine.target);
+          args.push("--name", name);
+          if (machine.session) args.push("--session", machine.session);
+          if (machine.temporary) args.push("--temp");
+          await ask(args);
+          delete this.reconnecting[name];
+        }
       } catch (e) {
         state.error = String(e.message ?? e);
         state.busy = false;
@@ -672,13 +742,16 @@ export class MachineShelfMenu {
       const isManual = Boolean(prof.archived);
       const isOffline = Boolean(this.loaded && machine && machine.state !== "connected" && !prof.pinned && !hasActive);
       if (!isManual && !isOffline) continue;
+      const route = resolveRelayRoute(name, machine, this.machines);
+      const parentMachine = route ? byName.get(route.parentName) ?? null : null;
+      const parentOffline = Boolean(route && parentMachine && parentMachine.state !== "connected");
       const rebuilt = machine?.state === "unreachable" && /^a different core answers there \("[^"]+"\)$/.test(machine.why ?? "");
       const login = machine?.state === "needs_login" ? `hc machine login ${name}` : null;
       const hasBlocked = mine.some((s) => s.status === "blocked");
       const needsAttn = Boolean(rebuilt || login || hasBlocked);
-      const kind = DEVICE_KIND_IDS.has(prof.kind) ? prof.kind : inferKind(name, machine);
+      const kind = DEVICE_KIND_IDS.has(prof.kind) ? prof.kind : inferKind(name, machine, route);
       const tone = prof.tone ?? preferredTone(kind);
-      entries.push({ name, machine, mine, isManual, rebuilt, login, hasBlocked, needsAttn, kind, tone });
+      entries.push({ name, machine, route, parentOffline, mine, isManual, rebuilt, login, hasBlocked, needsAttn, kind, tone });
     }
     entries.sort((a, b) => (b.needsAttn - a.needsAttn)
       || ((a.isManual ? 0 : 1) - (b.isManual ? 0 : 1))
@@ -742,8 +815,14 @@ export class MachineShelfMenu {
                   ? "离线"
                   : "已隐藏";
             const statusColor = (entry.rebuilt || entry.login) ? t.blocked : t.dim;
-            const endpoint = cleanEndpoint(entry.machine?.target) || entry.machine?.host || "";
-            const subLine = entry.login || endpoint || (connected ? "已连接" : "离线 · 上线后自动恢复");
+            const endpoint = displayTarget(entry.machine, entry.route) || entry.machine?.host || "";
+            const subLine = entry.login
+              ? entry.login
+              : (!connected && entry.route && entry.parentOffline)
+                ? `跳板 ${entry.route.parentName} 离线`
+                : entry.route
+                  ? `↳ ${entry.route.parentName}${endpoint ? ` · ${endpoint}` : ""}`
+                  : (endpoint || (connected ? "已连接" : "离线 · 上线后自动恢复"));
             const repair = this.reconnecting[entry.name];
             const canJump = entry.mine.length > 0;
 
@@ -757,10 +836,11 @@ export class MachineShelfMenu {
               .items_center()
               .cursor_pointer()
               .hover((s) => s.bg(t.hover))
-              .tooltip([entry.name, endpoint, statusText, canJump ? "点击跳转其工作区" : null].filter(Boolean).join(" · "))
+              .tooltip([entry.name, entry.route ? `via ${entry.route.parentName}` : null, endpoint, statusText, canJump ? "点击跳转其工作区" : null].filter(Boolean).join(" · "))
               .on_click(() => {
                 if (!canJump) return;
                 const target = entry.mine.find((s) => s.active) ?? entry.mine[0];
+                setRelayScope(entry.route ? entry.route.parentName : null);
                 closeOverlay(this.overlayId);
                 if (target) run("space.select", { id: target.id });
               })
@@ -937,6 +1017,16 @@ export class SpaceList {
     this.writingPins = new Set();
     this.restoringPins = new Set();
     this.prevAgentStatus = new Map();
+    this.localCoreId = null;
+    this.discoveryInFlight = new Set();
+    this.autoBridgeInFlight = new Set();
+    this.connectingRelayIds = new Set();
+    this.bridgeFailCooldown = new Map();
+    this.lastRelayRefreshToken = Number(shared("relay.refresh") ?? 0);
+    this.lastSeenScope = relayScope();
+    // Hydrate persisted relay routes from localStorage into shared state on boot
+    const bootRoutes = relayRoutes();
+    if (!shared("relay.routes") && Object.keys(bootRoutes).length > 0) saveRelayRoutes(bootRoutes, false);
 
     try {
       const saved = JSON.parse(localStorage.getItem("recent.completed.v1") ?? "[]");
@@ -1218,9 +1308,14 @@ export class SpaceList {
     }
     if (sp.machine) {
       const mInfo = this.machines.find((k) => k.name === sp.machine) ?? this.reconnecting[sp.machine]?.machine;
+      const mRoute = resolveRelayRoute(sp.machine, mInfo, this.machines);
+      const targetScope = mRoute ? mRoute.parentName : null;
+      if (relayScope() !== targetScope) setRelayScope(targetScope);
       if (this.machineShelfReason(sp.machine, mInfo, false) !== null) {
         openOverlay({ mod: MOD, kind: "popup", width: 276, height: 320, props: { machineShelf: true } });
       }
+    } else if (relayScope() !== null) {
+      setRelayScope(null);
     }
     this.collapsedActive.delete(sp.id);
     this.manualExpanded.add(sp.id);
@@ -1274,9 +1369,14 @@ export class SpaceList {
     }
     if (sp.machine) {
       const mInfo = this.machines.find((k) => k.name === sp.machine) ?? this.reconnecting[sp.machine]?.machine;
+      const mRoute = resolveRelayRoute(sp.machine, mInfo, this.machines);
+      const targetScope = mRoute ? mRoute.parentName : null;
+      if (relayScope() !== targetScope) setRelayScope(targetScope);
       if (this.machineShelfReason(sp.machine, mInfo, false) !== null) {
         openOverlay({ mod: MOD, kind: "popup", width: 276, height: 320, props: { machineShelf: true } });
       }
+    } else if (relayScope() !== null) {
+      setRelayScope(null);
     }
     this.collapsedActive.delete(sp.id);
     this.manualExpanded.add(sp.id);
@@ -1682,8 +1782,9 @@ export class SpaceList {
     for (const m of allMachines) {
       const key = foldKey(m);
       const machine = m ? (this.machines.find((k) => k.name === m) ?? this.reconnecting[m]?.machine) : null;
+      const route = m ? resolveRelayRoute(m, machine, this.machines) : null;
       const prof = profs[key] ?? {};
-      const kind = DEVICE_KIND_IDS.has(prof.kind) ? prof.kind : inferKind(m, machine);
+      const kind = DEVICE_KIND_IDS.has(prof.kind) ? prof.kind : inferKind(m, machine, route);
       let color = prof.tone;
       if (!color) {
         const pref = preferredTone(kind);
@@ -1696,6 +1797,7 @@ export class SpaceList {
   }
 
   checkNew(cx) {
+    this.syncScope(cx);
     const now = Date.now();
     const sp = spaces(), ms = machines();
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
@@ -1790,9 +1892,164 @@ export class SpaceList {
           }
           if (repaired) this.save("machines.reconnecting", this.reconnecting);
           this.refreshLatencies(cx);
+          const scope = relayScope();
+          if (scope) {
+            const roots = directScopeRoots(known, spaces());
+            if (!roots.includes(scope)) setRelayScope(null);
+            else this.ensureScopeDiscovery(scope, cx);
+          }
         }
       } catch {}
       cx.notify();
+    });
+  }
+
+  // Called reactively on render & timer so bottom-left Scope Switcher changes take effect immediately
+  syncScope(cx) {
+    if (checking() || !this.persist) return;
+    const tok = Number(shared("relay.refresh") ?? 0);
+    if (tok !== this.lastRelayRefreshToken) {
+      this.lastRelayRefreshToken = tok;
+      this.refreshMachines(cx);
+    }
+    const scope = relayScope();
+    if (scope !== this.lastSeenScope) {
+      this.lastSeenScope = scope;
+      if (scope) this.ensureScopeDiscovery(scope, cx);
+    }
+  }
+
+  ensureScopeDiscovery(scope, cx, force = false) {
+    if (!scope || checking() || !this.persist) return;
+    const parent = this.machines.find((m) => m.name === scope) ?? null;
+    if (!parent || parent.state !== "connected" || parent.via || isBridgedMachine(scope, parent, this.machines)) return;
+    if (this.discoveryInFlight.has(scope)) return;
+    const prev = relayDiscoveryState()[scope] ?? null;
+    if (!force && prev?.status === "ok" && Date.now() - (prev.at ?? 0) < DISCOVERY_TTL_MS) {
+      this.autoBridgeScope(parent, prev.items ?? [], cx, false);
+      return;
+    }
+
+    this.discoveryInFlight.add(scope);
+    if (!prev || force) {
+      setParentDiscoveryState(scope, {
+        status: "loading",
+        error: null,
+        items: prev?.items ?? [],
+        at: prev?.at ?? 0,
+      });
+      cx.notify();
+    }
+
+    cx.spawn(async (cx) => {
+      try {
+        if (!this.localCoreId) this.localCoreId = await readLocalCoreId();
+        const allLocal = (await readAllLocalMachines()) ?? this.machines;
+        const result = await probeParentDownstream(parent, this.localCoreId, allLocal);
+        setParentDiscoveryState(scope, { ...result, at: Date.now() });
+        cx.notify();
+        if (result.status === "ok" && result.items.length > 0) {
+          this.autoBridgeScope(parent, result.items, cx, force);
+        }
+      } catch (e) {
+        setParentDiscoveryState(scope, {
+          status: "error",
+          error: String(e?.message ?? e ?? "探测失败"),
+          items: prev?.items ?? [],
+          at: Date.now(),
+        });
+        cx.notify();
+      } finally {
+        this.discoveryInFlight.delete(scope);
+      }
+    });
+  }
+
+  autoBridgeScope(parentMachine, items, cx, force = false) {
+    const scope = parentMachine?.name;
+    if (!scope || !Array.isArray(items) || !items.length) return;
+    if (this.autoBridgeInFlight.has(scope)) return;
+    const dismissed = dismissedRelayIds();
+    const now = Date.now();
+    const queue = items.filter((item) => {
+      if (!item || item.eligibility !== "connectable" || item.localName) return false;
+      if (!force && dismissed[item.id]) return false;
+      const failKey = `${scope}:${item.id}`;
+      const cool = this.bridgeFailCooldown.get(failKey);
+      if (!force && cool && now - cool.at < AUTO_CONNECT_FAIL_COOLDOWN_MS) return false;
+      return true;
+    });
+    if (!queue.length) return;
+
+    this.autoBridgeInFlight.add(scope);
+    cx.spawn(async (cx) => {
+      try {
+        for (let i = 0; i < queue.length; i++) {
+          const item = queue[i];
+          const failKey = `${scope}:${item.id}`;
+          // Re-check latest local machines before each sequential registration
+          const allLocal = (await readAllLocalMachines()) ?? this.machines;
+          if (allLocal.some((m) => m.id && m.id === item.id)) continue;
+
+          this.connectingRelayIds.add(item.id);
+          this.bridgeFailCooldown.delete(failKey);
+          cx.notify();
+          try {
+            const res = await registerRelayMachine(parentMachine, item, allLocal);
+            if (res.ok) {
+              const cur = relayDiscoveryState()[scope];
+              if (cur?.items) {
+                setParentDiscoveryState(scope, {
+                  items: cur.items.map((x) => (x.id === item.id ? { ...x, localName: res.localName, eligibility: "registered" } : x)),
+                });
+              }
+              this.refreshMachines(cx);
+            } else {
+              this.bridgeFailCooldown.set(failKey, { at: Date.now(), error: res.error || "连接失败" });
+            }
+          } catch (e) {
+            this.bridgeFailCooldown.set(failKey, { at: Date.now(), error: String(e?.message ?? e ?? "连接失败") });
+          } finally {
+            this.connectingRelayIds.delete(item.id);
+            cx.notify();
+          }
+          if (i < queue.length - 1) await waitMs(cx, 250);
+        }
+      } finally {
+        this.autoBridgeInFlight.delete(scope);
+      }
+    });
+  }
+
+  retryRelayItem(parentName, item, cx) {
+    if (!parentName || !item || this.connectingRelayIds.has(item.id)) return;
+    const parentMachine = this.machines.find((m) => m.name === parentName) ?? null;
+    if (!parentMachine || parentMachine.state !== "connected") return;
+    setRelayIdDismissed(item.id, false);
+    this.bridgeFailCooldown.delete(`${parentName}:${item.id}`);
+    this.connectingRelayIds.add(item.id);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const allLocal = (await readAllLocalMachines()) ?? this.machines;
+        const res = await registerRelayMachine(parentMachine, item, allLocal);
+        if (res.ok) {
+          const cur = relayDiscoveryState()[parentName];
+          if (cur?.items) {
+            setParentDiscoveryState(parentName, {
+              items: cur.items.map((x) => (x.id === item.id ? { ...x, localName: res.localName, eligibility: "registered" } : x)),
+            });
+          }
+          this.refreshMachines(cx);
+        } else {
+          this.bridgeFailCooldown.set(`${parentName}:${item.id}`, { at: Date.now(), error: res.error || "连接失败" });
+        }
+      } catch (e) {
+        this.bridgeFailCooldown.set(`${parentName}:${item.id}`, { at: Date.now(), error: String(e?.message ?? e ?? "连接失败") });
+      } finally {
+        this.connectingRelayIds.delete(item.id);
+        cx.notify();
+      }
     });
   }
 
@@ -1920,13 +2177,14 @@ export class SpaceList {
 
   refreshLatencies(cx, periodic = false) {
     const connected = this.machines.filter((m) => m.state === "connected");
-    const keys = new Set(connected.map(latencyKey));
+    const keyOf = (m) => latencyKey(m, resolveRelayRoute(m.name, m, this.machines));
+    const keys = new Set(connected.map(keyOf));
     for (const key of this.latency.keys()) {
       if (!keys.has(key)) this.latency.delete(key);
     }
     const now = Date.now();
     for (const machine of connected) {
-      const key = latencyKey(machine);
+      const key = keyOf(machine);
       if (this.latencyInFlight.has(key)) continue;
       const existing = this.latency.get(key);
       if (!periodic && existing) continue;
@@ -1934,7 +2192,7 @@ export class SpaceList {
       this.latencyInFlight.add(key);
       cx.spawn(async (cx) => {
         let pending = null;
-        const stillConnected = () => this.machines.some((m) => m.state === "connected" && latencyKey(m) === key);
+        const stillConnected = () => this.machines.some((m) => m.state === "connected" && keyOf(m) === key);
         try {
           const prev = this.latency.get(key);
           const avg = prev?.samples?.length ? averageLatency(prev.samples) : null;
@@ -1979,16 +2237,17 @@ export class SpaceList {
     }
   }
 
-  // Instant 1-click live SSH RPC re-ping triggered directly from a machine's latency badge
+  // Instant 1-click live Core RPC re-ping triggered directly from a machine's latency badge
   probeMachineNow(machine, cx) {
     if (!machine || machine.state !== "connected") return;
-    const key = latencyKey(machine);
+    const keyOf = (m) => latencyKey(m, resolveRelayRoute(m.name, m, this.machines));
+    const key = keyOf(machine);
     if (this.latencyInFlight.has(key)) return;
     this.latencyInFlight.add(key);
     cx.notify();
     cx.spawn(async (cx) => {
       let pending = null;
-      const stillConnected = () => this.machines.some((m) => m.state === "connected" && latencyKey(m) === key);
+      const stillConnected = () => this.machines.some((m) => m.state === "connected" && keyOf(m) === key);
       try {
         const res = await measureCoreRpc(machine.name, cx);
         pending = res.pending;
@@ -2023,29 +2282,38 @@ export class SpaceList {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const ask = async (args) => {
-          const r = await hc([...args, "--json"]);
-          if (r.code !== 0) {
-            let error;
-            try { error = JSON.parse(r.stdout || r.stderr).error?.message; } catch {}
-            throw new Error(error || r.stderr || r.stdout || "Couldn't connect.");
+        const route = resolveRelayRoute(name, machine, this.machines);
+        if (route?.managed) {
+          const res = await safeReconnectRelayMachine(machine, route);
+          if (!res.ok) throw new Error(res.error || "Couldn't reconnect relay.");
+          this.foldState[foldKey(name)] = false;
+          this.save("machines.foldState", this.foldState);
+          delete this.reconnecting[name];
+        } else {
+          const ask = async (args) => {
+            const r = await hc([...args, "--json"]);
+            if (r.code !== 0) {
+              let error;
+              try { error = JSON.parse(r.stdout || r.stderr).error?.message; } catch {}
+              throw new Error(error || r.stderr || r.stdout || "Couldn't connect.");
+            }
+          };
+          if (!state.removed) {
+            await ask(["machine", "rm", name]);
+            state.removed = true;
+            this.save("machines.reconnecting", this.reconnecting);
           }
-        };
-        if (!state.removed) {
-          await ask(["machine", "rm", name]);
-          state.removed = true;
-          this.save("machines.reconnecting", this.reconnecting);
+          const args = ["machine", "add"];
+          if (machine.via) args.push("--via", machine.target);
+          else args.push(machine.target);
+          args.push("--name", name);
+          if (machine.session) args.push("--session", machine.session);
+          if (machine.temporary) args.push("--temp");
+          await ask(args);
+          this.foldState[foldKey(name)] = false;
+          this.save("machines.foldState", this.foldState);
+          delete this.reconnecting[name];
         }
-        const args = ["machine", "add"];
-        if (machine.via) args.push("--via", machine.target);
-        else args.push(machine.target);
-        args.push("--name", name);
-        if (machine.session) args.push("--session", machine.session);
-        if (machine.temporary) args.push("--temp");
-        await ask(args);
-        this.foldState[foldKey(name)] = false;
-        this.save("machines.foldState", this.foldState);
-        delete this.reconnecting[name];
       } catch (e) {
         state.error = String(e.message ?? e);
         state.busy = false;
@@ -2140,17 +2408,19 @@ export class SpaceList {
     openOverlay({ mod: "menu", kind: "popup", width: 220, props: { tab: "pane", target: { pane: p.pane, terminal: p.terminal } } });
   }
 
-  openMachineMenu(m, machine, visual) {
+  openMachineMenu(m, machine, visual, route = null) {
     openOverlay({
       mod: MOD,
       kind: "popup",
-      width: 224,
-      height: m ? 392 : 360,
+      width: 236,
+      height: m ? (route?.managed ? 448 : (!machine?.via ? 426 : 392)) : 360,
       props: {
         machineMenu: {
           name: m,
           host: machine?.host ?? null,
           target: machine?.target ?? null,
+          via: Boolean(machine?.via),
+          route: route ?? null,
           defaultKind: visual.kind,
           defaultTone: visual.tone,
         },
@@ -2652,6 +2922,8 @@ export class SpaceList {
       item.inSplit && item.tab.named ? item.tab.name : null,
     ].filter(Boolean);
     const locText = locParts.join(" · ");
+    const cardMachine = item.space.machine ? this.machines.find((k) => k.name === item.space.machine) : null;
+    const cardRoute = item.space.machine ? resolveRelayRoute(item.space.machine, cardMachine, this.machines) : null;
     const metricText = item.progress !== null ? `${item.progress}%` : item.ageText;
     const cachedSummary = item.pane.terminal ? this.summaries[item.pane.terminal]?.text : "";
     const summaryText = cachedSummary || item.reportMsg || "";
@@ -2678,7 +2950,7 @@ export class SpaceList {
       .border_1()
       .flex_none()
       .cursor_pointer()
-      .tooltip([item.title, summaryText, locText, item.blockKind].filter(Boolean).join(" · "))
+      .tooltip([item.title, summaryText, locText, cardRoute ? `↳ ${cardRoute.parentName}` : null, item.blockKind].filter(Boolean).join(" · "))
       // Only the focused item paints an elevated surface & border; resting items keep a transparent 1px border
       .when(isHero, (el) => el
         .bg(dark ? t.raised : t.background)
@@ -4043,7 +4315,15 @@ export class SpaceList {
     }
 
     const profs = profiles();
+    const rawScope = relayScope();
+    const scopeRoots = directScopeRoots(this.machines, sp);
+    const activeScope = rawScope && (!this.machinesLoaded || scopeRoots.includes(rawScope)) ? rawScope : null;
+
     const allMachines = [null, ...remoteRaw].sort((a, b) => {
+      if (activeScope) {
+        if (a === activeScope && b !== activeScope) return -1;
+        if (b === activeScope && a !== activeScope) return 1;
+      }
       const pa = Boolean(profs[foldKey(a)]?.pinned), pb = Boolean(profs[foldKey(b)]?.pinned);
       if (pa !== pb) return pb - pa;
       const ha = rows.some((r) => (r.w.machine ?? null) === a), hb = rows.some((r) => (r.w.machine ?? null) === b);
@@ -4052,50 +4332,76 @@ export class SpaceList {
       if (b === null) return 1;
       return a.localeCompare(b);
     });
-    const visibleMachines = filtering
-      ? allMachines.filter((m) => rows.some((r) => (r.w.machine ?? null) === m))
-      : allMachines;
     const visuals = this.resolveVisuals(allMachines);
+    const machineByName = new Map(this.machines.map((k) => [k.name, k]));
+    const routeByName = new Map();
+    for (const m of allMachines) {
+      if (!m) continue;
+      const machine = machineByName.get(m) ?? this.reconnecting[m]?.machine;
+      const route = resolveRelayRoute(m, machine, this.machines);
+      if (route) routeByName.set(m, route);
+    }
 
-    const primaryMachines = [];
-    const shelvedEntries = [];
-    for (const m of visibleMachines) {
-      const mine = rows.filter((r) => (r.w.machine ?? null) === m);
+    // Archive shelf is global across ALL machines (direct + bridged, uncategorized)
+    const globalShelvedEntries = [];
+    const shelvedNames = new Set();
+    for (const m of allMachines) {
+      if (!m) continue;
+      const mine = allRows.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
-      const machine = this.machines.find((k) => k.name === m) ?? repair?.machine;
+      const machine = machineByName.get(m) ?? repair?.machine;
       const hasActive = mine.some((r) => r.w.active);
       const reason = filtering ? null : this.machineShelfReason(m, machine, hasActive);
-      if (reason) {
-        const rebuilt = this.rebuilt(machine) || !!repair;
-        const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
-        const mStatus = maxStatus(...mine.map((r) => snap.spaceStatusMap.get(r.w.id)));
-        const needsAttn = Boolean(rebuilt || login || mStatus === "blocked");
-        shelvedEntries.push({ m, reason, machine, repair, mine, hasActive, rebuilt, login, mStatus, needsAttn });
-      } else {
-        primaryMachines.push(m);
-      }
+      if (!reason) continue;
+      const rebuilt = this.rebuilt(machine) || !!repair;
+      const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
+      const mStatus = maxStatus(...mine.map((r) => snap.spaceStatusMap.get(r.w.id)));
+      const needsAttn = Boolean(rebuilt || login || mStatus === "blocked");
+      globalShelvedEntries.push({ m, reason, machine, repair, mine, hasActive, rebuilt, login, mStatus, needsAttn });
+      shelvedNames.add(m);
     }
-    shelvedEntries.sort((a, b) => (b.needsAttn - a.needsAttn)
+    globalShelvedEntries.sort((a, b) => (b.needsAttn - a.needsAttn)
       || ((a.reason === "manual" ? 0 : 1) - (b.reason === "manual" ? 0 : 1))
       || a.m.localeCompare(b.m));
+
+    // Scope filter:
+    // - null ("This computer"): local machine + direct HC machines (excludes bridged children)
+    // - "<parent>" (e.g. "company"): that jump host + bridged machines belonging to it
+    const inActiveScope = (m) => {
+      if (filtering) return true;
+      if (activeScope === null) {
+        if (m === null) return true;
+        return !routeByName.has(m);
+      }
+      if (m === activeScope) return true;
+      const route = m ? routeByName.get(m) : null;
+      return Boolean(route && route.parentName === activeScope);
+    };
+
+    const visibleMachines = filtering
+      ? allMachines.filter((m) => rows.some((r) => (r.w.machine ?? null) === m))
+      : allMachines.filter(inActiveScope);
+
+    const primaryMachines = visibleMachines.filter((m) => !m || !shelvedNames.has(m));
 
     const dark = luminance(t?.chrome) < 0.2;
     const monoFont = settings()?.font_family ?? "JetBrains Mono";
     const fgBase = typeof t?.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
 
-    // Pure monospace SSH RPC latency readout (calm dim for normal latency; alert red ONLY >= 200ms; 1-click re-ping)
-    const latencyReadout = (machine, lat, inFlight) => {
+    // Pure monospace Core RPC latency readout (calm dim for normal latency; alert red ONLY >= 200ms; 1-click re-ping)
+    const latencyReadout = (machine, lat, inFlight, route = null) => {
       const ms = lat?.ms ?? null;
       const isHigh = ms !== null && ms >= 200;
       const latColor = inFlight ? t.accent : isHigh ? t.ansi1 : t.dim;
       const samplesStr = lat?.samples?.length
         ? lat.samples.map((s) => `${Math.round(calibrateLatency(s))}ms`).join(" / ")
         : "";
+      const viaHint = route ? ` · 经由 ${route.parentName}` : "";
       const tip = inFlight
         ? `正在测速 ${machine.name}…`
         : ms !== null
-          ? `SSH 延迟 ${formatLatency(ms)}${samplesStr ? ` · 近 ${lat.samples.length} 次: ${samplesStr}` : ""} · 点击立即测速`
-          : `点击探测 ${machine.name} SSH 延迟`;
+          ? `Core RPC RTT ${formatLatency(ms)}${viaHint}${samplesStr ? ` · 近 ${lat.samples.length} 次: ${samplesStr}` : ""} · 点击立即测速`
+          : `点击探测 ${machine.name} Core RPC 延迟`;
 
       return h_flex()
         .id(`machine-lat-${machine.name}`)
@@ -4145,7 +4451,10 @@ export class SpaceList {
       const mKey = foldKey(m);
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
-      const machine = this.machines.find((k) => k.name === m) ?? repair?.machine;
+      const machine = machineByName.get(m) ?? repair?.machine;
+      const route = m ? (routeByName.get(m) ?? null) : null;
+      const parentMachine = route ? (machineByName.get(route.parentName) ?? null) : null;
+      const parentOffline = Boolean(route && parentMachine && parentMachine.state !== "connected");
       const connected = !m || machine?.state === "connected";
       const rebuilt = this.rebuilt(machine) || !!repair;
       const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
@@ -4158,11 +4467,19 @@ export class SpaceList {
       const urgencyStatus = mStatus && mStatus !== "idle" ? mStatus : null;
       const label = m ?? (window()?.platform === "macos" ? "This Mac" : "This computer");
       const tag = m ? (DEVICE_TAG[vis.kind] ?? "VPS") : null;
-      const endpoint = cleanEndpoint(machine?.target);
+      const endpoint = displayTarget(machine, route);
       const hostHint = machine?.host && machine.host !== m ? `${machine.host}${endpoint ? ` · ${endpoint}` : ""}` : endpoint;
-      const stateText = rebuilt ? (repair?.error || "Rebuilt") : login ? "Needs login" : !connected ? (machine?.state ?? "offline").replace(/_/g, " ") : lingerWarn ? "Stops on logout" : "";
+      const stateText = rebuilt
+        ? (repair?.error || "Rebuilt")
+        : login
+          ? "Needs login"
+          : !connected
+            ? (route && parentOffline ? `跳板 ${route.parentName} 离线` : (machine?.state ?? "offline").replace(/_/g, " "))
+            : lingerWarn
+              ? "Stops on logout"
+              : "";
       const subText = m ? (stateText || endpoint || machine?.host || "Remote machine") : (window()?.platform === "macos" ? "macOS · localhost" : "localhost");
-      const latKeyStr = m && connected && machine ? latencyKey(machine) : null;
+      const latKeyStr = m && connected && machine ? latencyKey(machine, route) : null;
       const lat = latKeyStr && !stateText ? this.latency.get(latKeyStr) : null;
       const latInFlight = Boolean(latKeyStr && this.latencyInFlight.has(latKeyStr));
       const latText = lat ? formatLatency(lat.ms) : null;
@@ -4177,7 +4494,14 @@ export class SpaceList {
       const tip = login
         ? `${m} needs login: run ${login}`
         : m
-          ? [m, tag, hostHint, latText ? `${latText} SSH RPC` : null, connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText, "拖拽向下或右键收纳"].filter(Boolean).join(" · ")
+          ? [
+              m,
+              route ? `↳ ${route.parentName}` : tag,
+              hostHint,
+              latText ? `${latText} Core RPC` : null,
+              connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText,
+              "拖拽向下或右键收纳",
+            ].filter(Boolean).join(" · ")
           : `${label} · ${subText}`;
 
       // Full-width hairline aligned flush with left/right edges of highlight boxes;
@@ -4186,6 +4510,26 @@ export class SpaceList {
         const hideDivider = prevBottomHighlighted || isFoldedFocusCard || isHovered;
         out.push(div().w_full().my(4).h(1).flex_none().bg(t.border).opacity(hideDivider ? 0 : (dark ? 0.55 : 0.75)));
       }
+
+      const line2 = route && !stateText
+        ? h_flex().min_w(0).items_center().gap(3)
+          .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.muted).child(`↳ ${route.parentName}`))
+          .when(Boolean(endpoint), (e) => e
+            .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
+            .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim).child(endpoint)))
+          .when(Boolean(m && connected && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight, route)))
+        : route && stateText
+          ? h_flex().min_w(0).items_center().gap(3)
+            .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.muted).child(`↳ ${route.parentName}`))
+            .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
+            .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
+              .text_color((rebuilt || login || lingerWarn || parentOffline) ? t.blocked : t.dim)
+              .child(stateText))
+          : h_flex().min_w(0).items_center().gap(2)
+            .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
+              .text_color(m && (rebuilt || login || lingerWarn) ? t.blocked : t.dim)
+              .child(subText))
+            .when(Boolean(m && connected && !stateText && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight, null)));
 
       const head = h_flex()
         .id(`machine-${m ?? "local"}`)
@@ -4229,7 +4573,7 @@ export class SpaceList {
         }))
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
-          this.openMachineMenu(m, machine, vis);
+          this.openMachineMenu(m, machine, vis, route);
         })
         .when(collapsed, (el) => el.child(this.deviceBadge(vis.kind, hex, pipColor, pipRing, hasActive, t, 24)))
         .when(!collapsed, (el) => el
@@ -4248,12 +4592,8 @@ export class SpaceList {
                 .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                 .on_click((_ev, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); })
                 .child("⚠"))))
-            // Line 2: Pure monospace endpoint + pure monospace clickable SSH latency (zero pills/bars)
-            .child(h_flex().min_w(0).items_center().gap(2)
-              .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
-                .text_color(m && (rebuilt || login || lingerWarn) ? t.blocked : t.dim)
-                .child(subText))
-              .when(Boolean(m && connected && !stateText && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight)))))
+            // Line 2: Pure monospace lineage + endpoint + clickable Core RPC RTT (zero pills/bars)
+            .child(line2))
           .when(rebuilt, (e) => e.child(div().id(`machine-connect-${m}`).flex_none().px(8).h(22).rounded_full()
             .flex().items_center().justify_center()
             .bg(t.raised).border_1().border_color(t.border)
@@ -4317,8 +4657,99 @@ export class SpaceList {
       prevBottomHighlighted = renderMachine(primaryMachines[idx], idx, prevBottomHighlighted);
     }
 
-    // Publish shelf summary for the footer archive button without polluting the Spaces list
-    this.syncShelfMeta(shelvedEntries);
+    // In a remote scope (e.g. `company`), gracefully render transient connecting / retry / discovery status rows
+    if (!collapsed && !filtering && activeScope) {
+      const disc = relayDiscoveryState()[activeScope] ?? null;
+      const registeredIds = new Set(this.machines.map((k) => k.id).filter(Boolean));
+      const dismissed = dismissedRelayIds();
+      const pendingItems = (disc?.items ?? []).filter((it) => it && !it.localName && !registeredIds.has(it.id));
+
+      for (const item of pendingItems) {
+        const isConnecting = this.connectingRelayIds.has(item.id);
+        const failInfo = this.bridgeFailCooldown.get(`${activeScope}:${item.id}`) ?? null;
+        const isDismissed = Boolean(dismissed[item.id]);
+        const canRetry = !isConnecting && item.eligibility === "connectable";
+        const endpoint = item.via ? (item.host || "") : cleanEndpoint(item.target);
+        const statusText = isConnecting
+          ? "连接中…"
+          : failInfo
+            ? "连接失败 · 点此重试"
+            : isDismissed
+              ? "已断开 · 点此重连"
+              : item.eligibility === "offline_remote"
+                ? "远端离线"
+                : item.eligibility === "unsupported"
+                  ? "自定义通道"
+                  : item.eligibility === "invalid_target"
+                    ? "地址不受支持"
+                    : "准备连接…";
+        const pip = isConnecting ? t.working : failInfo ? t.blocked : t.dim;
+        const rowId = `relay-cand-${activeScope}-${item.id}`;
+        const isHovered = this.hoveredMachine === rowId;
+
+        if (out.length > 0) {
+          const hideDivider = prevBottomHighlighted || isHovered;
+          out.push(div().w_full().my(4).h(1).flex_none().bg(t.border).opacity(hideDivider ? 0 : (dark ? 0.55 : 0.75)));
+        }
+
+        out.push(h_flex()
+          .id(rowId)
+          .h(46)
+          .flex_none()
+          .my(1)
+          .px(8)
+          .border_1()
+          .border_color("#00000000")
+          .gap(9)
+          .items_center()
+          .rounded(9)
+          .when(canRetry, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
+          .tooltip([item.remoteName, `↳ ${activeScope}`, endpoint, failInfo?.error || statusText].filter(Boolean).join(" · "))
+          .on_hover((over, cx) => {
+            if (over) this.hoveredMachine = rowId;
+            else if (this.hoveredMachine === rowId) this.hoveredMachine = null;
+            cx.notify();
+          })
+          .when(canRetry, (el) => el.on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.retryRelayItem(activeScope, item, cx);
+          }))
+          .child(h_flex().w(18).flex_none().items_center().justify_center().opacity(0.6)
+            .child(svg(I("relay")).size(15.5).text_color(t.muted)))
+          .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(h_flex().gap(5.5).items_center()
+              .child(div().min_w(0).truncate().text_size(13).font_semibold().text_color(t.muted).child(item.remoteName || item.host || "node"))
+              .child(div().size(5.5).rounded_full().flex_none().bg(pip)))
+            .child(h_flex().min_w(0).items_center().gap(3)
+              .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.muted).child(`↳ ${activeScope}`))
+              .when(Boolean(endpoint), (e) => e
+                .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
+                .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim).child(endpoint)))
+              .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
+              .child(div().flex_none().font_family(monoFont).text_size(10.5)
+                .text_color(failInfo ? t.blocked : (isConnecting ? t.working : t.dim))
+                .child(statusText)))));
+        prevBottomHighlighted = isHovered;
+      }
+
+      if (disc?.status === "loading" && pendingItems.length === 0 && primaryMachines.length <= 1) {
+        out.push(h_flex().id(`relay-loading-${activeScope}`).h(28).px(10).gap(6).flex_none().items_center()
+          .font_family(monoFont).text_size(10.5).text_color(t.dim)
+          .child(`正在发现 ${activeScope} 的下游设备…`));
+      } else if (disc?.status === "error" && disc.error) {
+        out.push(h_flex().id(`relay-err-${activeScope}`).h(28).px(10).gap(6).flex_none().items_center().rounded(6)
+          .cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.ensureScopeDiscovery(activeScope, cx, true);
+          })
+          .child(div().flex_1().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim)
+            .child(`${disc.error} · 点击重试`)));
+      }
+    }
+
+    // Publish global shelf summary across ALL machines (direct + bridged) without polluting the Spaces list
+    this.syncShelfMeta(globalShelvedEntries);
 
     return out;
   }

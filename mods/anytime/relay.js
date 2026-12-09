@@ -1,0 +1,479 @@
+// Anytime — Safe 1-hop remote HC downstream discovery, provenance tracking & auto-bridging.
+//
+// Mental model:
+// - Bottom-left Scope Switcher acts as a perspective filter:
+//     * null ("This computer"): local machine + directly registered HC machines.
+//     * "<directMachine>" (e.g. "company"): that jump machine + its discovered/bridged downstream machines.
+// - Archive Shelf stays global across all registered machines (direct + bridged, uncategorized).
+// - All bridged routes run through local `mods/anytime/relay-ssh.sh` with strict allowlist validation,
+//   core.id cycle deduplication, post-add core.id verification, and staggered sequential connect.
+
+import { appHome, exec, hc, setShared, shared } from "herdr";
+
+const MOD = "anytime";
+const SPLIT_MARK = "__ANYTIME_SPLIT__";
+const NO_HC_MARK = "__ANYTIME_NO_HC__";
+const ROUTES_LS_KEY = "anytime.relay.routes.v1";
+
+const HC_NAME_RE = /^[a-z0-9][a-z0-9_.-]{0,31}$/;
+const TERM_ID_RE = /^t[0-9a-z]+$/;
+const SSH_TARGET_RE = /^(ssh:\/\/)?([A-Za-z0-9._-]+@)?(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(:[0-9]{1,5})?$/;
+
+export const DISCOVERY_TTL_MS = 30000;
+export const AUTO_CONNECT_FAIL_COOLDOWN_MS = 60000;
+
+export function relayScope() {
+  const s = shared("relay.scope");
+  return typeof s === "string" && s.length > 0 ? s : null;
+}
+
+export function setRelayScope(scope) {
+  const next = typeof scope === "string" && scope.length > 0 ? scope : null;
+  if (relayScope() === next) return;
+  setShared("relay.scope", next);
+}
+
+function readStoredRoutes() {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(ROUTES_LS_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    }
+  } catch {}
+  return {};
+}
+
+export function relayRoutes() {
+  const s = shared("relay.routes");
+  if (s && typeof s === "object" && !Array.isArray(s)) return s;
+  return readStoredRoutes();
+}
+
+export function saveRelayRoutes(next, persist = true) {
+  const clean = next && typeof next === "object" && !Array.isArray(next) ? { ...next } : {};
+  setShared("relay.routes", clean);
+  if (persist) {
+    try {
+      if (typeof localStorage !== "undefined") localStorage.setItem(ROUTES_LS_KEY, JSON.stringify(clean));
+    } catch {}
+  }
+}
+
+export function setRelayRoute(localName, route, persist = true) {
+  if (!localName) return;
+  const all = { ...relayRoutes() };
+  if (route == null) delete all[localName];
+  else all[localName] = route;
+  saveRelayRoutes(all, persist);
+}
+
+export function relayDiscoveryState() {
+  const d = shared("relay.discovery");
+  return d && typeof d === "object" && !Array.isArray(d) ? d : {};
+}
+
+export function setParentDiscoveryState(parentName, patch) {
+  if (!parentName) return;
+  const all = { ...relayDiscoveryState() };
+  if (patch == null) delete all[parentName];
+  else all[parentName] = { ...(all[parentName] ?? {}), ...patch };
+  setShared("relay.discovery", all);
+}
+
+export function dismissedRelayIds() {
+  const d = shared("relay.dismissed");
+  return d && typeof d === "object" && !Array.isArray(d) ? d : {};
+}
+
+export function setRelayIdDismissed(coreId, dismissed) {
+  if (!coreId) return;
+  const all = { ...dismissedRelayIds() };
+  if (dismissed) all[coreId] = Date.now();
+  else delete all[coreId];
+  setShared("relay.dismissed", all);
+}
+
+export function isValidHcName(name) {
+  if (typeof name !== "string" || !HC_NAME_RE.test(name)) return false;
+  if (TERM_ID_RE.test(name)) return false;
+  return true;
+}
+
+export function isValidSession(session) {
+  if (session == null || session === "") return true;
+  return isValidHcName(session);
+}
+
+export function isValidSshTarget(raw) {
+  if (typeof raw !== "string") return false;
+  const s = raw.trim();
+  if (!s || s.length > 256 || s.startsWith("-")) return false;
+  if (!SSH_TARGET_RE.test(s)) return false;
+  if (s.startsWith("ssh://")) {
+    const rest = s.slice(6);
+    if (!rest || rest.startsWith("-") || rest.includes("/")) return false;
+  } else if (s.includes("/")) {
+    return false;
+  }
+  const portMatch = /(?:\]|:)([0-9]{1,5})$/.exec(s);
+  if (portMatch && !/^[0-9A-Fa-f:]+$/.test(s.replace(/^[^@]+@/, ""))) {
+    const port = Number(portMatch[1]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+function shellSingleQuote(str) {
+  return `'${String(str).replace(/'/g, "'\\''")}'`;
+}
+
+export function relayAdapterPath() {
+  return `${appHome()}/mods/${MOD}/relay-ssh.sh`;
+}
+
+export function buildRelayViaCommand(jumpTarget, destTarget) {
+  if (!isValidSshTarget(jumpTarget) || !isValidSshTarget(destTarget)) return null;
+  const adapter = relayAdapterPath();
+  return `${shellSingleQuote(adapter)} ${shellSingleQuote(jumpTarget.trim())} ${shellSingleQuote(destTarget.trim())}`;
+}
+
+// Self-healing fallback: reconstruct parent/endpoint if a managed relay-ssh.sh registration
+// exists in `hc machine ls --json` even when shared/localStorage metadata was cleared.
+export function parseRelayViaTarget(target) {
+  if (typeof target !== "string" || !target.includes("relay-ssh.sh")) return null;
+  const m = /^'([^']*relay-ssh\.sh)'\s+'([^']+)'\s+'([^']+)'$/.exec(target.trim());
+  if (!m) return null;
+  return { adapterPath: m[1], parentTarget: m[2], displayEndpoint: m[3] };
+}
+
+export function resolveRelayRoute(machineName, machine, allMachines = []) {
+  if (!machineName) return null;
+  const stored = relayRoutes()[machineName] ?? null;
+  if (stored && stored.parentName) {
+    // Guard against alias reuse for a totally different core ID
+    if (machine?.id && stored.expectedCoreId && machine.id !== stored.expectedCoreId) return null;
+    return stored;
+  }
+  if (!machine?.via) return null;
+  const parsed = parseRelayViaTarget(machine.target);
+  if (!parsed) return null;
+  const parent = allMachines.find((k) => !k.via && k.target === parsed.parentTarget) ?? null;
+  return {
+    parentName: parent?.name ?? parsed.parentTarget,
+    parentId: parent?.id ?? null,
+    parentTarget: parsed.parentTarget,
+    expectedCoreId: machine.id ?? null,
+    remoteName: machineName,
+    displayEndpoint: parsed.displayEndpoint,
+    remoteHost: machine.host ?? null,
+    remoteSession: machine.session ?? null,
+    transport: "nested-ssh",
+    viaTarget: machine.target,
+    revision: 1,
+    managed: true,
+    inferred: true,
+  };
+}
+
+export function isBridgedMachine(machineName, machine, allMachines = []) {
+  return Boolean(resolveRelayRoute(machineName, machine, allMachines));
+}
+
+export function directScopeRoots(allMachines = [], allSpaces = []) {
+  const byName = new Map(allMachines.map((m) => [m.name, m]));
+  const names = new Set();
+  for (const m of allMachines) {
+    if (!m?.name || m.temporary) continue;
+    if (isBridgedMachine(m.name, m, allMachines)) continue;
+    names.add(m.name);
+  }
+  for (const s of allSpaces) {
+    if (!s?.machine) continue;
+    const m = byName.get(s.machine) ?? null;
+    if (isBridgedMachine(s.machine, m, allMachines)) continue;
+    names.add(s.machine);
+  }
+  return [...names].sort();
+}
+
+export function normalizeAliasSegment(raw) {
+  return String(raw ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_.-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/-+/g, "-")
+    .replace(/[-_.]+$/, "");
+}
+
+export function pickLocalRelayAlias(remoteName, parentName, usedNames) {
+  const taken = new Set(usedNames);
+  const direct = normalizeAliasSegment(remoteName).slice(0, 32);
+  if (isValidHcName(direct) && !taken.has(direct)) return direct;
+
+  const pSeg = normalizeAliasSegment(parentName).slice(0, 12) || "via";
+  const rSeg = direct || "node";
+  const combined = normalizeAliasSegment(`${pSeg}-${rSeg}`).slice(0, 32);
+  if (isValidHcName(combined) && !taken.has(combined)) return combined;
+
+  for (let i = 2; i <= 99; i++) {
+    const suffix = `-${i}`;
+    const candidate = `${combined.slice(0, 32 - suffix.length)}${suffix}`;
+    if (isValidHcName(candidate) && !taken.has(candidate)) return candidate;
+  }
+  return null;
+}
+
+function parseHcErr(res) {
+  const raw = (res?.stderr || res?.stdout || "").trim();
+  if (!raw) return `hc exited (${res?.code ?? "?"})`;
+  try {
+    const body = JSON.parse(raw);
+    const err = body?.error;
+    if (err?.message) return err.message;
+  } catch {}
+  return raw.split("\n")[0].slice(0, 160);
+}
+
+export async function readLocalCoreId() {
+  const res = await hc(["server", "status", "--json"]);
+  if (res.code !== 0) return null;
+  try {
+    return JSON.parse(res.stdout)?.core?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function readAllLocalMachines() {
+  const res = await hc(["machine", "ls", "--json"]);
+  if (res.code !== 0) return null;
+  try {
+    return JSON.parse(res.stdout)?.machines ?? [];
+  } catch {
+    return null;
+  }
+}
+
+// Single bounded read-only discovery probe over the existing HC link to `parentMachine`.
+// Uses non-login POSIX PATH lookup + `$HOME/.local/bin/hc` fallback (verified on macOS + Linux/PVE).
+export async function probeParentDownstream(parentMachine, localCoreId, allLocalMachines) {
+  const parentName = parentMachine?.name;
+  if (!parentName || parentMachine.state !== "connected") {
+    return { status: "error", error: "跳板机当前离线", items: [], parentId: parentMachine?.id ?? null };
+  }
+  if (parentMachine.via) {
+    return { status: "error", error: "当前跳板为自定义通道，暂不支持自动发现", items: [], parentId: parentMachine.id ?? null };
+  }
+  if (!isValidSession(parentMachine.session)) {
+    return { status: "error", error: "跳板机 session 名称无效", items: [], parentId: parentMachine.id ?? null };
+  }
+
+  const sessPrefix = parentMachine.session ? `HC_SESSION=${shellSingleQuote(parentMachine.session)} ` : "";
+  const probeScript = [
+    'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"',
+    `[ -x "$p" ] || { echo "${NO_HC_MARK}" >&2; exit 127; }`,
+    `${sessPrefix}"$p" server status --json`,
+    `printf "\\n${SPLIT_MARK}\\n"`,
+    `${sessPrefix}"$p" machine ls --json`,
+  ].join("; ");
+
+  const res = await exec("/bin/sh", ["-c", probeScript], { on: parentName, timeout: 8000 });
+  if (res.code !== 0) {
+    if ((res.stderr || "").includes(NO_HC_MARK)) {
+      return { status: "error", error: "远端未检测到 hc", items: [], parentId: parentMachine.id ?? null };
+    }
+    return { status: "error", error: parseHcErr(res), items: [], parentId: parentMachine.id ?? null };
+  }
+
+  const parts = (res.stdout || "").split(SPLIT_MARK);
+  if (parts.length < 2) {
+    return { status: "error", error: "远端返回格式异常", items: [], parentId: parentMachine.id ?? null };
+  }
+
+  let statusDoc = null;
+  let lsDoc = null;
+  try {
+    statusDoc = JSON.parse(parts[0].trim());
+    lsDoc = JSON.parse(parts[1].trim());
+  } catch {
+    return { status: "error", error: "远端 JSON 解析失败", items: [], parentId: parentMachine.id ?? null };
+  }
+
+  const observedParentId = statusDoc?.core?.id ?? null;
+  if (parentMachine.id && observedParentId && observedParentId !== parentMachine.id) {
+    return { status: "error", error: "远端核心身份与当前连接不一致", items: [], parentId: observedParentId };
+  }
+
+  const localById = new Map();
+  for (const lm of allLocalMachines ?? []) {
+    if (lm?.id) localById.set(lm.id, lm);
+  }
+
+  const rawMachines = Array.isArray(lsDoc?.machines) ? lsDoc.machines : [];
+  const items = [];
+  const seenIds = new Set();
+
+  for (const d of rawMachines) {
+    if (!d || d.temporary || !d.id || typeof d.id !== "string") continue;
+    if (localCoreId && d.id === localCoreId) continue; // Eliminate cycles pointing back to This Mac
+    if (observedParentId && d.id === observedParentId) continue;
+    if (seenIds.has(d.id)) continue;
+    seenIds.add(d.id);
+
+    const existing = localById.get(d.id) ?? null;
+    if (existing) {
+      const route = resolveRelayRoute(existing.name, existing, allLocalMachines);
+      if (!route) {
+        // Already registered directly on this computer — never duplicate as a bridged entry
+        continue;
+      }
+      if (route.parentName === parentName || (observedParentId && route.parentId === observedParentId)) {
+        // Refresh stored provenance endpoint/host if still matching the same core.id
+        if (route.inferred || route.displayEndpoint !== d.target || route.remoteHost !== d.host) {
+          setRelayRoute(existing.name, {
+            ...route,
+            parentName,
+            parentId: observedParentId ?? parentMachine.id ?? route.parentId ?? null,
+            parentTarget: parentMachine.target ?? route.parentTarget,
+            expectedCoreId: d.id,
+            remoteName: d.name || route.remoteName,
+            displayEndpoint: d.via ? (d.host || d.name || route.displayEndpoint) : (d.target || route.displayEndpoint),
+            remoteHost: d.host ?? route.remoteHost ?? null,
+            remoteSession: d.session ?? null,
+            inferred: false,
+          });
+        }
+        items.push({
+          remoteName: d.name,
+          id: d.id,
+          host: d.host ?? null,
+          target: d.target ?? "",
+          session: d.session ?? null,
+          via: Boolean(d.via),
+          remoteState: d.state ?? "unknown",
+          localName: existing.name,
+          eligibility: "registered",
+        });
+      }
+      continue;
+    }
+
+    let eligibility = "connectable";
+    if (d.via) eligibility = "unsupported";
+    else if (d.state !== "connected") eligibility = "offline_remote";
+    else if (!isValidSshTarget(parentMachine.target) || !isValidSshTarget(d.target) || !isValidSession(d.session)) {
+      eligibility = "invalid_target";
+    }
+
+    items.push({
+      remoteName: d.name,
+      id: d.id,
+      host: d.host ?? null,
+      target: d.target ?? "",
+      session: d.session ?? null,
+      via: Boolean(d.via),
+      remoteState: d.state ?? "unknown",
+      localName: null,
+      eligibility,
+    });
+  }
+
+  return {
+    status: "ok",
+    error: null,
+    parentId: observedParentId ?? parentMachine.id ?? null,
+    items,
+  };
+}
+
+// Register a validated downstream machine via local `relay-ssh.sh`, then verify returned core.id.
+export async function registerRelayMachine(parentMachine, item, allLocalMachines) {
+  if (!parentMachine || !item) return { ok: false, error: "参数无效" };
+  if (item.via) return { ok: false, error: "不支持自动重放远端自定义通道" };
+  if (!isValidSshTarget(parentMachine.target) || !isValidSshTarget(item.target) || !isValidSession(item.session)) {
+    return { ok: false, error: "目标地址或会话名未通过安全校验" };
+  }
+
+  const viaCmd = buildRelayViaCommand(parentMachine.target, item.target);
+  if (!viaCmd) return { ok: false, error: "无法构建安全借道命令" };
+
+  const usedNames = (allLocalMachines ?? []).map((m) => m.name).filter(Boolean);
+  const localName = pickLocalRelayAlias(item.remoteName, parentMachine.name, usedNames);
+  if (!localName) return { ok: false, error: "无法分配合法本地别名" };
+
+  const args = ["machine", "add", "--via", viaCmd, "--name", localName];
+  if (item.session) args.push("--session", item.session);
+  args.push("--json");
+
+  const res = await hc(args);
+  if (res.code !== 0) {
+    return { ok: false, error: parseHcErr(res) };
+  }
+
+  // Post-add identity verification (prevents misrouted core from staying registered)
+  const after = await readAllLocalMachines();
+  const added = after?.find((m) => m.name === localName) ?? null;
+  if (!added) {
+    return { ok: false, error: "注册后未能确认新机器状态" };
+  }
+  if (item.id && added.id && added.id !== item.id) {
+    await hc(["machine", "rm", localName, "--json"]);
+    return { ok: false, error: "目标核心 ID 与预期不符，已自动撤销" };
+  }
+
+  const route = {
+    parentName: parentMachine.name,
+    parentId: parentMachine.id ?? null,
+    parentTarget: parentMachine.target,
+    expectedCoreId: item.id ?? added.id ?? null,
+    remoteName: item.remoteName || localName,
+    displayEndpoint: item.target,
+    remoteHost: item.host ?? added.host ?? null,
+    remoteSession: item.session ?? null,
+    transport: "nested-ssh",
+    viaTarget: viaCmd,
+    revision: Date.now(),
+    managed: true,
+    addedAt: Date.now(),
+  };
+  setRelayRoute(localName, route);
+  setRelayIdDismissed(route.expectedCoreId, false);
+  return { ok: true, localName, machine: added, route };
+}
+
+export async function disconnectRelayMachine(localName, expectedCoreId = null) {
+  if (!localName) return { ok: false, error: "缺少机器名" };
+  const route = relayRoutes()[localName] ?? null;
+  const idToDismiss = expectedCoreId || route?.expectedCoreId || null;
+  const res = await hc(["machine", "rm", localName, "--json"]);
+  if (res.code !== 0) return { ok: false, error: parseHcErr(res) };
+  setRelayRoute(localName, null);
+  if (idToDismiss) setRelayIdDismissed(idToDismiss, true);
+  return { ok: true };
+}
+
+export async function safeReconnectRelayMachine(machine, route) {
+  const name = machine?.name;
+  if (!name || !route) return { ok: false, error: "缺少借道路由信息" };
+  const viaCmd = route.viaTarget || machine.target;
+  if (!viaCmd) return { ok: false, error: "缺少借道命令" };
+
+  const rmRes = await hc(["machine", "rm", name, "--json"]);
+  if (rmRes.code !== 0) return { ok: false, error: parseHcErr(rmRes) };
+
+  const args = ["machine", "add", "--via", viaCmd, "--name", name];
+  if (machine.session) args.push("--session", machine.session);
+  args.push("--json");
+  const addRes = await hc(args);
+  if (addRes.code !== 0) return { ok: false, error: parseHcErr(addRes) };
+
+  const after = await readAllLocalMachines();
+  const added = after?.find((m) => m.name === name) ?? null;
+  if (route.expectedCoreId && added?.id && added.id !== route.expectedCoreId) {
+    await hc(["machine", "rm", name, "--json"]);
+    return { ok: false, error: "远端核心已重建或身份变化，已中止自动重连" };
+  }
+  setRelayRoute(name, { ...route, revision: Date.now() });
+  return { ok: true, machine: added };
+}

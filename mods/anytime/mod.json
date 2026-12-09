@@ -9,6 +9,11 @@
       "title": "Go back (previous screen)",
       "command": "anytime.back",
       "words": "back return stack history previous screen"
+    },
+    {
+      "title": "Switch machine scope to This computer",
+      "command": "anytime.scope.local",
+      "words": "scope machine local computer reset filter"
     }
   ]
 }

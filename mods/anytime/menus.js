@@ -2,6 +2,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
 import { coreMachines, DEFAULT_COLOR, PALETTE, inkFor, markFill, place } from "./spaces.js";
+import { directScopeRoots, relayDiscoveryState, relayScope, resolveRelayRoute, setRelayScope } from "./relay.js";
 
 export function formatShortcut(keys, mac) {
   const labels = mac
@@ -63,6 +64,12 @@ export class SidebarMenu {
     this.focus.focus();
     if (options.menu !== "space") {
       this.scroll = ScrollHandle.new();
+      const scope = relayScope();
+      if (scope) {
+        const initialRoots = directScopeRoots(machines().map((m) => ({ name: m.name, via: false })), spaces());
+        const idx = initialRoots.indexOf(scope);
+        if (idx >= 0) this.at = idx + 1;
+      }
       cx.spawn(async cx => {
         try { this.coreMachines = await coreMachines(); cx.notify(); } catch {}
       });
@@ -88,24 +95,55 @@ export class SidebarMenu {
 
   machines() {
     const close = () => closeOverlay(props().overlay);
-    const active = spaces().find(s => s.active)?.machine ?? null;
-    const next = machinesFromSpaces();
-    const names = new Set([...machines(), ...(this.coreMachines ?? [])].map(m => m.name).filter(Boolean));
-    for (const remote of [...names].sort()) {
-      if (!next.has(remote)) next.set(remote, null);
-    }
-    return [
-      ...[...next].map(([name, space]) => ({
-        label: name ?? "This computer", icon: name ? "server" : "monitor", checked: name === active,
+    const currentScope = relayScope();
+    const coreList = this.coreMachines ?? [];
+    const slotList = machines().map((m) => ({ name: m.name, via: false }));
+    const mergedList = coreList.length ? coreList : slotList;
+    const allSpaces = spaces();
+    const roots = directScopeRoots(mergedList, allSpaces);
+    const discovery = relayDiscoveryState();
+
+    // Count bridged or discovered downstream devices per scope root (subtle hint, zero clutter)
+    const countDownstream = (rootName) => {
+      const ids = new Set();
+      for (const m of coreList) {
+        const r = resolveRelayRoute(m.name, m, coreList);
+        if (r && r.parentName === rootName) ids.add(m.id || m.name);
+      }
+      for (const it of discovery[rootName]?.items ?? []) {
+        if (it?.id) ids.add(it.id);
+      }
+      return ids.size;
+    };
+
+    const items = [
+      {
+        label: "This computer",
+        icon: "monitor",
+        checked: currentScope === null,
+        hint: roots.length > 0 ? `${roots.length + 1}` : "",
         action: () => {
+          setRelayScope(null);
           close();
-          if (space) run("space.select", { id: space.id });
-          else run("space.new", { machine: name ?? "" });
         },
-      })),
-      { label: "Add machine", icon: "plus", action: () => { close(); run("mod.open", { name: "machine-add" }); } },
+      },
+      ...roots.map((name) => {
+        const subCount = countDownstream(name);
+        return {
+          label: name,
+          icon: "server",
+          checked: currentScope === name,
+          hint: subCount > 0 ? `+${subCount}` : "",
+          action: () => {
+            setRelayScope(name);
+            close();
+          },
+        };
+      }),
+      { label: "Add machine", icon: "plus", separated: true, action: () => { close(); run("mod.open", { name: "machine-add" }); } },
       { label: "Manage machines", icon: "settings", action: () => { close(); run("app.settings", { section: "machines" }); } },
     ];
+    return items;
   }
 
   spaceItems() {
@@ -185,13 +223,4 @@ export class SidebarMenu {
               .when(token === selected, el => el.child(icon("check", 11).text_color(inkFor(markFill(t, token))))))))];
       }));
   }
-}
-
-function machinesFromSpaces() {
-  const result = new Map([[null, null]]);
-  for (const space of spaces()) {
-    const name = space.machine ?? null;
-    if (!result.get(name) || space.active) result.set(name, space);
-  }
-  return result;
 }

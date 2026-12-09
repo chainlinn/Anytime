@@ -5,6 +5,7 @@ import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, spaces, panes, focused, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 import { markFill } from "./spaces.js";
+import { setRelayScope } from "./relay.js";
 
 const MOD = "anytime";
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -85,11 +86,13 @@ export class AnytimeTabs {
         setShared("chat.badge", null);
       }
 
-      // Single authoritative listener for `anytime.back` (keybinding, command palette, mouse side button)
+      // Single authoritative listener for `anytime.*` commands (keybinding, command palette, CLI)
       cx.spawn(async (cx) => {
         for (;;) {
           const cmd = await nextCommand();
           if (cmd === "back") this.goBack(cx);
+          else if (cmd === "scope.local") setRelayScope(null);
+          else if (typeof cmd === "string" && cmd.startsWith("scope.")) setRelayScope(cmd.slice(6) || null);
         }
       });
     }

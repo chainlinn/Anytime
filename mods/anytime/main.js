@@ -4,6 +4,7 @@ import { agents, checking, closeOverlay, keys, layout, layoutOptions, openOverla
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList, SpacesSettingsMenu, MachineShelfMenu, profiles, renderMachineMenu, renderSubMenu } from "./spaces.js";
+import { relayScope } from "./relay.js";
 import { AnytimeTabs } from "./tabs.js";
 import { DispatchChat } from "./chat.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
@@ -107,9 +108,9 @@ export default class SheetSide extends View {
   }
 
   footer(t, narrow, width) {
-    const machine = spaces().find(s => s.active)?.machine ?? null;
-    const label = machine ?? "This computer";
-    const openMachines = () => openOverlay({ mod: "anytime", kind: "popup", width: 220, height: 320,
+    const scope = relayScope();
+    const label = scope ?? "This computer";
+    const openMachines = () => openOverlay({ mod: "anytime", kind: "popup", width: 248, height: 320,
       props: { menu: "machines" } });
     const openShelf = () => openOverlay({ mod: "anytime", kind: "popup", width: 276, height: 320,
       props: { machineShelf: true } });
@@ -122,8 +123,11 @@ export default class SheetSide extends View {
       shelfMeta?.manual > 0 ? `${shelfMeta.manual} 已隐藏` : null,
     ].filter(Boolean);
     const shelfTip = shelfCount > 0
-      ? `已收纳 ${shelfCount} 台机器${shelfParts.length ? `（${shelfParts.join(" · ")}）` : ""}`
-      : "已收纳的机器（离线 VPS 自动收纳，也可拖拽或右键收纳）";
+      ? `全设备收纳 ${shelfCount} 台${shelfParts.length ? `（${shelfParts.join(" · ")}）` : ""}`
+      : "全设备收纳（离线或隐藏的直连/借道设备统一收纳于此）";
+    const scopeTip = scope
+      ? `当前视角：${scope} 及下游设备（点击切换视角）`
+      : "当前视角：本机及直连设备（点击切换视角）";
 
     const shelfBtn = h_flex()
       .id("sheet-machine-shelf")
@@ -151,16 +155,16 @@ export default class SheetSide extends View {
     const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
       .relative().when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
     if (narrow) return h_flex().size_full().items_center().justify_center()
-      .child(this.button(t, "sheet-machines", machine ? "server" : "monitor", label, openMachines).w(20))
+      .child(this.button(t, "sheet-machines", scope ? "server" : "monitor", scopeTip, openMachines).w(20))
       .when(width >= 60, el => el.child(shelfBtn))
       .child(settings.w(20));
 
     // A hairline like the one over Agents: a long list ends here instead of running into the footer.
     return h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border)
       .child(h_flex().id("sheet-machines").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
-        .text_size(12.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
-        .child(icon(machine ? "server" : "monitor", 15))
-        .child(div().min_w(0).truncate().child(label)).child(icon("chevron-down", 13)))
+        .text_size(12.5).text_color(scope ? t.foreground : t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(scopeTip).on_click(openMachines)
+        .child(icon(scope ? "server" : "monitor", 15))
+        .child(div().min_w(0).truncate().when(Boolean(scope), d => d.font_medium()).child(label)).child(icon("chevron-down", 13)))
       .child(h_flex().flex_none().gap(2).items_center()
         .child(shelfBtn)
         .child(settings));
