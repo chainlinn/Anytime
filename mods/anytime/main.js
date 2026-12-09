@@ -1,9 +1,9 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
+import { agents, checking, keys, layout, openOverlay, props, run, shared, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
-import { SpaceList, SpacesSettingsMenu, renderMachineMenu, renderSubMenu } from "./spaces.js";
+import { SpaceList, SpacesSettingsMenu, MachineShelfMenu, profiles, renderMachineMenu, renderSubMenu } from "./spaces.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 
 export default class SheetSide extends View {
@@ -12,6 +12,7 @@ export default class SheetSide extends View {
     if (options?.machineMenu) { this.machineMenuData = options.machineMenu; return; }
     if (options?.subMenu) { this.subMenuData = options.subMenu; return; }
     if (options?.spacesSettings) { this.spacesSettings = new SpacesSettingsMenu(options.overlay, cx); return; }
+    if (options?.machineShelf) { this.machineShelf = new MachineShelfMenu(options.overlay, cx); return; }
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
     this.part = options?.part ?? "spaces";
     this.mounted = false;
@@ -71,17 +72,54 @@ export default class SheetSide extends View {
       .text_size(11.5).font_medium().text_color(t.dim).child(title);
   }
 
-  footer(t, narrow) {
+  footer(t, narrow, width) {
     const machine = spaces().find(s => s.active)?.machine ?? null;
     const label = machine ?? "This computer";
     const openMachines = () => openOverlay({ mod: "anytime", kind: "popup", width: 220, height: 320,
       props: { menu: "machines" } });
+    const openShelf = () => openOverlay({ mod: "anytime", kind: "popup", width: 276, height: 320,
+      props: { machineShelf: true } });
+    const shelfMeta = shared("machines.shelfMeta");
+    const manualFallback = Object.values(profiles()).filter(p => p?.archived).length;
+    const shelfCount = typeof shelfMeta?.count === "number" ? shelfMeta.count : manualFallback;
+    const shelfAttn = Number(shelfMeta?.attn ?? 0);
+    const shelfParts = [
+      shelfMeta?.offline > 0 ? `${shelfMeta.offline} 离线` : null,
+      shelfMeta?.manual > 0 ? `${shelfMeta.manual} 已隐藏` : null,
+    ].filter(Boolean);
+    const shelfTip = shelfCount > 0
+      ? `已收纳 ${shelfCount} 台机器${shelfParts.length ? `（${shelfParts.join(" · ")}）` : ""}`
+      : "已收纳的机器（离线 VPS 自动收纳，也可拖拽或右键收纳）";
+
+    const shelfBtn = h_flex()
+      .id("sheet-machine-shelf")
+      .relative()
+      .h(24)
+      .when(!narrow && shelfCount > 0, el => el.px(6).gap(3.5))
+      .when(narrow || shelfCount === 0, el => el.w(narrow ? 20 : 24))
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .cursor_pointer()
+      .text_color(shelfCount > 0 ? t.muted : t.dim)
+      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(shelfTip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(openShelf)
+      .child(icon("archive", 13.5))
+      .when(!narrow && shelfCount > 0, el => el.child(div().text_size(10.5)
+        .text_color(shelfAttn > 0 ? t.blocked : t.dim)
+        .child(String(shelfCount))))
+      .when(shelfAttn > 0, el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.blocked)));
+
     const { app, mode } = updates();
     const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
       .relative().when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
     if (narrow) return h_flex().size_full().items_center().justify_center()
-      .child(this.button(t, "sheet-machines", machine ? "server" : "monitor", label, openMachines).w(22))
-      .child(settings.w(22));
+      .child(this.button(t, "sheet-machines", machine ? "server" : "monitor", label, openMachines).w(20))
+      .when(width >= 60, el => el.child(shelfBtn))
+      .child(settings.w(20));
 
     // A hairline like the one over Agents: a long list ends here instead of running into the footer.
     return h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border)
@@ -89,7 +127,9 @@ export default class SheetSide extends View {
         .text_size(12.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
         .child(icon(machine ? "server" : "monitor", 15))
         .child(div().min_w(0).truncate().child(label)).child(icon("chevron-down", 13)))
-      .child(settings);
+      .child(h_flex().flex_none().gap(2).items_center()
+        .child(shelfBtn)
+        .child(settings));
   }
 
   revealSpace() {
@@ -145,7 +185,7 @@ export default class SheetSide extends View {
   spaceList(t, narrow, mac, width) {
     const searchRow = mac && !narrow && !window()?.fullscreen;
     const allSpaces = spaces();
-    const { snap, attention, rows: spaceRows, dragDockTop, dragDockBottom } = this.spaces.build(t, narrow, allSpaces, width);
+    const { snap, attention, rows: spaceRows, dragDockBottom } = this.spaces.build(t, narrow, allSpaces, width);
     const focusKey = snap.focusKey;
     if (focusKey !== this.revealed || this.narrow !== narrow || this.spaces.pendingLocateScroll) {
       this.revealed = focusKey;
@@ -198,7 +238,6 @@ export default class SheetSide extends View {
         .child(actions))
       .when(!narrow, el => el.child(this.filterBar(t, snap.counts)))
       .when(Boolean(attention), el => el.child(attention))
-      .when(Boolean(dragDockTop), el => el.child(dragDockTop))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 6)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .on_size_change((_size, cx) => {
@@ -241,6 +280,7 @@ export default class SheetSide extends View {
     if (this.machineMenuData) return renderMachineMenu(t, this.machineMenuData, props().overlay);
     if (this.subMenuData) return renderSubMenu(t, this.subMenuData, props().overlay);
     if (this.spacesSettings) return this.spacesSettings.render(t);
+    if (this.machineShelf) return this.machineShelf.render(t);
     if (this.menu) return this.menu.render(t);
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
@@ -249,7 +289,7 @@ export default class SheetSide extends View {
     if (this.part === "top") rememberWidth(root, node);
     switch (this.part) {
       case "top": return this.top(t, narrow, window()?.platform === "macos", width);
-      case "foot": return this.footer(t, narrow);
+      case "foot": return this.footer(t, narrow, width);
       case "agents": return this.agents ? this.agentList(t, narrow) : div().size_full();
       default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
     }
