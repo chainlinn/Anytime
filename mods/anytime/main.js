@@ -156,26 +156,37 @@ export default class SheetSide extends View {
 
   filterBar(t, counts) {
     const mode = this.spaces.filterMode;
+    const ch = t?.chrome ?? "#181818";
+    const dark = /^#[0-9a-f]{6}/i.test(ch)
+      ? (parseInt(ch.slice(1, 3), 16) + parseInt(ch.slice(3, 5), 16) + parseInt(ch.slice(5, 7), 16)) / 3 < 128
+      : true;
+    const fgBase = typeof t?.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
     const pill = (id, label, dotColor, count, urgent = false) => {
       const on = mode === id;
       return h_flex()
         .id(`sheet-filter-${id}`)
-        .h(20)
-        .px(6)
-        .gap(3.5)
-        .rounded(5.5)
+        .h(23)
+        .px(8)
+        .gap(4)
+        .rounded(6.5)
         .flex_none()
         .items_center()
         .cursor_pointer()
-        .text_size(11)
-        .when(on, (el) => el.bg(t.foreground + "14").text_color(t.foreground).font_medium())
+        .text_size(11.5)
+        .when(on, (el) => el
+          .bg(dark ? t.raised : t.background)
+          .border_1()
+          .border_color(dark ? fgBase + "1E" : t.border)
+          .shadow_xs()
+          .text_color(t.foreground)
+          .font_medium())
         .when(!on, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.muted)))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => this.spaces.setFilterMode(id, cx))
         .when(Boolean(dotColor), (el) => el.child(div().size(5.5).rounded_full().bg(dotColor)))
         .child(label)
         .when(count > 0, (el) => el.child(
-          div().text_size(10)
+          div().text_size(10.5)
             .when(urgent, (d) => d.font_semibold())
             .text_color(urgent ? t.blocked : (on ? t.muted : t.dim))
             .child(String(count)),
@@ -185,8 +196,8 @@ export default class SheetSide extends View {
     return h_flex()
       .flex_none()
       .px(6)
-      .pb(5)
-      .gap(2.5)
+      .pb(7)
+      .gap(3)
       .items_center()
       .child(pill("all", "全部", null, 0))
       .child(pill("pending", "待处理", hasBlocked ? t.blocked : t.done, counts.pending ?? 0, hasBlocked))
