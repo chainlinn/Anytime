@@ -3796,24 +3796,24 @@ export class SpaceList {
     ].filter(Boolean);
 
     const markGlyph = tree
-      ? svg(C("branch")).size(12).flex_none().text_color(on ? t.foreground : t.dim)
+      ? svg(C("branch")).size(11.5).flex_none().text_color(on ? t.foreground : t.dim)
       : letters
         ? letterMark(w.name, fill, 15, 9, 4)
         : emoji
-          ? div().text_size(12.5).child(emoji)
-          : div().size(8.5).rounded(2.5).bg(fill).opacity(on || isActiveMachine ? 1 : 0.7);
+          ? div().text_size(12).child(emoji)
+          : div().size(6).rounded_full().bg(fill).opacity(on ? 0.9 : (isActiveMachine ? 0.65 : 0.45));
 
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
       .when(nested, (el) => el.ml(8))
       .px(6)
-      .h(tree ? 26 : 28)
+      .h(tree ? 25 : 27)
       .flex_none()
       .justify_center()
       .rounded(7)
       .cursor_pointer()
-      .text_size(tree ? 12 : 12.5)
+      .text_size(tree ? 11.5 : 12)
       .tooltip(tipParts.join(" · "))
       .when(highlightRow, (el) => el.bg(t.selected))
       .when(!highlightRow, (el) => el.hover((s) => s.bg(t.hover)))
@@ -3903,8 +3903,8 @@ export class SpaceList {
             .justify_center()
             .child(markGlyph))
           .child(div().flex_1().min_w(SIDE_MIN).truncate()
-            .when(on, (d) => d.font_medium())
-            .text_color(on ? t.foreground : (isActiveMachine ? t.muted : t.dim))
+            .when(highlightRow, (d) => d.font_medium())
+            .text_color(highlightRow ? t.foreground : (on ? t.muted : t.dim))
             .child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
           .when(!rowHovered && Boolean(gitEl), (el) => el.child(gitEl))
           .child(h_flex().flex_none().gap(5).items_center()
@@ -4040,13 +4040,20 @@ export class SpaceList {
 
     const dark = luminance(t?.chrome) < 0.2;
     const monoFont = settings()?.font_family ?? "JetBrains Mono";
+    const fgBase = typeof t?.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
 
-    // Live 3-bar signal strength + calibrated ms badge (1-click instant re-ping, never truncated)
-    const latencyPill = (machine, lat, inFlight) => {
+    // Pure monospace SSH RPC latency readout (no capsule, no 5G bars; 1-click instant re-ping)
+    const latencyReadout = (machine, lat, inFlight) => {
       const ms = lat?.ms ?? null;
-      const bars = ms === null ? 0 : ms < 60 ? 3 : ms < 200 ? 2 : 1;
-      const latColor = ms === null ? t.dim : ms < 60 ? t.ansi2 : ms < 200 ? t.working : t.ansi1;
-      const withAlpha = (c, aa) => (typeof c === "string" && c.startsWith("#") && c.length >= 7 ? c.slice(0, 7) + aa : c);
+      const latColor = inFlight
+        ? t.accent
+        : ms === null
+          ? t.dim
+          : ms < 60
+            ? t.ansi2
+            : ms >= 200
+              ? t.ansi1
+              : t.dim;
       const samplesStr = lat?.samples?.length
         ? lat.samples.map((s) => `${Math.round(calibrateLatency(s))}ms`).join(" / ")
         : "";
@@ -4055,46 +4062,33 @@ export class SpaceList {
         : ms !== null
           ? `SSH 延迟 ${formatLatency(ms)}${samplesStr ? ` · 近 ${lat.samples.length} 次: ${samplesStr}` : ""} · 点击立即测速`
           : `点击探测 ${machine.name} SSH 延迟`;
-      const bar = (h, lit) => div()
-        .w(2)
-        .h(h)
-        .rounded(1)
-        .flex_none()
-        .bg(lit ? latColor : withAlpha(t.foreground, dark ? "1C" : "18"));
 
       return h_flex()
         .id(`machine-lat-${machine.name}`)
         .flex_none()
-        .h(17)
-        .px(4.5)
-        .gap(3.5)
-        .rounded(4.5)
+        .gap(4)
         .items_center()
+        .rounded(4)
+        .px(2)
         .cursor_pointer()
-        .bg(ms !== null ? withAlpha(latColor, dark ? "1A" : "14") : withAlpha(t.foreground, "08"))
-        .border_1()
-        .border_color(inFlight ? withAlpha(t.accent, "88") : (ms !== null ? withAlpha(latColor, dark ? "38" : "2E") : t.border))
-        .hover((s) => s.border_color(ms !== null ? withAlpha(latColor, "88") : t.muted))
+        .hover((s) => s.bg(t.hover))
         .tooltip(tip)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => {
           cx.stop_propagation();
           this.probeMachineNow(machine, cx);
         })
-        .child(h_flex().h(9).gap(1.5).items_end().flex_none()
-          .child(bar(3.5, bars >= 1))
-          .child(bar(6, bars >= 2))
-          .child(bar(8.5, bars >= 3)))
+        .child(div().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
         .child(div()
           .font_family(monoFont)
-          .text_size(9.5)
-          .font_medium()
-          .text_color(inFlight ? t.accent : latColor)
+          .text_size(10.5)
+          .when(ms !== null && (ms < 60 || ms >= 200), (d) => d.font_medium())
+          .text_color(latColor)
           .child(inFlight ? "···" : (ms !== null ? formatLatency(ms) : "ping")));
     };
 
     const out = [];
-    const renderMachine = (m, prevWasFlat) => {
+    const renderMachine = (m, idx) => {
       const mKey = foldKey(m);
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
@@ -4120,43 +4114,44 @@ export class SpaceList {
       const latInFlight = Boolean(latKeyStr && this.latencyInFlight.has(latKeyStr));
       const latText = lat ? formatLatency(lat.ms) : null;
       const pipColor = (rebuilt || login || lingerWarn) ? t.blocked : connected ? t.ansi2 : t.dim;
-      const pipRing = hasActive ? (dark ? t.raised : t.background) : t.chrome;
+      const pipRing = t.chrome;
       const isHovered = this.hoveredMachine === mKey;
       const canDragMachine = !collapsed && Boolean(m);
       const isDragged = Boolean(this.machineDrag?.active && this.machineDrag.name === m);
-      const isCard = !collapsed && (hasActive || !folded);
-      const isHeroCard = !collapsed && hasActive;
+      // Only a folded active host takes the single sculpted focus card (zero Russian-doll outer boxes on expanded trees!)
+      const isFoldedFocusCard = !collapsed && hasActive && folded;
 
       const tip = login
         ? `${m} needs login: run ${login}`
         : m
-          ? [m, hostHint, latText ? `${latText} SSH RPC` : null, connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText, "拖拽向下或右键收纳"].filter(Boolean).join(" · ")
+          ? [m, tag, hostHint, latText ? `${latText} SSH RPC` : null, connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText, "拖拽向下或右键收纳"].filter(Boolean).join(" · ")
           : `${label} · ${subText}`;
 
-      // Crisp hairline divider strictly between adjacent flat/resting machine rows (matching design mockup)
-      if (!collapsed && !isCard && prevWasFlat) {
-        out.push(div().mx(10).my(2).h(1).flex_none().bg(t.border).opacity(dark ? 0.55 : 0.75));
+      // Clean airy hairline divider between machine groups (no outer boxes)
+      if (!collapsed && idx > 0) {
+        out.push(div().mx(8).my(4).h(1).flex_none().bg(t.border).opacity(dark ? 0.55 : 0.75));
       }
 
-      const hasBody = !collapsed && !rebuilt && (Boolean(login) || !folded);
-      const fgBase = typeof t?.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
       const head = h_flex()
         .id(`machine-${m ?? "local"}`)
-        .h(collapsed ? 30 : 48)
+        .h(collapsed ? 30 : 46)
         .flex_none()
-        .px(collapsed ? 0 : 9)
+        .px(collapsed ? 0 : (isFoldedFocusCard ? 9 : 8))
         .gap(9)
         .items_center()
-        .when(!isCard, (el) => el.rounded(10))
-        .when(isCard && !hasBody, (el) => el.rounded(11))
-        .when(isCard && hasBody, (el) => el.rounded_t(11))
+        .rounded(isFoldedFocusCard ? 11 : 9)
         .cursor_pointer()
         .tooltip(tip)
         .when(collapsed, (el) => el.mt(3).w(RAIL_CELL).justify_center().rounded(8))
         .when(collapsed && hasActive && folded, (el) => el.bg(t.selected))
         .when(isDragged, (el) => el.opacity(0.45).border_1().border_color(t.accent.slice(0, 7) + "66"))
-        .when(!isDragged && !isCard, (el) => el.hover((s) => s.bg(t.hover)))
-        .when(!isDragged && isCard, (el) => el.hover((s) => s.bg(fgBase + (dark ? "06" : "04"))))
+        .when(!isDragged && isFoldedFocusCard, (el) => el
+          .my(1)
+          .bg(dark ? t.raised : t.background)
+          .border_1()
+          .border_color(dark ? fgBase + "18" : t.border)
+          .shadow_xs())
+        .when(!isDragged && !isFoldedFocusCard, (el) => el.hover((s) => s.bg(t.hover)))
         .on_hover((over, cx) => {
           if (over) this.hoveredMachine = mKey;
           else if (this.hoveredMachine === mKey) this.hoveredMachine = null;
@@ -4183,29 +4178,27 @@ export class SpaceList {
         })
         .when(collapsed, (el) => el.child(this.deviceBadge(vis.kind, hex, pipColor, pipRing, hasActive, t, 24)))
         .when(!collapsed, (el) => el
-          // Clean bare sculptural device glyph (no clunky gray circle blob)
-          .child(h_flex().w(20).flex_none().items_center().justify_center()
-            .child(svg(I(vis.kind)).size(16).text_color(hasActive ? hex : (isHovered ? t.foreground : t.muted))))
-          .child(v_flex().flex_1().min_w(0).gap(2.5)
-            // Line 1: Machine Name + inline live status dot + subtle kind tag
+          // Restraint: bare monochrome 15.5px sculptural icon (bright on active host, muted on others)
+          .child(h_flex().w(18).flex_none().items_center().justify_center()
+            .child(svg(I(vis.kind)).size(15.5).text_color(hasActive ? t.foreground : (isHovered ? t.foreground : t.muted))))
+          .child(v_flex().flex_1().min_w(0).gap(2)
+            // Line 1: Clear L0 typographic anchor — always authoritative 13px semibold + tiny live dot
             .child(h_flex().gap(5.5).items_center()
               .child(div().min_w(0).truncate().text_size(13).font_semibold()
-                .text_color(hasActive ? t.foreground : (isCard ? t.foreground : t.muted))
+                .text_color(hasActive || !folded ? t.foreground : (dark ? fgBase + "D4" : t.foreground))
                 .child(label))
               .child(div().size(5.5).rounded_full().flex_none().bg(pipColor))
-              .when(Boolean(tag), (e) => e.child(div().flex_none().px(3.5).h(14).rounded(3.5).bg(t.foreground + "0B")
-                .flex().items_center().font_family(monoFont).text_size(8.5).font_medium().text_color(t.dim).child(tag)))
               .when(lingerWarn, (e) => e.child(div().id(`machine-logout-${m}`).flex_none().text_size(11).text_color(t.blocked)
                 .tooltip("Agents stop when you disconnect. Click for the fix.")
                 .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                 .on_click((_ev, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); })
                 .child("⚠"))))
-            // Line 2: Monospace endpoint + live clickable SSH latency telemetry pill
-            .child(h_flex().min_w(0).items_center().gap(5)
+            // Line 2: Pure monospace endpoint + pure monospace clickable SSH latency (zero pills/bars)
+            .child(h_flex().min_w(0).items_center().gap(2)
               .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
                 .text_color(m && (rebuilt || login || lingerWarn) ? t.blocked : t.dim)
                 .child(subText))
-              .when(Boolean(m && connected && !stateText && machine), (e) => e.child(latencyPill(machine, lat, latInFlight)))))
+              .when(Boolean(m && connected && !stateText && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight)))))
           .when(rebuilt, (e) => e.child(div().id(`machine-connect-${m}`).flex_none().px(8).h(22).rounded_full()
             .flex().items_center().justify_center()
             .bg(t.raised).border_1().border_color(t.border)
@@ -4224,10 +4217,10 @@ export class SpaceList {
               .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
               .on_click((_ev, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); })
               .child(svg(C("plus")).size(11.5))))
-            .when(!isHovered && mine.length > 0, (c) => c.child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(mine.length))))
+            .when(!isHovered && mine.length > 0, (c) => c.child(div().flex_none().text_size(11).text_color(t.dim).child(String(mine.length))))
             .child(svg(C(`chevron-${folded ? "right" : "down"}`)).size(11).flex_none().text_color(t.dim)))));
 
-      const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(26).flex_none().ml(collapsed ? 0 : 4).px(collapsed ? 0 : 6).gap(7).items_center().rounded(6)
+      const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(26).flex_none().ml(collapsed ? 0 : 8).px(collapsed ? 0 : 6).gap(7).items_center().rounded(6)
         .text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click(() => run("space.new", { machine: m ?? "" }))
         .when(collapsed, (el) => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${label}`)
@@ -4235,25 +4228,13 @@ export class SpaceList {
             .child(svg(C("plus")).size(10))))
         .when(!collapsed, (el) => el.child(svg(C("plus")).size(11.5)).child("New space there"));
 
-      // Collapsed rail mode stays a flat icon stream
-      if (collapsed) {
-        if (hasActive && folded) this.activeAt = out.length;
-        out.push(railCell(head));
-        if (folded) return false;
-        if (mine.length) {
-          for (const r of mine) pushSpace(r, true, hasActive, out);
-        } else if (loading(m)) {
-          out.push(loadingRow(m));
-        } else {
-          out.push(railCell(empty));
-        }
-        return false;
-      }
+      const cell = collapsed ? railCell : (el) => el;
+      if (hasActive && folded) this.activeAt = out.length;
+      out.push(cell(head));
+      if (!collapsed && rebuilt) return;
 
-      // Expanded sidebar: build inner children (login prompt + spaces/tabs) if not folded
-      const innerRows = [];
-      if (!rebuilt && login) {
-        innerRows.push(v_flex().px(8).pb(6).gap(3).flex_none()
+      if (!collapsed && login) {
+        out.push(v_flex().px(10).pb(6).gap(3).flex_none()
           .child(div().text_size(11).text_color(t.blocked).child("needs a login: run"))
           .child(h_flex().gap(5).items_center()
             .child(div().flex_1().min_w(0).truncate().tooltip(login).font_family(monoFont).text_size(10.5).text_color(t.muted).child(login))
@@ -4263,51 +4244,20 @@ export class SpaceList {
               .on_click((_ev, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
               .child(this.copiedLogin === login ? "Copied" : "Copy"))));
       }
-      if (!rebuilt && !folded) {
-        if (mine.length) {
-          // Inside a sculpted card, spaces sit directly with clean 4px inset (reclaiming +8px horizontal room)
-          for (const r of mine) pushSpace(r, false, hasActive, innerRows);
-        } else if (loading(m)) {
-          innerRows.push(loadingRow(m));
-        } else {
-          innerRows.push(empty);
-        }
-      }
 
-      if (isCard) {
-        const cardIdx = out.length;
-        const card = v_flex()
-          .id(`machine-card-${m ?? "local"}`)
-          .w_full()
-          .flex_none()
-          .my(3)
-          .rounded(isHeroCard ? 12 : 11)
-          .border_1()
-          .when(isHeroCard, (el) => el
-            .bg(dark ? t.raised : t.background)
-            .border_color(dark ? fgBase + "18" : t.border)
-            .shadow_xs())
-          .when(!isHeroCard, (el) => el
-            .bg(dark ? fgBase + "05" : t.surface)
-            .border_color(dark ? fgBase + "0E" : t.border))
-          .child(head)
-          .when(innerRows.length > 0, (el) => el
-            .child(div().mx(9).h(1).flex_none().bg(t.border).opacity(dark ? 0.5 : 0.65))
-            .child(v_flex().px(4).pt(4).pb(5).gap(0.5).children(innerRows)));
-        if (hasActive) this.activeAt = cardIdx;
-        out.push(card);
-        return false; // card is not a flat resting row
-      }
+      if (folded) return;
 
-      // Resting folded remote/local machine row directly on chrome (clean & airy like mockup)
-      out.push(head);
-      if (innerRows.length > 0) out.push(...innerRows);
-      return true;
+      if (mine.length) {
+        for (const r of mine) pushSpace(r, true, hasActive, out);
+      } else if (loading(m)) {
+        out.push(loadingRow(m));
+      } else {
+        out.push(cell(empty));
+      }
     };
 
-    let prevWasFlat = false;
     for (let idx = 0; idx < primaryMachines.length; idx++) {
-      prevWasFlat = renderMachine(primaryMachines[idx], prevWasFlat);
+      renderMachine(primaryMachines[idx], idx);
     }
 
     // Publish shelf summary for the footer archive button without polluting the Spaces list
