@@ -1,5 +1,6 @@
 {
   "id": "root",
+  "title": "Anytime",
   "cloned_from": {
     "name": "main",
     "version": "0.1.21"
@@ -10,7 +11,7 @@
       "kind": "choice",
       "label": "Pane gaps",
       "description": "Space between split panes.",
-      "default": "off",
+      "default": "8",
       "choices": [
         {
           "value": "off",
@@ -162,7 +163,7 @@
       "kind": "choice",
       "label": "Sidebar button",
       "description": "What clicking the sidebar button does.",
-      "default": "rail",
+      "default": "hide",
       "choices": [
         {
           "value": "rail",
@@ -194,7 +195,7 @@
       "kind": "choice",
       "label": "Helpers",
       "description": "How an agent's helpers start in the agents list. Your own folds are kept.",
-      "default": "show",
+      "default": "folded",
       "choices": [
         {
           "value": "show",
@@ -207,7 +208,7 @@
       ]
     }
   },
-  "preview": "mods/sheet-tabs/preview.svg",
+  "preview": "mods/anytime/preview.svg",
   "titlebar": "none",
   "traffic_lights": [
     12,

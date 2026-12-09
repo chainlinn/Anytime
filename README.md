@@ -1,6 +1,35 @@
 # Anytime
 
-A custom **Herdr** (`0.1.21+`) workspace layout, sidebar mod, and theme designed for fast window-level navigation and multi-agent dispatch.
+A custom **Herdr** (`0.1.21+`) workspace layout, sidebar mod, and companion theme for fast multi-machine navigation and central AI agent dispatch.
+
+![Anytime](preview.png)
+
+## Quick Start
+
+### Option 1: One-Prompt Agent Install (Herdr Standard)
+
+Point any coding agent in Herdr at this repository:
+
+```text
+Read ~/.config/herdr-app/AGENTS.md, then add this layout from https://github.com/chainlinn/Anytime
+```
+
+The repository ships a complete Herdr 6-section [`RECIPE.md`](RECIPE.md) and [`preview.png`](preview.png) so an agent can audit permissions, install `layouts/anytime.json` + `mods/anytime/` (and optionally `themes/coastal-linen.json`), verify with `herdr-app check`, or adapt the build to your setup automatically.
+
+### Option 2: Install Script
+
+```bash
+./install.sh
+```
+
+`install.sh` backs up any existing `anytime` assets to `~/.config/herdr-app/backups/`, installs `layouts/anytime.json`, `mods/anytime/`, and `themes/coastal-linen.json`, and runs `herdr-app check`. Then switch to **`Anytime`** in Herdr (`⇧⌘L` / Command Palette / Settings → Layout).
+
+To sync live edits made in `~/.config/herdr-app/` back into this repo:
+
+```bash
+./install.sh --collect
+git status && git diff
+```
 
 ## Highlights
 
@@ -8,63 +37,44 @@ A custom **Herdr** (`0.1.21+`) workspace layout, sidebar mod, and theme designed
   - Compressed 3-layer tree (`Machine → Space → Tab / Split-Group`) with interactive clickable vertical guide rails and 4-tier focus trail illumination.
   - Whole-row click expand/collapse across L0/L1/L2 with unified right-side `count ⌄ / ▸` and hover `+` triggers.
   - Flat L2 peer split-group layout with a `2px` vertical split bracket and optional named-tab eyebrow.
-  - **Playing-Card L3 Sub Deck**: default-folded background & derived sub-terminals that fan out into `34×28` quick-access tiles (`↗`), hover `×` kill (preserving terminal buffer for parent `hc read`), right-click context menu, and `+` button spawning background shells (`hc run --bg --no-notify --parent <id>`).
+  - **Playing-Card L3 Sub Deck**: default-folded background & derived sub-terminals fanning out into `34×28` quick-access tiles (`↗`), hover `×` kill (preserving terminal buffer for parent `hc read`), right-click context menu, and L2 `+` spawning background shells (`hc run --bg --no-notify --parent <id>`).
   - **Tab-Level Locate**: O(1) crosshair button to expand `Machine → Space → Settled / Sub`, scroll into view, and pulse the active Tab or split-group.
-  - **Machine RPC Latency**: lightweight `hc file read` probing every 30s with `-15ms` macro calibration and `>20ms` deviation instant re-probe.
+  - **Machine RPC Latency**: lightweight `hc file read` probing every 30s (`-15ms` macro calibration, `>20ms` deviation instant re-probe, works transparently on non-22 SSH ports).
 - **Central Dispatch (`全部` / `待处理` / `执行中`)**
-  - Action-oriented 3-pill filter bar focused on `blocked` / `done` (`待处理`) and `working` (`执行中`) panes at flat 1-level granularity.
-  - **Headless Status Summarizer (`summarize.py`)**: executes strictly outside `herdr-core` (zero `hc ls` pollution), reads `~/.pi/agent/models.json`, defaults to `cpa/deepseek-flash` with automatic fallback to `cpa/gpt-6.2-sol`, ANSI cleaning + content-hash caching, and a top Spaces Settings menu (`sliders`) for switching summary models on the fly.
-- **Custom Light Theme (`themes/coastal-linen.json`)**
-  - Warm linen light palette tuned for long terminal & coding sessions.
+  - Action-oriented 3-pill filter bar focused on `blocked` / unread `done` (`待处理`) and `working` (`执行中`) panes at flat 1-level granularity with Inbox Zero stay-in-queue focus.
+  - **Headless Status Summarizer (`summarize.py`)**: executes strictly outside `herdr-core` (zero `hc ls` pollution), reads `~/.pi/agent/models.json`, defaults to `cpa/deepseek-flash` with automatic fallback to `cpa/gpt-6.2-sol`, ANSI cleaning + content-hash caching, and a top Spaces Settings menu (`sliders`) for switching models on the fly.
+- **Companion Light Theme (`themes/coastal-linen.json`)**
+  - Warm linen light palette tuned for long terminal & coding sessions (optional; `anytime.json` leaves root `theme` unset so it adapts to any light or dark theme).
 
 ## Repository Structure
 
 ```text
 Anytime/
+├── RECIPE.md                   # Official 6-section Herdr blueprint & security disclosure
+├── preview.png                 # Real window screenshot (sanitized)
 ├── layouts/
-│   └── anytime.json            # Herdr layout definition (references mod "anytime")
+│   └── anytime.json            # Herdr layout definition (title: "Anytime", out-of-the-box defaults)
 ├── mods/
 │   └── anytime/                # Unified sidebar mod (spaces, dispatch, menus, summarizer)
 │       ├── mod.json
 │       ├── jsconfig.json
+│       ├── preview.svg         # Settings card vector thumbnail (144×92)
 │       ├── main.js
 │       ├── spaces.js
 │       ├── agents.js
 │       ├── menus.js
 │       ├── sidebar.js
-│       ├── summarize.py        # Headless Python summarizer (outside hc)
+│       ├── summarize.py        # Headless Python 3 summarizer (outside hc)
 │       └── icons/              # Custom SVG icons
 ├── themes/
-│   └── coastal-linen.json      # Custom light theme
-├── settings.example.json       # Recommended Herdr layout & terminal options
+│   └── coastal-linen.json      # Optional companion light theme
+├── settings.example.json       # Optional terminal & layout option reference
 └── install.sh                  # Install to / collect from ~/.config/herdr-app
 ```
 
-> Runtime state (`shared.json`, `view.json`, `window.json`, `installed.json`, `telemetry/`, and Herdr's auto-generated `gpui-kit.d.ts`) is intentionally excluded.
+> Runtime state (`shared.json`, `view.json`, `window.json`, `installed.json`, `telemetry/`, and Herdr's auto-generated `gpui-kit.d.ts`) is excluded.
 
-## Quick Start
-
-### Prerequisites
+## Prerequisites
 
 - **Herdr** `0.1.21` or newer (`herdr-app` & `hc`)
-- **Python 3** (standard library only, for `summarize.py`)
-- Optional: `~/.pi/agent/models.json` configured with an Anthropic Messages or OpenAI-compatible provider for live card summaries
-
-### Install
-
-```bash
-./install.sh
-```
-
-This backs up any existing `anytime` assets in `~/.config/herdr-app/backups/`, copies the layout, mod, and theme into `~/.config/herdr-app/`, and validates the mod via `herdr-app check`.
-
-Then switch to the **`anytime`** layout inside Herdr (via Command Palette or Settings → Layout), and optionally merge `layouts.anytime` options from `settings.example.json` into `~/.config/herdr-app/settings.json`.
-
-### Sync Live Edits Back to Repo
-
-After tweaking files directly in `~/.config/herdr-app/`:
-
-```bash
-./install.sh --collect
-git status && git diff
-```
+- **Optional (for live 1-line Dispatch card summaries):** `python3` (stdlib only) + `~/.pi/agent/models.json` configured with an Anthropic Messages or OpenAI-compatible provider. Without it, all other features work cleanly with 2-line cards.
