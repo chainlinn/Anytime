@@ -2611,7 +2611,7 @@ export class SpaceList {
     };
   }
 
-  renderDispatchCard(t, item, colors, dark, out, { hidePinBadge = false, prevWasFlat = false } = {}) {
+  renderDispatchCard(t, item, colors, dark, out, { hidePinBadge = false, showDivider = false, prevHighlighted = false } = {}) {
     const fgBase = typeof t?.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
     const monoFont = settings()?.font_family ?? "JetBrains Mono";
     const isBlocked = item.status === "blocked";
@@ -2631,9 +2631,10 @@ export class SpaceList {
     const hasSummary = Boolean(summaryText);
     const canPin = Boolean(item.pane.terminal);
 
-    // Subtle hairline strictly between adjacent resting (unboxed) items — zero boxitis!
-    if (!isHero && prevWasFlat) {
-      out.push(div().mx(10).my(1).h(1).flex_none().bg(t.border).opacity(dark ? 0.45 : 0.65));
+    // Full-width hairline aligned flush with highlight edges; dissolves (opacity 0) adjacent to selected/hovered items
+    if (showDivider) {
+      const hideLine = prevHighlighted || isHero || hovered;
+      out.push(div().w_full().my(1).h(1).flex_none().bg(t.border).opacity(hideLine ? 0 : (dark ? 0.45 : 0.65)));
     }
 
     const card = v_flex()
@@ -2754,7 +2755,7 @@ export class SpaceList {
 
     if (isHero) this.activeAt = out.length;
     out.push(card);
-    return !isHero;
+    return isHero || hovered;
   }
 
   // Flat 1-level Pane-granularity Linear/Raycast rows for `待处理` (Pending), `执行中` (Working), and `近期` (Pinned + Recent 5)
@@ -2771,9 +2772,13 @@ export class SpaceList {
       .when(Boolean(rightMark), (el) => el.child(rightMark));
 
     const pushList = (items, opts, out) => {
-      let prevWasFlat = false;
-      for (const item of items) {
-        prevWasFlat = this.renderDispatchCard(t, item, colors, dark, out, { ...opts, prevWasFlat });
+      let prevHighlighted = false;
+      for (let i = 0; i < items.length; i++) {
+        prevHighlighted = this.renderDispatchCard(t, items[i], colors, dark, out, {
+          ...opts,
+          showDivider: i > 0,
+          prevHighlighted,
+        });
       }
     };
 
@@ -2796,7 +2801,7 @@ export class SpaceList {
         pushList(pinnedItems, { hidePinBadge: true }, out);
       }
       if (pinnedItems.length > 0 && recentItems.length > 0) {
-        out.push(div().h(1).mx(8).mt(5).mb(7).flex_none().bg(t.border));
+        out.push(div().h(1).w_full().mt(5).mb(7).flex_none().bg(t.border));
       }
       if (recentItems.length > 0) {
         out.push(sectionHeader("近期完成", recentItems.length));
@@ -4042,18 +4047,11 @@ export class SpaceList {
     const monoFont = settings()?.font_family ?? "JetBrains Mono";
     const fgBase = typeof t?.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
 
-    // Pure monospace SSH RPC latency readout (no capsule, no 5G bars; 1-click instant re-ping)
+    // Pure monospace SSH RPC latency readout (calm dim for normal latency; alert red ONLY >= 200ms; 1-click re-ping)
     const latencyReadout = (machine, lat, inFlight) => {
       const ms = lat?.ms ?? null;
-      const latColor = inFlight
-        ? t.accent
-        : ms === null
-          ? t.dim
-          : ms < 60
-            ? t.ansi2
-            : ms >= 200
-              ? t.ansi1
-              : t.dim;
+      const isHigh = ms !== null && ms >= 200;
+      const latColor = inFlight ? t.accent : isHigh ? t.ansi1 : t.dim;
       const samplesStr = lat?.samples?.length
         ? lat.samples.map((s) => `${Math.round(calibrateLatency(s))}ms`).join(" / ")
         : "";
@@ -4082,13 +4080,32 @@ export class SpaceList {
         .child(div()
           .font_family(monoFont)
           .text_size(10.5)
-          .when(ms !== null && (ms < 60 || ms >= 200), (d) => d.font_medium())
+          .when(isHigh, (d) => d.font_medium())
           .text_color(latColor)
           .child(inFlight ? "···" : (ms !== null ? formatLatency(ms) : "ping")));
     };
 
+    const isBottomRowHighlighted = (mine, folded, isFoldedFocusCard, isHovered) => {
+      if (folded || !mine.length) return isFoldedFocusCard || isHovered;
+      const lastW = mine[mine.length - 1].w;
+      const open = this.isSpaceOpen(lastW);
+      if (!open) return Boolean((lastW.active && !open) || this.hoveredSpaceRow === lastW.id);
+      const { settledTabs, groups } = this.spaceWorkLayout(lastW, snap, filtering);
+      if (!filtering && settledTabs.length > 0 && !this.dragging) return false;
+      if (!groups.length) return Boolean(this.hoveredSpaceRow === lastW.id);
+      const lastGrp = groups[groups.length - 1];
+      if (lastGrp.empty) {
+        return Boolean((lastW.active && lastGrp.tab.active) || this.hoveredL2Row === `tab:${lastGrp.tab.id}`);
+      }
+      const lastPane = lastGrp.panes[lastGrp.panes.length - 1];
+      const subs = lastPane.terminal ? snap.descendantsOf(lastPane.terminal) : [];
+      if (subs.length > 0 && this.isSubsOpen(lastPane.terminal, subs, filtering)) return false;
+      const focusedRow = Boolean(lastW.active && lastGrp.tab.active && (lastPane.focused || snap.foc?.pane === lastPane.pane));
+      return focusedRow || this.hoveredL2Row === `pane:${lastPane.pane}`;
+    };
+
     const out = [];
-    const renderMachine = (m, idx) => {
+    const renderMachine = (m, idx, prevBottomHighlighted) => {
       const mKey = foldKey(m);
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
@@ -4127,9 +4144,11 @@ export class SpaceList {
           ? [m, tag, hostHint, latText ? `${latText} SSH RPC` : null, connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText, "拖拽向下或右键收纳"].filter(Boolean).join(" · ")
           : `${label} · ${subText}`;
 
-      // Clean airy hairline divider between machine groups (no outer boxes)
+      // Full-width hairline aligned flush with left/right edges of highlight boxes;
+      // hides smoothly (opacity: 0) when adjacent above or below a selected/hovered row (zero layout shift).
       if (!collapsed && idx > 0) {
-        out.push(div().mx(8).my(4).h(1).flex_none().bg(t.border).opacity(dark ? 0.55 : 0.75));
+        const hideDivider = prevBottomHighlighted || isFoldedFocusCard || isHovered;
+        out.push(div().w_full().my(4).h(1).flex_none().bg(t.border).opacity(hideDivider ? 0 : (dark ? 0.55 : 0.75)));
       }
 
       const head = h_flex()
@@ -4231,7 +4250,7 @@ export class SpaceList {
       const cell = collapsed ? railCell : (el) => el;
       if (hasActive && folded) this.activeAt = out.length;
       out.push(cell(head));
-      if (!collapsed && rebuilt) return;
+      if (!collapsed && rebuilt) return isHovered;
 
       if (!collapsed && login) {
         out.push(v_flex().px(10).pb(6).gap(3).flex_none()
@@ -4245,7 +4264,7 @@ export class SpaceList {
               .child(this.copiedLogin === login ? "Copied" : "Copy"))));
       }
 
-      if (folded) return;
+      if (folded) return isFoldedFocusCard || isHovered;
 
       if (mine.length) {
         for (const r of mine) pushSpace(r, true, hasActive, out);
@@ -4254,10 +4273,12 @@ export class SpaceList {
       } else {
         out.push(cell(empty));
       }
+      return isBottomRowHighlighted(mine, folded, isFoldedFocusCard, isHovered);
     };
 
+    let prevBottomHighlighted = false;
     for (let idx = 0; idx < primaryMachines.length; idx++) {
-      renderMachine(primaryMachines[idx], idx);
+      prevBottomHighlighted = renderMachine(primaryMachines[idx], idx, prevBottomHighlighted);
     }
 
     // Publish shelf summary for the footer archive button without polluting the Spaces list
