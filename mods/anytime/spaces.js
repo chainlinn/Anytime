@@ -2245,9 +2245,20 @@ export class SpaceList {
       for (const k of kids) nestedAddrs.add(k.terminal.address);
     }
 
+    // Respect explicit `done` resolutions from Central Dispatch Chat (`@reply` or manual `✓`)
+    const rawChatAck = shared("chat.ack");
+    const chatAck = rawChatAck && typeof rawChatAck === "object" && !Array.isArray(rawChatAck) ? rawChatAck : {};
+    const resolveDoneAck = (addr, status) => {
+      if (status !== "done" || !addr) return status;
+      const ackTurn = chatAck[addr];
+      if (typeof ackTurn !== "number") return status;
+      const turn = termByAddr.get(addr)?.turn ?? 0;
+      return ackTurn >= turn ? "idle" : status;
+    };
+
     const effectiveAgentStatus = (a) => {
       const kids = helpersByAddr.get(a.address) ?? [];
-      return maxStatus(a.status, ...kids.map((k) => (k.status === "done" ? "idle" : k.status)));
+      return maxStatus(resolveDoneAck(a.address, a.status), ...kids.map((k) => (k.status === "done" ? "idle" : k.status)));
     };
 
     // Priority order for agent.next / agent.prev / agent.select (decoupled from tree visual order)
@@ -2260,15 +2271,17 @@ export class SpaceList {
         || (b.agent.seq - a.agent.seq));
     setAgentOrder(navOrder.map(({ agent }) => agent.address));
 
-    // Bottom-up status maps (including sub-agent bubbling)
+    // Bottom-up status maps (including sub-agent bubbling & explicit Chat `done` acks)
     const tabStatusMap = new Map();
     const spaceStatusMap = new Map();
     for (const s of sp) {
-      let sBest = s.status;
-      for (const tab of s.tabs ?? []) {
-        let tBest = tab.status;
-        for (const p of panesByTab.get(tab.id) ?? []) {
-          tBest = maxStatus(tBest, p.status);
+      const sTabs = s.tabs ?? [];
+      let sBest = sTabs.length ? null : s.status;
+      for (const tab of sTabs) {
+        const tPanes = panesByTab.get(tab.id) ?? [];
+        let tBest = tPanes.length ? null : tab.status;
+        for (const p of tPanes) {
+          tBest = maxStatus(tBest, resolveDoneAck(p.terminal, p.status));
           const ag = agentByPane.get(p.pane);
           if (ag) tBest = maxStatus(tBest, effectiveAgentStatus(ag));
           else if (p.terminal) {
@@ -2394,7 +2407,7 @@ export class SpaceList {
       const tabTopCount = (panesByTab.get(tab.id) ?? []).filter((x) => !childPaneIdsGlobal.has(x.pane)).length;
       const inSplit = tabTopCount > 1;
       const title = inSplit ? (p.name || coreTerm?.name || paneTitle(p)) : tabTitle(tab, p);
-      const ownStatus = ag ? ag.status : (p.status ?? null);
+      const ownStatus = resolveDoneAck(p.terminal, ag ? ag.status : (p.status ?? null));
       const isError = coreTerm?.report?.state === "error" || coreTerm?.status === "error";
       const blockKind = coreTerm?.report?.kind ?? (isError ? "error" : null);
       const progress = typeof coreTerm?.report?.progress === "number" ? coreTerm.report.progress : null;
@@ -2553,7 +2566,7 @@ export class SpaceList {
     return {
       ps, foc, now, spaceById, tabById, spaceByTab,
       panesByTab, paneByTerm, termByAddr, agentByPane, agentByAddr,
-      helpersByAddr, descendantsOf, effectiveAgentStatus,
+      helpersByAddr, descendantsOf, effectiveAgentStatus, resolveDoneAck,
       tabStatusMap, spaceStatusMap,
       attention, pendingItems, workingItems, pinnedItems, recentItems, railAgents,
       counts: {
@@ -2892,7 +2905,7 @@ export class SpaceList {
     if (this.filterMode === "agents") {
       return Boolean(ag || p.program?.agent || (p.terminal && snap.descendantsOf(p.terminal).length > 0));
     }
-    const st = ag ? snap.effectiveAgentStatus(ag) : p.status;
+    const st = ag ? snap.effectiveAgentStatus(ag) : snap.resolveDoneAck(p.terminal, p.status);
     if (st && st !== "idle") return true;
     if (p.terminal) {
       for (const k of snap.descendantsOf(p.terminal)) {
@@ -3452,14 +3465,16 @@ export class SpaceList {
         ?? svg(C(isMod ? "file-text" : "terminal")).size(12).flex_none().text_color(isFocusedRow ? t.foreground : t.dim);
 
       // Show own status (or bubbled status from folded subs!)
+      const agOwnStatus = ag ? snap.resolveDoneAck(ag.address, ag.status) : null;
+      const pOwnStatus = snap.resolveDoneAck(p.terminal, p.status);
       const ownStatus = ag
-        ? (subsOpen ? ag.status : snap.effectiveAgentStatus(ag))
+        ? (subsOpen ? agOwnStatus : snap.effectiveAgentStatus(ag))
         : maxStatus(
-          p.status && p.status !== "idle" ? p.status : null,
+          pOwnStatus && pOwnStatus !== "idle" ? pOwnStatus : null,
           ...(!subsOpen ? subs.map((k) => (k.status === "done" ? "idle" : k.status)) : []),
         );
       const showStatus = ag ? ownStatus : (ownStatus && ownStatus !== "idle" ? ownStatus : null);
-      const ageText = ag && ag.status !== "idle" ? this.agentAge(ag, snap.now) : "";
+      const ageText = ag && agOwnStatus !== "idle" ? this.agentAge(ag, snap.now) : "";
       const l2Hovered = this.hoveredL2Row === item.key;
       const splitBarColor = isLocatedTab ? t.accent : isActiveTab ? t.accent + (dark ? "7A" : "6A") : t.foreground + (dark ? "24" : "20");
 

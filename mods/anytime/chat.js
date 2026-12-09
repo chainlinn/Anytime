@@ -1,8 +1,11 @@
-// Anytime Central Dispatch Group Chat — refined traditional group-chat UI/UX:
-// - Summary-first delivery: agents wait in the quiet bottom "整理汇报…" bar until their AI summary
-//   and 16-line screen snapshot are ready, then publish one complete, crisp message bubble (zero loading bubbles)
-// - Consecutive message grouping, 5-minute time dividers, Space-color binding, live avatar status pips
-// - Zero-layout-shift floating hover action bar (回复 / 原屏 / 窗口 ↗), quoted replies, native @Agent InlineTokens
+// Anytime Central Dispatch Group Chat — minimal mental model & summary-first state machine:
+// - Summary-first delivery: agents wait in the quiet bottom "整理汇报…" bar until their AI summary,
+//   conservative `action` / `fyi` classification, and 16-line screen snapshot are ready
+// - Clear browsing vs. resolution boundary: viewing raw screen (`原屏`) or jumping (`窗口 ↗`) never
+//   falsely clears a pending item; replying (`@Agent`), terminal follow-up (`working` / next `turn`),
+//   or clicking the reversible `✓` checkmark on any bubble cleanly resolves it
+// - Consecutive message grouping, 5-minute time dividers, Space-color binding, live avatar status pips,
+//   zero-layout-shift floating hover action bar, quoted replies, native @Agent InlineTokens
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, TextareaState, Textarea } from "gpui-base";
@@ -126,6 +129,28 @@ function cleanFallbackText(member, lines, statusKind) {
   return "本轮任务已完成";
 }
 
+function msgKind(msg) {
+  if (!msg || msg.role !== "agent") return "fyi";
+  if (msg.status === "blocked") return "action"; // Hard safety floor: blocked is NEVER fyi
+  return msg.kind === "fyi" ? "fyi" : "action";
+}
+
+function msgState(msg) {
+  if (!msg || msg.role !== "agent") return "resolved";
+  if (msg.state === "pending" || msg.state === "resolved") return msg.state;
+  return msg.replied ? "resolved" : "pending";
+}
+
+function shallowObjEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) if (a[k] !== b[k]) return false;
+  return true;
+}
+
 export class DispatchChat {
   constructor(cx, persist) {
     this.persist = persist;
@@ -188,53 +213,137 @@ export class DispatchChat {
     cx.timer.after(150, (cx) => {
       const members = this.collectMembers();
       this.syncEvents(members, cx);
-      this.publishBadge(members);
+      this.reconcileAndPublish(members);
       if (this.messages.length) {
         this.pendingScrollItem = "bottom";
         cx.notify();
       }
     });
-    // Keep summary-first event detection & badge sync alive even while Chat drawer is closed/hidden
+    // Keep summary-first event detection & badge/ack sync alive even while Chat drawer is closed/hidden
     cx.timer.every(2000, (cx) => {
       const members = this.collectMembers();
       this.syncEvents(members, cx);
-      this.publishBadge(members);
+      this.reconcileAndPublish(members);
     });
   }
 
-  isPendingUnreplied(msg, liveByAddr) {
-    if (!msg || msg.role !== "agent" || msg.replied) return false;
+  isActivePendingAction(msg, liveByAddr) {
+    if (!msg || msg.role !== "agent") return false;
+    if (msgKind(msg) !== "action" || msgState(msg) !== "pending") return false;
     if (msg.status !== "blocked" && msg.status !== "done") return false;
-    const live = liveByAddr.get(msg.addr);
-    if (!live) return false;
-    if (live.status === "working" || (live.turn ?? 0) > (msg.turn ?? 0)) {
-      msg.replied = true;
-      return false;
-    }
-    return true;
+    return liveByAddr.has(msg.addr);
   }
 
-  publishBadge(members) {
+  reconcileAndPublish(members) {
     if (!this.persist || checking()) return { count: 0, blocked: 0 };
     const liveByAddr = new Map((members ?? []).map((m) => [m.addr, m]));
     let count = 0;
     let blocked = 0;
     let mutated = false;
+
+    // Track explicit resolution acks (`@reply` or manual `✓`) per live addr for left-sidebar sync
+    const explicitAckTurn = new Map();
+    const pendingDoneMinTurn = new Map();
+
     for (const msg of this.messages) {
-      const wasReplied = Boolean(msg.replied);
-      if (this.isPendingUnreplied(msg, liveByAddr)) {
+      if (!msg || msg.role !== "agent") continue;
+      const kind = msgKind(msg);
+      let state = msgState(msg);
+      const live = liveByAddr.get(msg.addr);
+      const turn = msg.turn ?? 0;
+
+      // Auto-resolve ONLY when the terminal genuinely moves forward (`working` or newer `turn`),
+      // NEVER when merely focused/glanced (`done -> idle` at the same turn).
+      if (kind === "action" && state === "pending" && live) {
+        const liveTurn = live.turn ?? 0;
+        const canAutoResolve = msg.manualPinnedPending
+          ? liveTurn > (msg.autoResolveAfterTurn ?? turn)
+          : (live.status === "working" || liveTurn > turn);
+        if (canAutoResolve) {
+          msg.state = "resolved";
+          msg.replied = true;
+          msg.resolvedBy = "terminal";
+          msg.manualPinnedPending = false;
+          state = "resolved";
+          mutated = true;
+        }
+      }
+
+      if (kind === "action" && state === "pending" && live && (msg.status === "blocked" || msg.status === "done")) {
         count++;
         if (msg.status === "blocked") blocked++;
-      } else if (!wasReplied && msg.replied) {
-        mutated = true;
+        if (msg.status === "done") {
+          const prevMin = pendingDoneMinTurn.get(msg.addr);
+          if (prevMin === undefined || turn < prevMin) pendingDoneMinTurn.set(msg.addr, turn);
+        }
+      } else if (
+        state === "resolved"
+        && live
+        && msg.status === "done"
+        && (msg.resolvedBy === "reply" || msg.resolvedBy === "manual")
+      ) {
+        const prevAck = explicitAckTurn.get(msg.addr);
+        if (prevAck === undefined || turn > prevAck) explicitAckTurn.set(msg.addr, turn);
       }
     }
+
     if (mutated) this.saveMessages();
-    const prev = shared("chat.badge");
-    if (prev?.count !== count || prev?.blocked !== blocked) {
+
+    const prevBadge = shared("chat.badge");
+    if (prevBadge?.count !== count || prevBadge?.blocked !== blocked) {
       setShared("chat.badge", { count, blocked });
     }
+
+    // Only publish `chat.ack` for turns explicitly resolved by user reply or manual checkmark,
+    // never hiding a turn that still has an active unresolved `action` message.
+    const nextAck = {};
+    for (const [addr, ackTurn] of explicitAckTurn.entries()) {
+      const pendingTurn = pendingDoneMinTurn.get(addr);
+      if (pendingTurn !== undefined && pendingTurn >= ackTurn) continue;
+      nextAck[addr] = ackTurn;
+    }
+    const prevAck = shared("chat.ack") ?? {};
+    if (!shallowObjEqual(prevAck, nextAck)) {
+      setShared("chat.ack", nextAck);
+    }
+
     return { count, blocked };
+  }
+
+  toggleResolved(msg, cx) {
+    if (!msg || msg.role !== "agent") return;
+    const live = this.lastMembers.find((m) => m.addr === msg.addr);
+    if (msgState(msg) === "resolved") {
+      msg.state = "pending";
+      msg.replied = false;
+      msg.resolvedBy = null;
+      msg.manualPinnedPending = true;
+      msg.autoResolveAfterTurn = Math.max(msg.turn ?? 0, live?.turn ?? 0);
+    } else {
+      msg.state = "resolved";
+      msg.replied = true;
+      msg.resolvedBy = "manual";
+      msg.manualPinnedPending = false;
+      msg.resolvedAt = Date.now();
+      if (this.replyQuote?.msgId === msg.id) this.replyQuote = null;
+    }
+    this.saveMessages();
+    this.reconcileAndPublish(this.collectMembers());
+    cx.notify();
+  }
+
+  promoteFyiToAction(msg, cx) {
+    if (!msg || msg.role !== "agent") return;
+    const live = this.lastMembers.find((m) => m.addr === msg.addr);
+    msg.kind = "action";
+    msg.state = "pending";
+    msg.replied = false;
+    msg.resolvedBy = null;
+    msg.manualPinnedPending = true;
+    msg.autoResolveAfterTurn = Math.max(msg.turn ?? 0, live?.turn ?? 0);
+    this.saveMessages();
+    this.reconcileAndPublish(this.collectMembers());
+    cx.notify();
   }
 
   close() {
@@ -402,6 +511,7 @@ export class DispatchChat {
     cx.spawn(async (cx) => {
       let lines = [];
       let summary = "";
+      let kind = "action"; // Conservative default: always require action unless proven pure FYI
       try {
         const readRes = await hc(["read", "--lines", "40", member.addr]);
         if (readRes.code === 0) {
@@ -420,6 +530,7 @@ export class DispatchChat {
               if (pyRes.code === 0) {
                 const parsed = JSON.parse(pyRes.stdout || "");
                 if (typeof parsed?.summary === "string") summary = parsed.summary.trim();
+                if (statusKind === "done" && parsed?.kind === "fyi") kind = "fyi";
               }
             } catch {}
           }
@@ -448,6 +559,9 @@ export class DispatchChat {
         machine: member.machine,
         program: member.program ? { icon: member.program.icon, tint: member.program.tint, name: member.program.name } : null,
         status: statusKind,
+        kind: statusKind === "blocked" ? "action" : kind,
+        state: "pending",
+        resolvedBy: null,
         blockKind: member.blockKind,
         turn: member.turn,
         text: finalText,
@@ -465,7 +579,7 @@ export class DispatchChat {
         this.unreadBelow++;
       }
       this.saveMessages();
-      this.publishBadge(this.collectMembers());
+      this.reconcileAndPublish(this.collectMembers());
       cx.notify();
     });
   }
@@ -635,6 +749,7 @@ export class DispatchChat {
       return;
     }
 
+    const quoteMsgId = this.replyQuote?.msgId ?? null;
     const quote = this.replyQuote ? { name: this.replyQuote.name, text: this.replyQuote.text } : null;
     this.input.set_value("");
     this.mention = null;
@@ -652,9 +767,37 @@ export class DispatchChat {
     };
     this.messages.push(msg);
     if (this.messages.length > MAX_MESSAGES) this.messages = this.messages.slice(-MAX_MESSAGES);
+
+    // 0ms optimistic state resolution: replying marks ALL unresolved bubbles from the targeted Agent(s)
+    // (plus the quoted bubble) as resolved immediately, rolling back cleanly if `hc send` fails.
+    const targetAddrSet = new Set(targets.map((tg) => tg.addr));
+    const rollbackByAddr = new Map();
+    const now = Date.now();
+    for (const prev of this.messages) {
+      if (prev.role !== "agent") continue;
+      const matchesTarget = targetAddrSet.has(prev.addr) && msgState(prev) === "pending";
+      const matchesQuote = quoteMsgId && prev.id === quoteMsgId && targetAddrSet.has(prev.addr);
+      if (!matchesTarget && !matchesQuote) continue;
+      if (!rollbackByAddr.has(prev.addr)) rollbackByAddr.set(prev.addr, []);
+      rollbackByAddr.get(prev.addr).push({
+        msg: prev,
+        state: prev.state,
+        replied: prev.replied,
+        resolvedBy: prev.resolvedBy,
+        manualPinnedPending: prev.manualPinnedPending,
+        resolvedAt: prev.resolvedAt,
+      });
+      prev.state = "resolved";
+      prev.replied = true;
+      prev.resolvedBy = "reply";
+      prev.manualPinnedPending = false;
+      prev.resolvedAt = now;
+    }
+
     this.pendingScrollItem = "bottom";
     this.unreadBelow = 0;
     this.saveMessages();
+    this.reconcileAndPublish(this.collectMembers());
     this.sendingCount++;
     cx.notify();
 
@@ -682,17 +825,22 @@ export class DispatchChat {
         const okCount = msg.targets.filter((t) => t.ok).length;
         msg.delivery = okCount === msg.targets.length ? "sent" : (okCount > 0 ? "partial" : "error");
 
-        const repliedAddrs = new Set(msg.targets.filter((t) => t.ok).map((t) => t.addr));
-        for (const addr of repliedAddrs) this.awaitingReply.add(addr);
-        for (let i = this.messages.length - 1; i >= 0; i--) {
-          const prev = this.messages[i];
-          if (prev.role === "agent" && repliedAddrs.has(prev.addr)) {
-            prev.replied = true;
-            repliedAddrs.delete(prev.addr);
+        for (const tg of msg.targets) {
+          if (tg.ok) {
+            this.awaitingReply.add(tg.addr);
+          } else {
+            // Roll back optimistic resolution for targets whose `hc send` failed
+            for (const snap of rollbackByAddr.get(tg.addr) ?? []) {
+              snap.msg.state = snap.state;
+              snap.msg.replied = snap.replied;
+              snap.msg.resolvedBy = snap.resolvedBy;
+              snap.msg.manualPinnedPending = snap.manualPinnedPending;
+              snap.msg.resolvedAt = snap.resolvedAt;
+            }
           }
         }
         this.saveMessages();
-        this.publishBadge(this.collectMembers());
+        this.reconcileAndPublish(this.collectMembers());
       } finally {
         this.sendingCount = Math.max(0, this.sendingCount - 1);
         cx.notify();
@@ -786,19 +934,50 @@ export class DispatchChat {
       }))));
   }
 
-  renderAgentBubble(t, msg, grouped, dark, liveByAddr, colors) {
+  renderAgentBubble(t, msg, grouped, dark, liveByAddr, colors, latestMsgIdByAddr) {
     const live = liveByAddr.get(msg.addr);
     const isAlive = Boolean(live);
-    const isBlocked = msg.status === "blocked";
-    const isPermission = isBlocked && msg.blockKind === "permission";
+    const kind = msgKind(msg);
+    const state = msgState(msg);
+    const isResolved = state === "resolved";
+    const isActionPending = kind === "action" && !isResolved;
+    const isFyiPending = kind === "fyi" && !isResolved;
+    const isBlockedPending = isActionPending && msg.status === "blocked";
+    const isPermissionPending = isBlockedPending && msg.blockKind === "permission";
+    const isReplying = this.replyQuote?.msgId === msg.id;
+    const isRunningReply = isResolved
+      && msg.resolvedBy === "reply"
+      && live?.status === "working"
+      && latestMsgIdByAddr?.get(msg.addr) === msg.id;
     const hovered = this.hoveredMsg === msg.id || this.hoveredToolbar === msg.id;
     const screenOpen = this.expandedScreens.has(msg.id);
-    const bubbleBg = isBlocked
-      ? (dark ? t.blocked + "12" : t.blocked + "0B")
-      : (dark ? t.foreground + "07" : t.surface);
-    const bubbleBorder = isBlocked
-      ? t.blocked + "4D"
-      : (dark ? t.foreground + "12" : t.border);
+
+    const railColor = isReplying
+      ? t.accent
+      : isBlockedPending
+        ? t.blocked
+        : isActionPending
+          ? t.done
+          : null;
+    const bubbleBg = isBlockedPending
+      ? (dark ? t.blocked + "13" : t.blocked + "0B")
+      : isActionPending
+        ? (dark ? t.done + "10" : t.done + "09")
+        : isResolved
+          ? (dark ? t.foreground + "04" : t.surface)
+          : (dark ? t.foreground + "06" : t.surface);
+    const bubbleBorder = isReplying
+      ? t.accent
+      : isBlockedPending
+        ? t.blocked + "52"
+        : isActionPending
+          ? t.done + "45"
+          : (dark ? t.foreground + "12" : t.border);
+    const avatarBorder = isBlockedPending
+      ? t.blocked + "60"
+      : isActionPending
+        ? t.done + "50"
+        : t.border;
     const pic = appIcon(live?.program ?? msg.program, 14, t)
       ?? svg(C("terminal")).size(12.5).flex_none().text_color(t.muted);
     const paneId = live?.pane ?? msg.pane;
@@ -829,6 +1008,78 @@ export class DispatchChat {
       .on_click(onClick)
       .child(label);
 
+    // Compact, always-visible status + reversible checkmark pill on every bubble's bottom-right
+    const statusFooter = () => {
+      if (isReplying) {
+        return h_flex()
+          .h(18).px(6).gap(3.5).rounded_full().items_center()
+          .bg(t.accent + "18").text_size(10).font_medium().text_color(t.accent)
+          .child("✎ 回复中…");
+      }
+      if (isActionPending) {
+        const tone = isBlockedPending ? t.blocked : t.done;
+        const lbl = isPermissionPending ? "待审批" : isBlockedPending ? "待确认" : "待处理";
+        return h_flex()
+          .id(`msg-check-${msg.id}`)
+          .h(19).px(6.5).gap(4).rounded_full().items_center().cursor_pointer()
+          .bg(tone + "16")
+          .border_1().border_color(tone + "36")
+          .text_size(10).font_medium().text_color(tone)
+          .hover((s) => s.bg(tone + "28").border_color(tone + "66"))
+          .tooltip("点击打勾标为已处理")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => this.toggleResolved(msg, cx))
+          .child(div().size(9).rounded_full().border(1.3).border_color(tone))
+          .child(lbl);
+      }
+      if (isFyiPending) {
+        return h_flex().gap(4).items_center()
+          .child(div()
+            .id(`msg-fyi-${msg.id}`)
+            .h(18).px(6).rounded_full().flex().items_center().cursor_pointer()
+            .bg(t.foreground + "07")
+            .text_size(10).text_color(t.dim)
+            .hover((s) => s.bg(t.hover).text_color(t.muted))
+            .tooltip("AI 判定无需后续处理 · 点击转为待处理")
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => this.promoteFyiToAction(msg, cx))
+            .child("通知"))
+          .child(div()
+            .id(`msg-check-${msg.id}`)
+            .size(18).rounded_full().flex().items_center().justify_center().cursor_pointer()
+            .border_1().border_color(t.border)
+            .text_size(10).text_color(t.dim)
+            .hover((s) => s.bg(t.done + "18").border_color(t.done + "55").text_color(t.done))
+            .tooltip("打勾归档")
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => this.toggleResolved(msg, cx))
+            .child("✓"));
+      }
+      if (isRunningReply) {
+        return h_flex()
+          .id(`msg-check-${msg.id}`)
+          .h(18).px(6).gap(4).rounded_full().items_center().cursor_pointer()
+          .bg(t.working + "16")
+          .text_size(10).font_medium().text_color(t.working)
+          .hover((s) => s.bg(t.working + "24"))
+          .tooltip("Agent 正在处理你的回复 · 点击可取消勾选")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => this.toggleResolved(msg, cx))
+          .child(svg(C("spinner")).size(9).flex_none().text_color(t.working).spin(900))
+          .child("执行中");
+      }
+      const resolvedLabel = msg.resolvedBy === "reply" ? "✓ 已回复" : "✓ 已处理";
+      return h_flex()
+        .id(`msg-check-${msg.id}`)
+        .h(18).px(5.5).rounded_full().items_center().cursor_pointer()
+        .text_size(10).text_color(t.dim)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(kind === "fyi" ? "点击取消归档" : "点击取消勾选，恢复为待处理")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => this.toggleResolved(msg, cx))
+        .child(resolvedLabel);
+    };
+
     return h_flex()
       .id(msg.id)
       .w_full()
@@ -853,51 +1104,49 @@ export class DispatchChat {
           .rounded_full()
           .bg(t.foreground + "09")
           .border_1()
-          .border_color(isBlocked ? t.blocked + "55" : t.border)
+          .border_color(avatarBorder)
           .flex()
           .items_center()
           .justify_center()
           .cursor_pointer()
-          .tooltip(paneId ? `点击跳转 ${msg.name} 窗口` : msg.name)
+          .tooltip(paneId ? `点击跳转 ${msg.name} 窗口（不改变消息状态）` : msg.name)
           .on_click(() => { if (paneId) run("pane.focus", { pane: paneId }); })
           .child(pic)
           .child(div().absolute().right(-1).bottom(-1).size(7).rounded_full().border(1.5).border_color(t.background).bg(livePipColor)))
-      // Right content stack (sender row + bubble + zero-shift floating hover toolbar)
+      // Right content stack (clean identity header + bubble + zero-shift floating hover toolbar)
       .child(v_flex().flex_1().min_w(0).gap(3.5)
         .when(!grouped, (el) => el.child(h_flex().gap(5).px(1).items_center()
           .child(div()
             .id(`msg-name-${msg.id}`)
             .min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.foreground)
+            .when(isResolved, (s) => s.opacity(0.8))
             .cursor_pointer().hover((s) => s.text_color(t.accent))
             .on_click(() => { if (paneId) run("pane.focus", { pane: paneId }); })
             .child(msg.name))
           .when(Boolean(loc), (s) => s.child(h_flex().gap(3.5).min_w(0).items_center()
             .child(div().size(5).rounded(1.5).flex_none().bg(spaceFill))
             .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(loc))))
-          .when(isBlocked && !msg.replied, (s) => s.child(div().flex_none().px(4.5).h(14).rounded(3.5).bg(t.blocked + "20")
-            .flex().items_center().text_size(9.5).font_medium().text_color(t.blocked)
-            .child(isPermission ? "待审批" : "待确认")))
-          .when(msg.replied, (s) => s.child(div().flex_none().text_size(10).text_color(t.dim).child("✓ 已回复")))
           .child(div().flex_1())
           .child(div().flex_none().text_size(10).text_color(t.dim).child(formatClock(msg.at)))))
         // Speech bubble with floating zero-shift hover action pill
         .child(v_flex()
           .relative()
           .w_full()
-          .pl(isBlocked ? 12 : 11)
+          .pl(railColor ? 12 : 11)
           .pr(11)
-          .py(8)
-          .gap(7)
+          .pt(8)
+          .pb(6.5)
+          .gap(6)
           .rounded(12)
           .when(!grouped, (el) => el.rounded_tl(4))
           .border_1()
           .bg(bubbleBg)
           .border_color(bubbleBorder)
-          .when(isBlocked, (el) => el.child(
-            div().absolute().left(3).top(8).bottom(8).w(2.5).rounded_full().bg(t.blocked),
+          .when(Boolean(railColor), (el) => el.child(
+            div().absolute().left(3).top(8).bottom(8).w(2.5).rounded_full().bg(railColor),
           ))
           // Slack-style floating hover toolbar (absolute positioned -> ZERO vertical jump!)
-          .when(hovered && !isPermission, (el) => el.child(h_flex()
+          .when(hovered && !isPermissionPending, (el) => el.child(h_flex()
             .id(`msg-toolbar-${msg.id}`)
             .absolute()
             .top(-11)
@@ -919,9 +1168,15 @@ export class DispatchChat {
             .when(isAlive, (b) => b.child(floatBtn(`msg-reply-${msg.id}`, "回复", (_e, cx) => this.replyTo(msg, cx))))
             .when(isAlive || Boolean(msg.screen), (b) => b.child(floatBtn(`msg-screen-${msg.id}`, screenOpen ? "收起" : "原屏", (_e, cx) => this.toggleScreen(msg, cx))))
             .when(Boolean(paneId), (b) => b.child(floatBtn(`msg-focus-${msg.id}`, "窗口 ↗", () => run("pane.focus", { pane: paneId }))))))
-          // Main conversational report text
-          .child(div().text_size(12.5).line_height("18.5px").text_color(t.foreground).child(msg.text))
-          // Inline collapsible raw terminal preview
+          // Main conversational report text (subtly recedes once resolved so active items pop instantly)
+          .child(div()
+            .text_size(12.5)
+            .line_height("18.5px")
+            .text_color(t.foreground)
+            .when(isResolved, (s) => s.opacity(0.72))
+            .when(isFyiPending, (s) => s.opacity(0.9))
+            .child(msg.text))
+          // Inline collapsible raw terminal preview (pure browsing — never alters resolution state)
           .when(screenOpen, (el) => el.child(v_flex()
             .w_full()
             .rounded(7)
@@ -939,18 +1194,21 @@ export class DispatchChat {
               ? [div().text_size(10.5).text_color(t.dim).child("读取屏幕中…")]
               : (msg.screen || "(无屏幕输出)").split("\n").map((ln) => div()
                 .w_full().min_w(0).truncate().text_size(10.5).line_height("15px").text_color(t.muted).child(ln || " "))))))
-          // Always-visible primary CTA for permission-blocked prompts
-          .when(isPermission, (el) => el.child(h_flex().gap(6).items_center()
-            .when(Boolean(paneId), (b) => b.child(div()
-              .id(`msg-approve-${msg.id}`)
-              .h(24).px(9).rounded(6).flex().items_center().cursor_pointer()
-              .bg(t.blocked).text_size(11).font_medium().text_color("#ffffff")
-              .hover((s) => s.opacity(0.9))
-              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-              .on_click(() => run("pane.focus", { pane: paneId }))
-              .child("前往审批 ↗")))
-            .when(isAlive, (b) => b.child(floatBtn(`msg-reply-${msg.id}`, "回复", (_e, cx) => this.replyTo(msg, cx))))
-            .when(isAlive || Boolean(msg.screen), (b) => b.child(floatBtn(`msg-screen-${msg.id}`, screenOpen ? "收起原屏" : "原屏", (_e, cx) => this.toggleScreen(msg, cx))))))));
+          // Bottom row: always-visible permission CTA (when pending) + universal reversible state pill
+          .child(h_flex().w_full().items_center().gap(5)
+            .when(isPermissionPending, (el) => el
+              .when(Boolean(paneId), (b) => b.child(div()
+                .id(`msg-approve-${msg.id}`)
+                .h(22).px(8).rounded(6).flex().items_center().cursor_pointer()
+                .bg(t.blocked).text_size(10.5).font_medium().text_color("#ffffff")
+                .hover((s) => s.opacity(0.9))
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click(() => run("pane.focus", { pane: paneId }))
+                .child("前往审批 ↗")))
+              .when(isAlive, (b) => b.child(floatBtn(`msg-reply-${msg.id}`, "回复", (_e, cx) => this.replyTo(msg, cx))))
+              .when(isAlive || Boolean(msg.screen), (b) => b.child(floatBtn(`msg-screen-${msg.id}`, screenOpen ? "收起" : "原屏", (_e, cx) => this.toggleScreen(msg, cx)))))
+            .child(div().flex_1())
+            .child(statusFooter()))));
   }
 
   render(t, cx) {
@@ -984,9 +1242,13 @@ export class DispatchChat {
     // Build timeline children with 5-min time dividers & consecutive sender grouping
     const timelineEls = [];
     let firstPendingIdx = -1;
-    const badgeStats = this.publishBadge(members);
+    const badgeStats = this.reconcileAndPublish(members);
     const unrepliedPendingCount = badgeStats.count;
     const unrepliedBlockedCount = badgeStats.blocked;
+    const latestMsgIdByAddr = new Map();
+    for (const m of this.messages) {
+      if (m?.role === "agent" && m.addr) latestMsgIdByAddr.set(m.addr, m.id);
+    }
     let prev = null;
     for (let i = 0; i < this.messages.length; i++) {
       const msg = this.messages[i];
@@ -1006,12 +1268,12 @@ export class DispatchChat {
         && (msg.at - prev.at < GROUP_WINDOW_MS)
         && (msg.role === "user" || prev.addr === msg.addr),
       );
-      if (firstPendingIdx === -1 && this.isPendingUnreplied(msg, liveByAddr)) {
+      if (firstPendingIdx === -1 && this.isActivePendingAction(msg, liveByAddr)) {
         firstPendingIdx = timelineEls.length;
       }
       timelineEls.push(msg.role === "user"
         ? this.renderUserBubble(t, msg, sameSender, liveByAddr)
-        : this.renderAgentBubble(t, msg, sameSender, dark, liveByAddr, colors));
+        : this.renderAgentBubble(t, msg, sameSender, dark, liveByAddr, colors, latestMsgIdByAddr));
       prev = msg;
     }
 
@@ -1088,12 +1350,12 @@ export class DispatchChat {
           .font_medium()
           .text_color(unrepliedBlockedCount > 0 ? t.blocked : t.done)
           .hover((s) => s.opacity(0.85))
-          .tooltip("定位到最早一条未回复的汇报")
+          .tooltip("定位到最早一条待处理的汇报")
           .on_click((_e, cx) => {
             this.pendingScrollItem = firstPendingIdx;
             cx.notify();
           })
-          .child(`待回复 ${unrepliedPendingCount}`)))
+          .child(`待处理 ${unrepliedPendingCount}`)))
         .when(this.messages.length > 0, (el) => el.child(div()
           .id("chat-clear")
           .px(5)
@@ -1110,7 +1372,7 @@ export class DispatchChat {
             this.replyQuote = null;
             this.unreadBelow = 0;
             this.saveMessages();
-            this.publishBadge(this.collectMembers());
+            this.reconcileAndPublish(this.collectMembers());
             cx.notify();
           })
           .child("清空"))))

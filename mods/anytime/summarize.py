@@ -22,9 +22,15 @@ SYSTEM_PROMPT_CARD = (
 )
 
 SYSTEM_PROMPT_CHAT = (
-    "你是工作群里的开发 Agent 汇报助手。根据最近一段终端屏幕内容，用1到2句简短自然的中文（20-55字），"
-    "像同事在群里汇报一样直接说明：刚刚完成了什么结果，或者目前卡在什么问题/需要用户确认什么。"
-    "保留关键文件名、命令、错误或数字；不要任何前缀、不要引号、不要客套寒暄、不要换行。"
+    "你是工作群里的开发 Agent 汇报助手。根据最近一段终端屏幕内容，严格按单行格式输出：[ACTION] 汇报正文 或 [FYI] 汇报正文\n"
+    "1. 分类规则（宁可保守，绝不误判）：\n"
+    "- 仅当状态为 done，且任务已干净彻底收尾、无任何报错/警告、无待确认选项、无提问、无待审方案、无后续待拍板事项（如纯查询已完整答完、构建/测试/安装/推送全部成功收尾）时，才输出 [FYI]。\n"
+    "- 其他一切情况（状态为 blocked、有任何问号/确认/选项/报错/失败/跳过/待审方案/后续建议/输出截断看不清收尾，或只要有一丝不确定），一律保守输出 [ACTION]。\n"
+    "2. 汇报正文：1到2句简短自然的中文（20-55字），像同事在群里汇报一样直接说明结果或卡点，保留关键文件名、命令、错误或数字；不要引号、不要换行、不要客套寒暄。"
+)
+
+ACTION_SAFETY_RE = re.compile(
+    r"[?？]|请确认|等待确认|待确认|待审批|请审批|是否需要|要不要|需要你|请选择|(?<!没有)(?<![无零未0])(?:报错|失败|异常|冲突|阻塞)"
 )
 
 DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -86,7 +92,45 @@ def clean_summary(raw: str, max_len: int = 48) -> str:
     return text
 
 
-def call_anthropic(cfg: dict, system_prompt: str, user_prompt: str, max_len: int) -> str:
+def parse_chat_output(raw: str, status: str, max_len: int = 110):
+    """Parse `[ACTION] ...` or `[FYI] ...` conservatively; default to `action` on any ambiguity."""
+    if not raw:
+        return "", "action"
+    status_norm = (status or "").strip().lower()
+    cleaned_raw = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", raw.strip()).strip()
+
+    # Fallback tolerance if a model replies in JSON
+    if cleaned_raw.startswith("{") and cleaned_raw.endswith("}"):
+        try:
+            obj = json.loads(cleaned_raw)
+            if isinstance(obj, dict) and isinstance(obj.get("summary"), str):
+                tag = str(obj.get("kind") or "action").strip().lower()
+                text = clean_summary(obj["summary"], max_len)
+                kind = "fyi" if (status_norm == "done" and tag == "fyi" and not ACTION_SAFETY_RE.search(text)) else "action"
+                return text, kind
+        except Exception:
+            pass
+
+    lines = [ln.strip() for ln in cleaned_raw.splitlines() if ln.strip()]
+    first = lines[0] if lines else ""
+    m = re.match(r"^\[(FYI|ACTION)\]\s*(.+)$", first, flags=re.IGNORECASE)
+    if m:
+        tag = m.group(1).lower()
+        body = m.group(2)
+    else:
+        tag = "action"
+        body = first
+
+    text = clean_summary(body, max_len)
+    # Double conservative guard: blocked is NEVER fyi, and any question/error phrasing stays action
+    if status_norm != "done" or tag != "fyi" or not text or ACTION_SAFETY_RE.search(text):
+        kind = "action"
+    else:
+        kind = "fyi"
+    return text, kind
+
+
+def call_anthropic(cfg: dict, system_prompt: str, user_prompt: str) -> str:
     url = cfg["baseUrl"]
     if not url.endswith("/v1/messages"):
         url = url + ("/messages" if url.endswith("/v1") else "/v1/messages")
@@ -95,7 +139,7 @@ def call_anthropic(cfg: dict, system_prompt: str, user_prompt: str, max_len: int
     is_deepseek = "deepseek" in cfg["id"].lower()
     body = {
         "model": cfg["id"],
-        "max_tokens": 512 if is_deepseek else 160,
+        "max_tokens": 512 if is_deepseek else 180,
         "system": system_prompt,
         "messages": [{"role": "user", "content": user_prompt}],
     }
@@ -119,11 +163,11 @@ def call_anthropic(cfg: dict, system_prompt: str, user_prompt: str, max_len: int
         payload = json.loads(resp.read().decode("utf-8"))
     for block in payload.get("content") or []:
         if block.get("type") == "text" and block.get("text"):
-            return clean_summary(block["text"], max_len)
+            return block["text"]
     return ""
 
 
-def call_openai(cfg: dict, system_prompt: str, user_prompt: str, max_len: int) -> str:
+def call_openai(cfg: dict, system_prompt: str, user_prompt: str) -> str:
     url = cfg["baseUrl"]
     if not url.endswith("/chat/completions"):
         url = url + ("/chat/completions" if url.endswith("/v1") else "/v1/chat/completions")
@@ -149,15 +193,15 @@ def call_openai(cfg: dict, system_prompt: str, user_prompt: str, max_len: int) -
     choices = payload.get("choices") or []
     if choices:
         msg = choices[0].get("message") or {}
-        return clean_summary(msg.get("content") or "", max_len)
+        return msg.get("content") or ""
     return ""
 
 
-def summarize_with_model(model_id: str, system_prompt: str, user_prompt: str, max_len: int) -> str:
+def summarize_with_model(model_id: str, system_prompt: str, user_prompt: str) -> str:
     cfg = load_model_config(model_id)
     if cfg["api"] == "anthropic-messages":
-        return call_anthropic(cfg, system_prompt, user_prompt, max_len)
-    return call_openai(cfg, system_prompt, user_prompt, max_len)
+        return call_anthropic(cfg, system_prompt, user_prompt)
+    return call_openai(cfg, system_prompt, user_prompt)
 
 
 def main():
@@ -167,7 +211,10 @@ def main():
     screen = sys.argv[4] if len(sys.argv) > 4 else ""
     mode = sys.argv[5] if len(sys.argv) > 5 else "card"
     if not screen.strip():
-        print(json.dumps({"summary": ""}, ensure_ascii=False))
+        out = {"summary": ""}
+        if mode == "chat":
+            out["kind"] = "action"
+        print(json.dumps(out, ensure_ascii=False))
         return
 
     is_chat = mode == "chat"
@@ -178,10 +225,17 @@ def main():
     last_err = ""
     for model_id in candidates:
         try:
-            summary = summarize_with_model(model_id, system_prompt, user_prompt, max_len)
-            if summary:
-                print(json.dumps({"summary": summary, "model": model_id}, ensure_ascii=False))
-                return
+            raw = summarize_with_model(model_id, system_prompt, user_prompt)
+            if is_chat:
+                summary, kind = parse_chat_output(raw, status, max_len)
+                if summary:
+                    print(json.dumps({"summary": summary, "kind": kind, "model": model_id}, ensure_ascii=False))
+                    return
+            else:
+                summary = clean_summary(raw, max_len)
+                if summary:
+                    print(json.dumps({"summary": summary, "model": model_id}, ensure_ascii=False))
+                    return
         except urllib.error.HTTPError as e:
             last_err = f"{model_id}: HTTP {e.code}"
             if e.code in (402, 429, 500, 502, 503, 504):
@@ -190,7 +244,10 @@ def main():
         except Exception as e:
             last_err = f"{model_id}: {e}"
             continue
-    print(json.dumps({"summary": "", "error": last_err}, ensure_ascii=False))
+    out = {"summary": "", "error": last_err}
+    if is_chat:
+        out["kind"] = "action"
+    print(json.dumps(out, ensure_ascii=False))
     sys.exit(1)
 
 
