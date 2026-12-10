@@ -439,7 +439,7 @@ export function renderMachineMenu(t, info, overlayId) {
         .child(div().size(12).rounded_full().bg(toneHex(c.id, t)));
     })))
     .child(div().h(1).mx(4).my(2).bg(t.border))
-    .child(item("mm-topology", I("topology"), "网络拓扑 / 临时授权…", () => {
+    .child(item("mm-topology", I("topology"), "HC 网络拓扑 / 反向发现…", () => {
       closeOverlay(overlayId);
       openOverlay({
         mod: MOD,

@@ -16,9 +16,9 @@
       "words": "scope machine local computer reset filter"
     },
     {
-      "title": "Network topology & temporary grants",
+      "title": "HC network topology & reverse discovery",
       "command": "anytime.topology",
-      "words": "topology mesh network grant bridge reverse tunnel push"
+      "words": "topology mesh network hc peer reverse bridge discover"
     }
   ]
 }

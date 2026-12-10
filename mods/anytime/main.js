@@ -5,7 +5,7 @@ import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList, SpacesSettingsMenu, MachineShelfMenu, profiles, renderMachineMenu, renderSubMenu } from "./spaces.js";
 import { relayScope } from "./relay.js";
-import { activeGrants } from "./grant.js";
+import { activePeers } from "./peer.js";
 import { TopologyOverlay, TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 import { AnytimeTabs } from "./tabs.js";
 import { DispatchChat } from "./chat.js";
@@ -120,33 +120,33 @@ export default class SheetSide extends View {
       props: { machineShelf: true } });
     const openTopology = () => openOverlay({ mod: "anytime", kind: "dialog", frame: "none",
       width: TOPOLOGY_WIDTH, height: TOPOLOGY_HEIGHT, props: { topology: true } });
-    const liveGrantList = activeGrants();
-    const liveGrantCount = liveGrantList.length;
-    const lowGrant = liveGrantList.some((g) => (g.expiresAt - Date.now()) <= 60000);
-    const topoTip = liveGrantCount > 0
-      ? `网络拓扑 · ${liveGrantCount} 条临时授权生效中`
-      : "网络拓扑与临时授权（拉线连接任意两台节点）";
+    const livePeerList = activePeers();
+    const livePeerCount = livePeerList.length;
+    const lowPeer = livePeerList.some((l) => l.expiresAt && (l.expiresAt - Date.now()) <= 120000);
+    const topoTip = livePeerCount > 0
+      ? `HC 网络拓扑 · ${livePeerCount} 条反向发现生效中`
+      : "HC 网络拓扑（拉线让任意节点反向发现彼此）";
     const topoBtn = h_flex()
       .id("sheet-topology")
       .relative()
       .h(24)
-      .when(!narrow && liveGrantCount > 0, el => el.px(6).gap(3.5))
-      .when(narrow || liveGrantCount === 0, el => el.w(narrow ? 20 : 24))
+      .when(!narrow && livePeerCount > 0, el => el.px(6).gap(3.5))
+      .when(narrow || livePeerCount === 0, el => el.w(narrow ? 20 : 24))
       .flex_none()
       .items_center()
       .justify_center()
       .rounded(6)
       .cursor_pointer()
-      .text_color(liveGrantCount > 0 ? t.foreground : t.dim)
+      .text_color(livePeerCount > 0 ? t.foreground : t.dim)
       .hover(s => s.bg(t.hover).text_color(t.foreground))
       .tooltip(topoTip)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(openTopology)
       .child(svg("mods/anytime/icons/topology.svg").size(13.5).flex_none())
-      .when(!narrow && liveGrantCount > 0, el => el.child(div().text_size(10.5)
-        .text_color(lowGrant ? t.working : t.done)
-        .child(String(liveGrantCount))))
-      .when(liveGrantCount > 0, el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(lowGrant ? t.working : t.done)));
+      .when(!narrow && livePeerCount > 0, el => el.child(div().text_size(10.5)
+        .text_color(lowPeer ? t.working : t.done)
+        .child(String(livePeerCount))))
+      .when(livePeerCount > 0, el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(lowPeer ? t.working : t.done)));
     const shelfMeta = shared("machines.shelfMeta");
     const manualFallback = Object.values(profiles()).filter(p => p?.archived).length;
     const shelfCount = typeof shelfMeta?.count === "number" ? shelfMeta.count : manualFallback;
