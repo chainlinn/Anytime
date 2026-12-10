@@ -355,6 +355,108 @@ function viaTagEl(parentName, t, monoFont, size = 10.5) {
     .child(div().font_family(monoFont).text_size(size).text_color(t.muted).child(parentName));
 }
 
+function reverseViaTagEl(viaName, t, monoFont, size = 10.5) {
+  return h_flex()
+    .flex_none()
+    .items_center()
+    .gap(3)
+    .child(svg(I("reverse-hop")).size(size + 0.5).flex_none().text_color(t.dim))
+    .child(div().font_family(monoFont).text_size(size).text_color(t.muted).child(viaName));
+}
+
+function resolveScopeCardMeta({
+  activeScope,
+  machineKey,
+  label,
+  localLabel,
+  scopePeerMeta,
+  localPeerLink,
+  localCoreId,
+  coreIdToLabel,
+  routeByName,
+  endpoint,
+  host,
+  subText,
+}) {
+  const isReverse = Boolean(
+    scopePeerMeta
+    && !scopePeerMeta.isManagedChild
+    && (scopePeerMeta.isReversePeer || scopePeerMeta.temporary),
+  );
+  const remoteAlias = typeof scopePeerMeta?.remoteName === "string" ? scopePeerMeta.remoteName.trim() : "";
+  const diffAlias = Boolean(
+    scopePeerMeta
+    && !scopePeerMeta.isManagedChild
+    && remoteAlias
+    && remoteAlias.toLowerCase() !== label.toLowerCase(),
+  );
+  if (!isReverse) {
+    return {
+      isReverse: false,
+      isLocalOwned: false,
+      remoteAlias,
+      diffAlias,
+      viaHost: null,
+      viaRelayNote: null,
+      peerHubId: null,
+      detailText: "",
+    };
+  }
+
+  const peerHubId = scopePeerMeta?.peerSig?.peerHub ?? null;
+  const isLocalOwned = Boolean(
+    localPeerLink
+    || (localCoreId && peerHubId && peerHubId === localCoreId)
+    || peerHubId === "local",
+  );
+  const activeJump = localPeerLink?.consumer?.jumpName || routeByName.get(activeScope)?.parentName || null;
+  const providerJump = localPeerLink?.provider?.jumpName || (machineKey ? (routeByName.get(machineKey)?.parentName || null) : null);
+
+  let viaHost = null;
+  if (machineKey === null) {
+    if (isLocalOwned) {
+      viaHost = activeJump && activeJump.toLowerCase() !== label.toLowerCase() ? activeJump : null;
+    } else if (peerHubId && peerHubId !== "local") {
+      const resolved = coreIdToLabel.get(peerHubId) ?? "其他端";
+      viaHost = resolved.toLowerCase() !== label.toLowerCase() ? resolved : null;
+    } else if (activeJump && activeJump.toLowerCase() !== label.toLowerCase()) {
+      viaHost = activeJump;
+    }
+  } else if (isLocalOwned) {
+    viaHost = localLabel;
+  } else if (peerHubId && peerHubId !== "local") {
+    const resolved = coreIdToLabel.get(peerHubId) ?? "其他端";
+    viaHost = resolved.toLowerCase() !== label.toLowerCase() ? resolved : null;
+  } else if (activeJump && activeJump.toLowerCase() !== label.toLowerCase()) {
+    viaHost = activeJump;
+  }
+
+  const rawDetail = machineKey === null ? subText : (endpoint || host || "");
+  const detailRedundant = Boolean(
+    machineKey !== null
+    && rawDetail
+    && rawDetail.toLowerCase() === label.toLowerCase(),
+  );
+  let detailText = detailRedundant ? "" : rawDetail;
+  if (!viaHost && !detailText) detailText = subText;
+
+  const hops = [];
+  if (activeJump && activeJump !== viaHost) hops.push(activeJump);
+  if (providerJump && providerJump !== viaHost && providerJump !== activeJump) hops.push(providerJump);
+  const viaRelayNote = hops.length ? hops.join(" · ") : null;
+
+  return {
+    isReverse: true,
+    isLocalOwned,
+    remoteAlias,
+    diffAlias,
+    viaHost,
+    viaRelayNote,
+    peerHubId,
+    detailText,
+  };
+}
+
 export function renderMachineMenu(t, info, overlayId) {
   const m = info.name;
   const key = foldKey(m);
@@ -4231,6 +4333,21 @@ export class SpaceList {
     const dark = luminance(t?.chrome) < 0.2;
     const monoFont = settings()?.font_family ?? "JetBrains Mono";
     const fgBase = typeof t?.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
+    const localLabel = window()?.platform === "macos" ? "This Mac" : "This computer";
+    const coreIdToLabel = new Map();
+    if (this.localCoreId) coreIdToLabel.set(this.localCoreId, localLabel);
+    for (const k of this.machines) {
+      if (k?.id && k?.name) coreIdToLabel.set(k.id, k.name);
+    }
+    const localReverseByPeer = new Map();
+    if (activeScope) {
+      for (const link of livePeerLinks ?? []) {
+        if (!link || link.consumer?.machine !== activeScope) continue;
+        if (link.state !== "active" && link.state !== "connecting") continue;
+        const prov = link.provider?.machine;
+        localReverseByPeer.set(!prov || prov === "local" ? null : prov, link);
+      }
+    }
 
     // Pure monospace Core RPC latency readout (calm dim for normal latency; alert red ONLY >= 200ms; 1-click re-ping)
     const latencyReadout = (machine, lat, inFlight, route = null) => {
@@ -4309,7 +4426,7 @@ export class SpaceList {
       const hasActive = mine.some((r) => r.w.active);
       const mStatus = maxStatus(...mine.map((r) => snap.spaceStatusMap.get(r.w.id)));
       const urgencyStatus = mStatus && mStatus !== "idle" ? mStatus : null;
-      const label = m ?? (window()?.platform === "macos" ? "This Mac" : "This computer");
+      const label = m ?? localLabel;
       const tag = m ? (DEVICE_TAG[vis.kind] ?? "VPS") : null;
       const endpoint = displayTarget(machine, route);
       const hostHint = machine?.host && machine.host !== m ? `${machine.host}${endpoint ? ` · ${endpoint}` : ""}` : endpoint;
@@ -4333,17 +4450,57 @@ export class SpaceList {
       // Only a folded active host takes the single sculpted focus card (zero Russian-doll outer boxes on expanded trees!)
       const isFoldedFocusCard = !collapsed && hasActive && folded;
 
+      const scopePeerMeta = (activeScope && m !== activeScope) ? (scopeMap?.knownPeers.get(m) ?? null) : null;
+      const localPeerLink = activeScope ? (localReverseByPeer.get(m) ?? null) : null;
+      const scopeCard = resolveScopeCardMeta({
+        activeScope,
+        machineKey: m,
+        label,
+        localLabel,
+        scopePeerMeta,
+        localPeerLink,
+        localCoreId: this.localCoreId,
+        coreIdToLabel,
+        routeByName,
+        endpoint,
+        host: machine?.host,
+        subText,
+      });
+
+      const reverseTipNote = scopeCard.isReverse
+        ? (scopeCard.isLocalOwned
+          ? (scopeCard.viaHost
+            ? `经 ${scopeCard.viaHost}${scopeCard.viaRelayNote ? ` (中转 ${scopeCard.viaRelayNote})` : ""} 反向挂载到 ${activeScope}`
+            : `反向挂载到 ${activeScope}`)
+          : `由 ${scopeCard.viaHost || "其他端"}${scopeCard.peerHubId && scopeCard.peerHubId !== "local" && !coreIdToLabel.has(scopeCard.peerHubId) ? ` (#${scopeCard.peerHubId.slice(0, 8)})` : ""} 反向挂载到 ${activeScope}`)
+        : null;
+      const dedupHostHint = hostHint && hostHint.toLowerCase() !== label.toLowerCase() ? hostHint : null;
+
       const tip = login
         ? `${m} needs login: run ${login}`
-        : m
+        : scopeCard.isReverse
           ? [
-              m,
-              route ? `↳ ${route.parentName}` : tag,
-              hostHint,
+              label,
+              reverseTipNote,
+              scopeCard.remoteAlias ? `hc 别名 ${scopeCard.remoteAlias}` : null,
+              m ? dedupHostHint : subText,
               latText ? `${latText} Core RPC` : null,
-              connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText,
+              m ? (connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText) : null,
             ].filter(Boolean).join(" · ")
-          : `${label} · ${subText}`;
+          : m
+            ? [
+                m,
+                route ? `↳ ${route.parentName}` : tag,
+                scopeCard.diffAlias ? `在 ${activeScope} 上名为 ${scopeCard.remoteAlias}` : null,
+                hostHint,
+                latText ? `${latText} Core RPC` : null,
+                connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText,
+              ].filter(Boolean).join(" · ")
+            : [
+                label,
+                scopeCard.diffAlias ? `在 ${activeScope} 上名为 ${scopeCard.remoteAlias}` : null,
+                subText,
+              ].filter(Boolean).join(" · ");
 
       // Full-width hairline aligned flush with left/right edges of highlight boxes;
       // hides smoothly (opacity: 0) when adjacent above or below a selected/hovered row (zero layout shift).
@@ -4352,42 +4509,78 @@ export class SpaceList {
         out.push(div().w_full().my(4).h(1).flex_none().bg(t.border).opacity(hideDivider ? 0 : (dark ? 0.55 : 0.75)));
       }
 
-      const scopePeerMeta = (activeScope && m !== activeScope) ? (scopeMap?.knownPeers.get(m) ?? null) : null;
-      const showScopeAlias = Boolean(
-        scopePeerMeta
-        && !scopePeerMeta.isManagedChild
-        && (scopePeerMeta.isReversePeer || scopePeerMeta.temporary || (scopePeerMeta.remoteName && scopePeerMeta.remoteName !== (m ?? ""))),
-      );
-      const scopeAliasText = showScopeAlias
-        ? (scopePeerMeta.isReversePeer || scopePeerMeta.temporary
-          ? `hc: ${scopePeerMeta.remoteName} · 反向`
-          : `hc: ${scopePeerMeta.remoteName}`)
-        : "";
+      const reverseBadgeTone = scopeCard.isLocalOwned ? t.done : t.ansi6;
+      const reverseBadgeHex = typeof reverseBadgeTone === "string" && reverseBadgeTone.length >= 7
+        ? reverseBadgeTone.slice(0, 7)
+        : "#7ac29c";
+      const reverseBadgeEl = scopeCard.isReverse
+        ? h_flex()
+          .h(16)
+          .px(4.5)
+          .gap(3)
+          .rounded(4.5)
+          .flex_none()
+          .max_w(118)
+          .items_center()
+          .bg(reverseBadgeHex + (dark ? "18" : "1c"))
+          .border_1()
+          .border_color(reverseBadgeHex + (dark ? "38" : "44"))
+          .child(svg(I("reverse-hop")).size(9.5).flex_none().text_color(reverseBadgeTone))
+          .child(div().flex_none().text_size(9.5).font_medium().text_color(reverseBadgeTone).child("反向"))
+          .when(scopeCard.diffAlias, (e) => e
+            .child(div().flex_none().text_size(9).text_color(reverseBadgeTone).opacity(0.55).child("·"))
+            .child(div().min_w(0).truncate().font_family(monoFont).text_size(9.5).text_color(reverseBadgeTone).opacity(0.92).child(scopeCard.remoteAlias)))
+        : (scopeCard.diffAlias
+          ? h_flex()
+            .h(16)
+            .px(5)
+            .rounded(4.5)
+            .flex_none()
+            .max_w(96)
+            .items_center()
+            .bg(fgBase + (dark ? "0D" : "0A"))
+            .border_1()
+            .border_color(fgBase + (dark ? "18" : "14"))
+            .child(div().min_w(0).truncate().font_family(monoFont).text_size(9.5).text_color(t.muted).child(scopeCard.remoteAlias))
+          : null);
 
-      const line2 = route && !stateText
+      const forwardEndpoint = endpoint && endpoint.toLowerCase() !== label.toLowerCase() ? endpoint : "";
+
+      const line2 = scopeCard.isReverse && !stateText
         ? h_flex().min_w(0).items_center().gap(3)
-          .child(viaTagEl(route.parentName, t, monoFont))
-          .when(Boolean(endpoint), (e) => e
-            .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
-            .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim).child(endpoint)))
+          .when(Boolean(scopeCard.viaHost), (e) => e.child(reverseViaTagEl(scopeCard.viaHost, t, monoFont)))
+          .when(Boolean(scopeCard.viaHost && scopeCard.detailText), (e) => e
+            .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·")))
+          .when(Boolean(scopeCard.detailText), (e) => e
+            .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim).child(scopeCard.detailText)))
           .when(Boolean(m && connected && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight, route)))
-        : route && stateText
+        : scopeCard.isReverse && stateText
           ? h_flex().min_w(0).items_center().gap(3)
-            .child(viaTagEl(route.parentName, t, monoFont))
-            .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
+            .when(Boolean(scopeCard.viaHost), (e) => e
+              .child(reverseViaTagEl(scopeCard.viaHost, t, monoFont))
+              .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·")))
             .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
               .text_color((rebuilt || login || lingerWarn || parentOffline) ? t.blocked : t.dim)
               .child(stateText))
-          : h_flex().min_w(0).items_center().gap(2)
-            .when(showScopeAlias, (e) => e
-              .child(div().flex_none().font_family(monoFont).text_size(10.5)
-                .text_color((scopePeerMeta.isReversePeer || scopePeerMeta.temporary) ? t.done : t.muted)
-                .child(scopeAliasText))
-              .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·")))
-            .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
-              .text_color(m && (rebuilt || login || lingerWarn) ? t.blocked : t.dim)
-              .child(subText))
-            .when(Boolean(m && connected && !stateText && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight, null)));
+          : route && !stateText
+            ? h_flex().min_w(0).items_center().gap(3)
+              .child(viaTagEl(route.parentName, t, monoFont))
+              .when(Boolean(forwardEndpoint), (e) => e
+                .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
+                .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim).child(forwardEndpoint)))
+              .when(Boolean(m && connected && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight, route)))
+            : route && stateText
+              ? h_flex().min_w(0).items_center().gap(3)
+                .child(viaTagEl(route.parentName, t, monoFont))
+                .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
+                .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
+                  .text_color((rebuilt || login || lingerWarn || parentOffline) ? t.blocked : t.dim)
+                  .child(stateText))
+              : h_flex().min_w(0).items_center().gap(2)
+                .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
+                  .text_color(m && (rebuilt || login || lingerWarn) ? t.blocked : t.dim)
+                  .child(subText))
+                .when(Boolean(m && connected && !stateText && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight, null)));
 
       const head = h_flex()
         .id(`machine-${m ?? "local"}`)
@@ -4428,12 +4621,13 @@ export class SpaceList {
           .child(h_flex().w(18).flex_none().items_center().justify_center()
             .child(svg(I(vis.kind)).size(15.5).text_color(hasActive ? t.foreground : (isHovered ? t.foreground : t.muted))))
           .child(v_flex().flex_1().min_w(0).gap(2)
-            // Line 1: Clear L0 typographic anchor — always authoritative 13px semibold + tiny live dot
-            .child(h_flex().gap(5.5).items_center()
+            // Line 1: Clear L0 typographic anchor — authoritative 13px semibold + tiny live dot + restrained reverse/alias micro-badge
+            .child(h_flex().min_w(0).gap(5.5).items_center()
               .child(div().min_w(0).truncate().text_size(13).font_semibold()
                 .text_color(hasActive || !folded ? t.foreground : (dark ? fgBase + "D4" : t.foreground))
                 .child(label))
               .child(div().size(5.5).rounded_full().flex_none().bg(pipColor))
+              .when(Boolean(reverseBadgeEl), (e) => e.child(reverseBadgeEl))
               .when(lingerWarn, (e) => e.child(div().id(`machine-logout-${m}`).flex_none().text_size(11).text_color(t.blocked)
                 .tooltip("Agents stop when you disconnect. Click for the fix.")
                 .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
@@ -4591,7 +4785,7 @@ export class SpaceList {
               .child(div().size(5.5).rounded_full().flex_none().bg(pip)))
             .child(h_flex().min_w(0).items_center().gap(3)
               .child(viaTagEl(activeScope, t, monoFont))
-              .when(Boolean(endpoint), (e) => e
+              .when(Boolean(endpoint) && endpoint.toLowerCase() !== (item.remoteName || "").toLowerCase(), (e) => e
                 .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
                 .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim).child(endpoint)))
               .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
