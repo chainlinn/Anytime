@@ -39,6 +39,7 @@ import {
   setRelayIdDismissed,
   setRelayScope,
 } from "./relay.js";
+import { TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 
 const MOD = "anytime";
 const I = (name) => `mods/${MOD}/icons/${name}.svg`;
@@ -438,6 +439,17 @@ export function renderMachineMenu(t, info, overlayId) {
         .child(div().size(12).rounded_full().bg(toneHex(c.id, t)));
     })))
     .child(div().h(1).mx(4).my(2).bg(t.border))
+    .child(item("mm-topology", I("topology"), "网络拓扑 / 临时授权…", () => {
+      closeOverlay(overlayId);
+      openOverlay({
+        mod: MOD,
+        kind: "dialog",
+        frame: "none",
+        width: TOPOLOGY_WIDTH,
+        height: TOPOLOGY_HEIGHT,
+        props: { topology: true, preselect: m ?? "local" },
+      });
+    }))
     .child(item("mm-new-space", C("plus"), m ? `New space on ${m}` : "New local space", () => {
       closeOverlay(overlayId);
       run("space.new", { machine: m ?? "" });

@@ -6,6 +6,7 @@ import { agents, spaces, panes, focused, checking, run, openOverlay, closeOverla
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 import { markFill } from "./spaces.js";
 import { setRelayScope } from "./relay.js";
+import { TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 
 const MOD = "anytime";
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -93,6 +94,8 @@ export class AnytimeTabs {
           if (cmd === "back") this.goBack(cx);
           else if (cmd === "settings") openOverlay({ mod: MOD, kind: "popup", frame: "none", width: 492, height: 340, props: { spacesSettings: true } });
           else if (cmd === "settings.models") openOverlay({ mod: MOD, kind: "popup", frame: "none", width: 492, height: 340, props: { spacesSettings: true, openModelSubmenu: true } });
+          else if (cmd === "topology") openOverlay({ mod: MOD, kind: "dialog", frame: "none", width: TOPOLOGY_WIDTH, height: TOPOLOGY_HEIGHT, props: { topology: true } });
+          else if (typeof cmd === "string" && cmd.startsWith("topology.")) openOverlay({ mod: MOD, kind: "dialog", frame: "none", width: TOPOLOGY_WIDTH, height: TOPOLOGY_HEIGHT, props: { topology: true, preselect: cmd.slice(9) || "local" } });
           else if (cmd === "scope.local") setRelayScope(null);
           else if (typeof cmd === "string" && cmd.startsWith("scope.")) setRelayScope(cmd.slice(6) || null);
         }

@@ -5,6 +5,8 @@ import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList, SpacesSettingsMenu, MachineShelfMenu, profiles, renderMachineMenu, renderSubMenu } from "./spaces.js";
 import { relayScope } from "./relay.js";
+import { activeGrants } from "./grant.js";
+import { TopologyOverlay, TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 import { AnytimeTabs } from "./tabs.js";
 import { DispatchChat } from "./chat.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
@@ -16,6 +18,7 @@ export default class SheetSide extends View {
     if (options?.subMenu) { this.subMenuData = options.subMenu; return; }
     if (options?.spacesSettings) { this.spacesSettings = new SpacesSettingsMenu(options.overlay, cx, Boolean(options.openModelSubmenu)); return; }
     if (options?.machineShelf) { this.machineShelf = new MachineShelfMenu(options.overlay, cx); return; }
+    if (options?.topology) { this.topology = new TopologyOverlay(options.overlay, cx, options.preselect ?? null); return; }
     if (options?.backStack) { this.tabs = new AnytimeTabs(cx, null, true); return; }
     if (options?.hidden) { this.tabs = new AnytimeTabs(cx, options.hidden); return; }
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
@@ -25,7 +28,7 @@ export default class SheetSide extends View {
     const isToast = Boolean(
       options?.overlay
       && !options.part && !options.menu && !options.machineMenu && !options.subMenu
-      && !options.spacesSettings && !options.machineShelf && !options.hidden && !options.backStack
+      && !options.spacesSettings && !options.machineShelf && !options.topology && !options.hidden && !options.backStack
       && ("title" in options || "body" in options || "level" in options),
     );
     if (isToast) {
@@ -59,6 +62,7 @@ export default class SheetSide extends View {
 
   close() {
     this.chat?.close?.();
+    this.topology?.close?.();
   }
 
   button(t, id, glyph, label, action) {
@@ -114,6 +118,35 @@ export default class SheetSide extends View {
       props: { menu: "machines" } });
     const openShelf = () => openOverlay({ mod: "anytime", kind: "popup", width: 276, height: 320,
       props: { machineShelf: true } });
+    const openTopology = () => openOverlay({ mod: "anytime", kind: "dialog", frame: "none",
+      width: TOPOLOGY_WIDTH, height: TOPOLOGY_HEIGHT, props: { topology: true } });
+    const liveGrantList = activeGrants();
+    const liveGrantCount = liveGrantList.length;
+    const lowGrant = liveGrantList.some((g) => (g.expiresAt - Date.now()) <= 60000);
+    const topoTip = liveGrantCount > 0
+      ? `网络拓扑 · ${liveGrantCount} 条临时授权生效中`
+      : "网络拓扑与临时授权（拉线连接任意两台节点）";
+    const topoBtn = h_flex()
+      .id("sheet-topology")
+      .relative()
+      .h(24)
+      .when(!narrow && liveGrantCount > 0, el => el.px(6).gap(3.5))
+      .when(narrow || liveGrantCount === 0, el => el.w(narrow ? 20 : 24))
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .cursor_pointer()
+      .text_color(liveGrantCount > 0 ? t.foreground : t.dim)
+      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(topoTip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(openTopology)
+      .child(svg("mods/anytime/icons/topology.svg").size(13.5).flex_none())
+      .when(!narrow && liveGrantCount > 0, el => el.child(div().text_size(10.5)
+        .text_color(lowGrant ? t.working : t.done)
+        .child(String(liveGrantCount))))
+      .when(liveGrantCount > 0, el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(lowGrant ? t.working : t.done)));
     const shelfMeta = shared("machines.shelfMeta");
     const manualFallback = Object.values(profiles()).filter(p => p?.archived).length;
     const shelfCount = typeof shelfMeta?.count === "number" ? shelfMeta.count : manualFallback;
@@ -166,6 +199,7 @@ export default class SheetSide extends View {
         .child(icon(scope ? "server" : "monitor", 15))
         .child(div().min_w(0).truncate().when(Boolean(scope), d => d.font_medium()).child(label)).child(icon("chevron-down", 13)))
       .child(h_flex().flex_none().gap(2).items_center()
+        .child(topoBtn)
         .child(shelfBtn)
         .child(settings));
   }
@@ -396,6 +430,7 @@ export default class SheetSide extends View {
     if (this.subMenuData) return renderSubMenu(t, this.subMenuData, props().overlay);
     if (this.spacesSettings) return this.spacesSettings.render(t);
     if (this.machineShelf) return this.machineShelf.render(t);
+    if (this.topology) return this.topology.render(t, cx);
     if (this.menu) return this.menu.render(t);
     if (this.tabs) return this.tabs.render(t, cx);
     if (this.chat) return this.chat.render(t, cx);

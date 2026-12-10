@@ -38,6 +38,7 @@ collect_from_herdr() {
     find "$REPO_DIR/mods/anytime" -type d -exec chmod 755 {} +
     find "$REPO_DIR/mods/anytime" -type f -exec chmod 644 {} +
     [[ -f "$REPO_DIR/mods/anytime/summarize.py" ]] && chmod 755 "$REPO_DIR/mods/anytime/summarize.py"
+    [[ -f "$REPO_DIR/mods/anytime/grant-daemon.py" ]] && chmod 755 "$REPO_DIR/mods/anytime/grant-daemon.py"
     [[ -f "$REPO_DIR/mods/anytime/relay-ssh.sh" ]] && chmod 755 "$REPO_DIR/mods/anytime/relay-ssh.sh"
   else
     echo "Warning: $HERDR_HOME/mods/anytime not found" >&2
@@ -112,6 +113,7 @@ install_to_herdr() {
     --exclude='.DS_Store' \
     "$REPO_DIR/mods/anytime/" "$HERDR_HOME/mods/anytime/"
   [[ -f "$HERDR_HOME/mods/anytime/summarize.py" ]] && chmod 755 "$HERDR_HOME/mods/anytime/summarize.py"
+  [[ -f "$HERDR_HOME/mods/anytime/grant-daemon.py" ]] && chmod 755 "$HERDR_HOME/mods/anytime/grant-daemon.py"
   if [[ -f "$HERDR_HOME/mods/anytime/relay-ssh.sh" ]]; then
     chmod 755 "$HERDR_HOME/mods/anytime/relay-ssh.sh"
     mkdir -p "$HOME/.local/bin"
