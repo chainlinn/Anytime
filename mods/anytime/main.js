@@ -3,7 +3,7 @@ import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, closeOverlay, keys, layout, layoutOptions, openOverlay, props, run, shared, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
-import { SpaceList, SpacesSettingsMenu, MachineShelfMenu, profiles, renderMachineMenu, renderSubMenu } from "./spaces.js";
+import { SpaceList, SpacesSettingsMenu, renderMachineMenu, renderSubMenu } from "./spaces.js";
 import { relayScope } from "./relay.js";
 import { activePeers } from "./peer.js";
 import { TopologyOverlay, TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
@@ -17,7 +17,6 @@ export default class SheetSide extends View {
     if (options?.machineMenu) { this.machineMenuData = options.machineMenu; return; }
     if (options?.subMenu) { this.subMenuData = options.subMenu; return; }
     if (options?.spacesSettings) { this.spacesSettings = new SpacesSettingsMenu(options.overlay, cx, Boolean(options.openModelSubmenu)); return; }
-    if (options?.machineShelf) { this.machineShelf = new MachineShelfMenu(options.overlay, cx); return; }
     if (options?.topology) { this.topology = new TopologyOverlay(options.overlay, cx, options.preselect ?? null); return; }
     if (options?.backStack) { this.tabs = new AnytimeTabs(cx, null, true); return; }
     if (options?.hidden) { this.tabs = new AnytimeTabs(cx, options.hidden); return; }
@@ -28,7 +27,7 @@ export default class SheetSide extends View {
     const isToast = Boolean(
       options?.overlay
       && !options.part && !options.menu && !options.machineMenu && !options.subMenu
-      && !options.spacesSettings && !options.machineShelf && !options.topology && !options.hidden && !options.backStack
+      && !options.spacesSettings && !options.topology && !options.hidden && !options.backStack
       && ("title" in options || "body" in options || "level" in options),
     );
     if (isToast) {
@@ -116,8 +115,6 @@ export default class SheetSide extends View {
     const label = scope ?? "This computer";
     const openMachines = () => openOverlay({ mod: "anytime", kind: "popup", width: 248, height: 320,
       props: { menu: "machines" } });
-    const openShelf = () => openOverlay({ mod: "anytime", kind: "popup", width: 276, height: 320,
-      props: { machineShelf: true } });
     const openTopology = () => openOverlay({ mod: "anytime", kind: "dialog", frame: "none",
       width: TOPOLOGY_WIDTH, height: TOPOLOGY_HEIGHT, props: { topology: true } });
     const livePeerList = activePeers();
@@ -147,49 +144,16 @@ export default class SheetSide extends View {
         .text_color(lowPeer ? t.working : t.done)
         .child(String(livePeerCount))))
       .when(livePeerCount > 0, el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(lowPeer ? t.working : t.done)));
-    const shelfMeta = shared("machines.shelfMeta");
-    const manualFallback = Object.values(profiles()).filter(p => p?.archived).length;
-    const shelfCount = typeof shelfMeta?.count === "number" ? shelfMeta.count : manualFallback;
-    const shelfAttn = Number(shelfMeta?.attn ?? 0);
-    const shelfParts = [
-      shelfMeta?.offline > 0 ? `${shelfMeta.offline} 离线` : null,
-      shelfMeta?.manual > 0 ? `${shelfMeta.manual} 已隐藏` : null,
-    ].filter(Boolean);
-    const shelfTip = shelfCount > 0
-      ? `全设备收纳 ${shelfCount} 台${shelfParts.length ? `（${shelfParts.join(" · ")}）` : ""}`
-      : "全设备收纳（离线或隐藏的直连/借道设备统一收纳于此）";
     const scopeTip = scope
       ? `当前视角：${scope} 及一级直连设备（点击切换视角）`
       : "当前视角：本机及一级直连设备（点击切换视角）";
-
-    const shelfBtn = h_flex()
-      .id("sheet-machine-shelf")
-      .relative()
-      .h(24)
-      .when(!narrow && shelfCount > 0, el => el.px(6).gap(3.5))
-      .when(narrow || shelfCount === 0, el => el.w(narrow ? 20 : 24))
-      .flex_none()
-      .items_center()
-      .justify_center()
-      .rounded(6)
-      .cursor_pointer()
-      .text_color(shelfCount > 0 ? t.muted : t.dim)
-      .hover(s => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(shelfTip)
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click(openShelf)
-      .child(icon("archive", 13.5))
-      .when(!narrow && shelfCount > 0, el => el.child(div().text_size(10.5)
-        .text_color(shelfAttn > 0 ? t.blocked : t.dim)
-        .child(String(shelfCount))))
-      .when(shelfAttn > 0, el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.blocked)));
 
     const { app, mode } = updates();
     const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
       .relative().when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
     if (narrow) return h_flex().size_full().items_center().justify_center()
       .child(this.button(t, "sheet-machines", scope ? "server" : "monitor", scopeTip, openMachines).w(20))
-      .when(width >= 60, el => el.child(shelfBtn))
+      .when(width >= 60, el => el.child(topoBtn))
       .child(settings.w(20));
 
     // A hairline like the one over Agents: a long list ends here instead of running into the footer.
@@ -200,7 +164,6 @@ export default class SheetSide extends View {
         .child(div().min_w(0).truncate().when(Boolean(scope), d => d.font_medium()).child(label)).child(icon("chevron-down", 13)))
       .child(h_flex().flex_none().gap(2).items_center()
         .child(topoBtn)
-        .child(shelfBtn)
         .child(settings));
   }
 
@@ -291,7 +254,7 @@ export default class SheetSide extends View {
   spaceList(t, narrow, mac, width) {
     const searchRow = mac && !narrow && !window()?.fullscreen;
     const allSpaces = spaces();
-    const { snap, attention, rows: spaceRows, dragDockBottom } = this.spaces.build(t, narrow, allSpaces, width);
+    const { snap, attention, rows: spaceRows } = this.spaces.build(t, narrow, allSpaces, width);
     const focusKey = snap.focusKey;
     if (focusKey !== this.revealed || this.narrow !== narrow || this.spaces.pendingLocateScroll) {
       this.revealed = focusKey;
@@ -335,10 +298,6 @@ export default class SheetSide extends View {
     return v_flex().size_full().min_h(0).text_size(12.5)
       .on_window_mouse_move((e, cx) => {
         if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
-        this.spaces.onWindowMouseMove(e, cx);
-      })
-      .on_window_mouse_up("left", (_e, cx) => {
-        this.spaces.onWindowMouseUp(cx);
       })
       .on_mouse_down("back", (_e, cx) => {
         cx.stop_propagation();
@@ -365,7 +324,6 @@ export default class SheetSide extends View {
         })
         .on_mouse_up("left", (_e, cx) => this.cancelSpaceDrag(cx))
         .children(spaceRows))
-      .when(Boolean(dragDockBottom), el => el.child(dragDockBottom))
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
         .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).cursor_pointer().tooltip("Expand sidebar")
           .on_click(toggleSidebar).child("»"))));
@@ -429,7 +387,6 @@ export default class SheetSide extends View {
     if (this.machineMenuData) return renderMachineMenu(t, this.machineMenuData, props().overlay);
     if (this.subMenuData) return renderSubMenu(t, this.subMenuData, props().overlay);
     if (this.spacesSettings) return this.spacesSettings.render(t);
-    if (this.machineShelf) return this.machineShelf.render(t);
     if (this.topology) return this.topology.render(t, cx);
     if (this.menu) return this.menu.render(t);
     if (this.tabs) return this.tabs.render(t, cx);

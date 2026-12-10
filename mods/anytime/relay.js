@@ -1,10 +1,9 @@
 // Anytime — Safe 1-hop remote HC downstream discovery, provenance tracking & auto-bridging.
 //
 // Mental model:
-// - Bottom-left Scope Switcher acts as a perspective filter:
+// - Bottom-left Scope Switcher acts as a 1st-person device perspective filter:
 //     * null ("This computer"): local machine + directly registered HC machines.
-//     * "<directMachine>" (e.g. "company"): that jump machine + its discovered/bridged downstream machines.
-// - Archive Shelf stays global across all registered machines (direct + bridged, uncategorized).
+//     * "<machine>" (e.g. "company" / "cloud-dev"): that machine + all of its 1st-hop HC peers.
 // - All bridged routes run through local `mods/anytime/relay-ssh.sh` with strict allowlist validation,
 //   core.id cycle deduplication, post-add core.id verification, and staggered sequential connect.
 

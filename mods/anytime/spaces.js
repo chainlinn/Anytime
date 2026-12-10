@@ -190,7 +190,6 @@ const LATENCY_WINDOW = 3;
 const LATENCY_TIMEOUT_MS = 3000;
 const LATENCY_OFFSET_MS = -15; // Macro calibration offset (compensates local hc spawn + GPUI frame wakeup)
 const LATENCY_DEV_THRESHOLD_MS = 20; // Invalidate sample and retry immediately when |sample - avg| > 20ms
-const OFFLINE_DEBOUNCE_MS = 6000; // Wait 6s before auto-shelving a newly disconnected machine to avoid flicker
 
 function averageLatency(samples) {
   if (!samples.length) return null;
@@ -347,31 +346,6 @@ export function updateProfile(key, patch) {
   setShared("machine.profiles", all);
 }
 
-export function setMachineArchived(name, archived) {
-  if (!name) return;
-  updateProfile(foldKey(name), archived ? { archived: true, pinned: null } : { archived: null });
-}
-
-function collectRemoteOfflineItems(allMachines) {
-  const registeredIds = new Set((allMachines ?? []).map((m) => m?.id).filter(Boolean));
-  const parentNames = new Set((allMachines ?? []).map((m) => m?.name).filter(Boolean));
-  const discAll = relayDiscoveryState();
-  const seenIds = new Set();
-  const out = [];
-  for (const [parentName, state] of Object.entries(discAll)) {
-    if (!parentNames.has(parentName)) continue;
-    for (const it of state?.items ?? []) {
-      if (!it || it.eligibility !== "offline_remote") continue;
-      if (it.localName || (it.id && registeredIds.has(it.id))) continue;
-      const dedupeKey = it.id || `${parentName}:${it.remoteName}`;
-      if (seenIds.has(dedupeKey)) continue;
-      seenIds.add(dedupeKey);
-      out.push({ parentName, item: it });
-    }
-  }
-  return out;
-}
-
 function viaTagEl(parentName, t, monoFont, size = 10.5) {
   return h_flex()
     .flex_none()
@@ -389,7 +363,6 @@ export function renderMachineMenu(t, info, overlayId) {
   const activeKind = DEVICE_KIND_IDS.has(prof.kind) ? prof.kind : info.defaultKind;
   const activeTone = prof.tone ?? info.defaultTone;
   const isPinned = Boolean(prof.pinned);
-  const isArchived = Boolean(m && prof.archived);
   const kinds = DEVICE_KINDS;
   const title = m ?? (window()?.platform === "macos" ? "This Mac" : "This computer");
   const endpoint = route
@@ -467,18 +440,9 @@ export function renderMachineMenu(t, info, overlayId) {
       },
     )))
     .child(item("mm-pin", C(isPinned ? "pin-off" : "pin"), isPinned ? "Unpin device" : "Pin to top", () => {
-      updateProfile(key, !isPinned ? { pinned: true, archived: null } : { pinned: null });
+      updateProfile(key, !isPinned ? { pinned: true } : { pinned: null });
       closeOverlay(overlayId);
     }))
-    .when(Boolean(m), (el) => el.child(item(
-      "mm-archive",
-      isArchived ? I("arrow-up-right") : C("archive"),
-      isArchived ? "Restore to main" : "Move to shelf",
-      () => {
-        setMachineArchived(m, !isArchived);
-        closeOverlay(overlayId);
-      },
-    )))
     .when(Boolean(copyTarget), (el) => el.child(item("mm-copy-target", C("terminal"), "Copy SSH target", (_e, cx) => {
       cx.write_to_clipboard(copyTarget);
       closeOverlay(overlayId);
@@ -499,7 +463,7 @@ export function renderMachineMenu(t, info, overlayId) {
           if (!res.ok) {
             notify({ title: `无法断开 ${m}`, body: res.error || "Disconnect failed", level: "warning", timeout: 4000 });
           } else {
-            updateProfile(key, { archived: null, pinned: null });
+            updateProfile(key, { pinned: null });
             setShared("relay.refresh", Date.now());
           }
           closeOverlay(overlayId);
@@ -890,324 +854,6 @@ export class SpacesSettingsMenu {
   }
 }
 
-export class MachineShelfMenu {
-  constructor(overlayId, cx) {
-    this.overlayId = overlayId;
-    this.machines = [];
-    this.loaded = false;
-    this.copiedLogin = null;
-    this.reconnecting = {};
-    this.scroll = ScrollHandle.new();
-    this.focus = cx.focus_handle();
-    this.focus.focus();
-    if (checking()) return;
-    this.refresh(cx);
-  }
-
-  refresh(cx) {
-    cx.spawn(async (cx) => {
-      try {
-        const known = await coreMachines();
-        if (known) this.machines = known;
-      } catch {} finally {
-        this.loaded = true;
-      }
-      cx.notify();
-    });
-  }
-
-  reconnect(machine, cx) {
-    const name = machine.name;
-    if (this.reconnecting[name]?.busy) return;
-    const state = this.reconnecting[name] ??= { busy: false, error: null };
-    state.busy = true;
-    state.error = null;
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const route = resolveRelayRoute(name, machine, this.machines);
-        if (route?.managed) {
-          const res = await safeReconnectRelayMachine(machine, route);
-          if (!res.ok) throw new Error(res.error || "Couldn't reconnect relay.");
-          delete this.reconnecting[name];
-          setShared("relay.refresh", Date.now());
-        } else {
-          const ask = async (args) => {
-            const r = await hc([...args, "--json"]);
-            if (r.code !== 0) {
-              let error;
-              try { error = JSON.parse(r.stdout || r.stderr).error?.message; } catch {}
-              throw new Error(error || r.stderr || r.stdout || "Couldn't connect.");
-            }
-          };
-          await ask(["machine", "rm", name]);
-          const args = ["machine", "add"];
-          if (machine.via) args.push("--via", machine.target);
-          else args.push(machine.target);
-          args.push("--name", name);
-          if (machine.session) args.push("--session", machine.session);
-          if (machine.temporary) args.push("--temp");
-          await ask(args);
-          delete this.reconnecting[name];
-        }
-      } catch (e) {
-        state.error = String(e.message ?? e);
-        state.busy = false;
-      }
-      this.refresh(cx);
-      cx.notify();
-    });
-  }
-
-  render(t) {
-    const dark = luminance(t?.popover) < 0.2;
-    const allSpaces = spaces();
-    const profs = profiles();
-    const byName = new Map(this.machines.map((m) => [m.name, m]));
-    const names = new Set([
-      ...this.machines.map((m) => m.name),
-      ...allSpaces.map((s) => s.machine).filter(Boolean),
-    ]);
-    for (const [k, p] of Object.entries(profs)) {
-      if (k !== "__local__" && p?.archived) names.add(k);
-    }
-
-    const entries = [];
-    for (const name of [...names].sort()) {
-      const prof = profs[foldKey(name)] ?? {};
-      const machine = byName.get(name) ?? null;
-      const mine = allSpaces.filter((s) => s.machine === name);
-      const hasActive = mine.some((s) => s.active);
-      const isManual = Boolean(prof.archived);
-      const isOffline = Boolean(this.loaded && machine && machine.state !== "connected" && !prof.pinned && !hasActive);
-      if (!isManual && !isOffline) continue;
-      const route = resolveRelayRoute(name, machine, this.machines);
-      const parentMachine = route ? byName.get(route.parentName) ?? null : null;
-      const parentOffline = Boolean(route && parentMachine && parentMachine.state !== "connected");
-      const rebuilt = machine?.state === "unreachable" && /^a different core answers there \("[^"]+"\)$/.test(machine.why ?? "");
-      const login = machine?.state === "needs_login" ? `hc machine login ${name}` : null;
-      const hasBlocked = mine.some((s) => s.status === "blocked");
-      const needsAttn = Boolean(rebuilt || login || hasBlocked);
-      const kind = DEVICE_KIND_IDS.has(prof.kind) ? prof.kind : inferKind(name, machine, route);
-      const tone = prof.tone ?? preferredTone(kind);
-      entries.push({ rowKey: name, name, machine, route, parentOffline, mine, isManual, isRemoteOffline: false, rebuilt, login, hasBlocked, needsAttn, kind, tone });
-    }
-    if (this.loaded) {
-      for (const { parentName, item } of collectRemoteOfflineItems(this.machines)) {
-        const parentMachine = byName.get(parentName) ?? null;
-        const parentOffline = Boolean(parentMachine && parentMachine.state !== "connected");
-        const displayName = item.remoteName || item.host || "node";
-        const route = {
-          parentName,
-          displayEndpoint: item.via ? (item.host || "") : (item.target || ""),
-          remoteHost: item.host ?? null,
-          managed: false,
-        };
-        entries.push({
-          rowKey: `remote-${parentName}-${item.id || displayName}`,
-          name: displayName,
-          machine: null,
-          route,
-          parentOffline,
-          mine: [],
-          isManual: false,
-          isRemoteOffline: true,
-          rebuilt: false,
-          login: null,
-          hasBlocked: false,
-          needsAttn: false,
-          kind: "relay",
-          tone: preferredTone("relay"),
-        });
-      }
-    }
-    entries.sort((a, b) => (b.needsAttn - a.needsAttn)
-      || ((a.isManual ? 0 : 1) - (b.isManual ? 0 : 1))
-      || a.name.localeCompare(b.name));
-
-    const offlineCount = entries.filter((e) => !e.isManual).length;
-    const manualCount = entries.filter((e) => e.isManual).length;
-    const summaryParts = [
-      offlineCount > 0 ? `${offlineCount} 离线` : null,
-      manualCount > 0 ? `${manualCount} 已隐藏` : null,
-    ].filter(Boolean);
-
-    return v_flex()
-      .id("machine-shelf-popup")
-      .track_focus(this.focus)
-      .w_full()
-      .min_h(0)
-      .p(6)
-      .bg(t.popover)
-      .text_size(12.5)
-      .gap(2)
-      .on_key_down((e, cx) => {
-        if (e.key === "escape") {
-          cx.stop_propagation();
-          closeOverlay(this.overlayId);
-        }
-      })
-      .child(h_flex().px(8).pt(4).pb(5).items_center().justify_between().gap(6).flex_none()
-        .child(h_flex().gap(6).items_center()
-          .child(svg(C("archive")).size(13).flex_none().text_color(t.muted))
-          .child(div().font_semibold().text_color(t.foreground).child("已收纳的机器"))
-          .when(entries.length > 0, (el) => el.child(div().text_size(11).text_color(t.dim).child(String(entries.length)))))
-        .when(summaryParts.length > 0, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(summaryParts.join(" · ")))))
-      .child(div().h(1).mx(4).my(1).flex_none().bg(t.border))
-      .when(!this.loaded && entries.length === 0, (el) => el.child(
-        v_flex().py(18).items_center().justify_center()
-          .child(div().text_size(12).text_color(t.dim).child("Loading…")),
-      ))
-      .when(this.loaded && entries.length === 0, (el) => el.child(
-        v_flex().px(12).py(18).gap(6).items_center().justify_center()
-          .child(svg(C("archive")).size(18).text_color(t.dim).opacity(0.55))
-          .child(div().text_size(12).text_color(t.muted).child("当前没有已收纳的机器"))
-          .child(div().text_size(10.5).text_color(t.dim).child("离线 VPS 自动收纳，也可拖拽或右键收纳")),
-      ))
-      .when(entries.length > 0, (el) => el.child(
-        v_flex()
-          .id("machine-shelf-list")
-          .w_full()
-          .min_h(0)
-          .gap(2)
-          .when(entries.length > 6, (s) => s.h(252).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll))
-          .children(entries.map((entry) => {
-            const connected = entry.machine?.state === "connected";
-            const hex = toneHex(entry.tone, t);
-            const pipColor = (entry.rebuilt || entry.login) ? t.blocked : connected ? t.ansi2 : t.dim;
-            const statusText = entry.rebuilt
-              ? "已重建"
-              : entry.login
-                ? "待登录"
-                : !connected
-                  ? "离线"
-                  : "已隐藏";
-            const statusColor = (entry.rebuilt || entry.login) ? t.blocked : t.dim;
-            const endpoint = displayTarget(entry.machine, entry.route) || entry.machine?.host || "";
-            const subLine = entry.login
-              ? entry.login
-              : (!connected && entry.route && entry.parentOffline)
-                ? `跳板 ${entry.route.parentName} 离线`
-                : entry.route
-                  ? `↳ ${entry.route.parentName}${endpoint ? ` · ${endpoint}` : ""}`
-                  : (endpoint || (connected ? "已连接" : "离线 · 上线后自动恢复"));
-            const repair = this.reconnecting[entry.name];
-            const canJump = entry.mine.length > 0;
-
-            return h_flex()
-              .id(`ms-row-${entry.rowKey}`)
-              .h(40)
-              .px(8)
-              .gap(8)
-              .rounded(7)
-              .flex_none()
-              .items_center()
-              .when(canJump, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
-              .tooltip([
-                entry.name,
-                entry.route ? `↳ ${entry.route.parentName}` : null,
-                endpoint,
-                entry.isRemoteOffline ? "远端离线 · 上线后自动接入" : statusText,
-                canJump ? "点击跳转其工作区" : null,
-              ].filter(Boolean).join(" · "))
-              .on_click(() => {
-                if (!canJump) return;
-                const target = entry.mine.find((s) => s.active) ?? entry.mine[0];
-                setRelayScope(entry.route ? entry.route.parentName : null);
-                closeOverlay(this.overlayId);
-                if (target) run("space.select", { id: target.id });
-              })
-              .child(div().relative().flex_none().size(24).rounded_full()
-                .bg(connected ? hex + (dark ? "22" : "18") : t.hover)
-                .flex().items_center().justify_center()
-                .child(svg(I(entry.kind)).size(12).text_color(connected ? hex : t.muted))
-                .child(div().absolute().right(-1).bottom(-1).size(6.5).rounded_full().border(1.5).border_color(t.popover).bg(pipColor)))
-              .child(v_flex().flex_1().min_w(0).gap(1)
-                .child(h_flex().gap(5).items_center()
-                  .child(div().min_w(0).truncate().text_size(12.5).font_medium()
-                    .text_color(connected ? t.foreground : t.muted)
-                    .child(entry.name))
-                  .child(div().flex_none().px(4).h(14).rounded(3).bg(t.foreground + "0D")
-                    .flex().items_center().text_size(9.5).text_color(statusColor).child(statusText))
-                  .when(entry.mine.length > 0, (s) => s.child(div().flex_none().text_size(10).text_color(t.dim).child(`${entry.mine.length}`))))
-                .when(!entry.login && !( !connected && entry.route && entry.parentOffline ) && Boolean(entry.route), (el) => el.child(
-                  h_flex().min_w(0).items_center().gap(3)
-                    .child(svg(I("corner-down-right")).size(10.5).flex_none().text_color(t.dim))
-                    .child(div().flex_none().text_size(10.5).text_color(t.muted).child(entry.route.parentName))
-                    .when(Boolean(endpoint), (e) => e
-                      .child(div().flex_none().text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
-                      .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(endpoint))),
-                ))
-                .when(Boolean(entry.login) || (!connected && Boolean(entry.route) && entry.parentOffline) || !entry.route, (el) => el.child(
-                  div().min_w(0).truncate().text_size(10.5)
-                    .text_color(entry.login || entry.rebuilt ? t.blocked : t.dim)
-                    .child(subLine),
-                )))
-              .when(entry.rebuilt, (r) => r.child(div()
-                .id(`ms-connect-${entry.name}`)
-                .flex_none().px(7).h(22).rounded(6).flex().items_center().justify_center()
-                .bg(t.raised).border_1().border_color(t.border)
-                .text_size(11).font_medium().text_color(repair?.error ? t.blocked : t.foreground)
-                .hover((s) => s.bg(t.selected))
-                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                .on_click((_ev, cx) => { cx.stop_propagation(); this.reconnect(entry.machine, cx); })
-                .child(repair?.busy ? "…" : "Connect")))
-              .when(!entry.rebuilt && Boolean(entry.login), (r) => r.child(div()
-                .id(`ms-copy-${entry.name}`)
-                .flex_none().px(7).h(22).rounded(6).flex().items_center().justify_center()
-                .bg(t.raised).border_1().border_color(t.border)
-                .text_size(11).text_color(t.foreground)
-                .hover((s) => s.bg(t.selected))
-                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                .on_click((_ev, cx) => { cx.stop_propagation(); cx.write_to_clipboard(entry.login); this.copiedLogin = entry.login; cx.notify(); })
-                .child(this.copiedLogin === entry.login ? "Copied" : "Copy")))
-              .when(!entry.rebuilt && !entry.login && entry.isManual, (r) => r.child(div()
-                .id(`ms-restore-${entry.name}`)
-                .flex_none().px(7).h(22).rounded(6).flex().items_center().justify_center()
-                .bg(t.raised).border_1().border_color(t.border)
-                .text_size(11).text_color(t.foreground)
-                .hover((s) => s.bg(t.selected))
-                .tooltip(`将 ${entry.name} 移回侧边栏主区`)
-                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                .on_click((_ev, cx) => { cx.stop_propagation(); setMachineArchived(entry.name, false); cx.notify(); })
-                .child("移回")))
-              .when(!entry.rebuilt && !entry.login && !entry.isManual && !entry.isRemoteOffline, (r) => r.child(div()
-                .id(`ms-pin-${entry.name}`)
-                .flex_none().size(22).rounded(6).flex().items_center().justify_center()
-                .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
-                .tooltip("钉选到主区（离线也保留显示）")
-                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                .on_click((_ev, cx) => {
-                  cx.stop_propagation();
-                  updateProfile(foldKey(entry.name), { pinned: true, archived: null });
-                  cx.notify();
-                })
-                .child(svg(C("pin")).size(12))));
-          })),
-      ))
-      .when(manualCount > 0, (el) => el
-        .child(div().h(1).mx(4).my(1).flex_none().bg(t.border))
-        .child(h_flex()
-          .id("ms-restore-all")
-          .h(28)
-          .px(8)
-          .gap(7)
-          .rounded(7)
-          .flex_none()
-          .items_center()
-          .cursor_pointer()
-          .text_size(12)
-          .text_color(t.muted)
-          .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => {
-            for (const entry of entries) if (entry.isManual) setMachineArchived(entry.name, false);
-            cx.notify();
-          })
-          .child(svg(I("arrow-up-right")).size(12.5).text_color(t.muted))
-          .child(`全部移回主区 (${manualCount})`)));
-  }
-}
-
 function cleanScreenText(raw) {
   if (!raw) return "";
   const noAnsi = raw
@@ -1262,9 +908,6 @@ export class SpaceList {
     this.machinesLoaded = false;
     this.latency = new Map();
     this.latencyInFlight = new Set();
-    this.offlineSince = new Map();
-    this.initialOffline = new Set();
-    this.machineDrag = null;
 
     // Unified tree + attention + patrol state
     this.lastActiveSpace = null;
@@ -1617,9 +1260,6 @@ export class SpaceList {
         const targetScope = mRoute ? mRoute.parentName : null;
         if (curScope !== targetScope) setRelayScope(targetScope);
       }
-      if (this.machineShelfReason(sp.machine, mInfo, false) !== null) {
-        openOverlay({ mod: MOD, kind: "popup", width: 276, height: 320, props: { machineShelf: true } });
-      }
     } else if (!targetVisibleInCurScope && curScope !== null) {
       setRelayScope(null);
     }
@@ -1692,9 +1332,6 @@ export class SpaceList {
       if (!targetVisibleInCurScope) {
         const targetScope = mRoute ? mRoute.parentName : null;
         if (curScope !== targetScope) setRelayScope(targetScope);
-      }
-      if (this.machineShelfReason(sp.machine, mInfo, false) !== null) {
-        openOverlay({ mod: MOD, kind: "popup", width: 276, height: 320, props: { machineShelf: true } });
       }
     } else if (!targetVisibleInCurScope && curScope !== null) {
       setRelayScope(null);
@@ -2179,29 +1816,6 @@ export class SpaceList {
       try {
         const known = await coreMachines();
         if (known) {
-          const firstLoad = !this.machinesLoaded;
-          const now = Date.now();
-          const knownNames = new Set(known.map((m) => m.name));
-          for (const name of [...this.offlineSince.keys()]) {
-            if (!knownNames.has(name)) {
-              this.offlineSince.delete(name);
-              this.initialOffline.delete(name);
-            }
-          }
-          let scheduleDebounce = false;
-          for (const machine of known) {
-            if (machine.state === "connected") {
-              this.offlineSince.delete(machine.name);
-              this.initialOffline.delete(machine.name);
-            } else if (!this.offlineSince.has(machine.name)) {
-              this.offlineSince.set(machine.name, now);
-              if (firstLoad) this.initialOffline.add(machine.name);
-              else scheduleDebounce = true;
-            }
-          }
-          if (scheduleDebounce && !checking()) {
-            cx.timer.after(OFFLINE_DEBOUNCE_MS + 120, (cx) => cx.notify());
-          }
           this.machines = known;
           this.machinesLoaded = true;
           let repaired = false;
@@ -2399,114 +2013,6 @@ export class SpaceList {
         cx.notify();
       }
     });
-  }
-
-  // Returns null (stay in primary) | "manual" | "offline"
-  machineShelfReason(m, machine, hasActive) {
-    if (!m) return null; // Local machine is never shelved
-    const prof = profiles()[foldKey(m)] ?? {};
-    if (prof.archived) return "manual";
-    if (!this.machinesLoaded) return null;
-    if (this.reconnecting[m]) return null;
-    if (prof.pinned) return null; // Explicit pin overrides auto-shelving offline machines
-    if (hasActive) return null; // Never yank the floor from under the currently focused space
-    if (!machine || machine.state === "connected") return null;
-    const since = this.offlineSince.get(m);
-    if (since && !this.initialOffline.has(m) && Date.now() - since < OFFLINE_DEBOUNCE_MS) return null;
-    return "offline";
-  }
-
-  syncShelfMeta(shelvedEntries) {
-    if (!this.persist || checking()) return;
-    const count = shelvedEntries.length;
-    const offline = shelvedEntries.filter((e) => e.reason === "offline").length;
-    const manual = shelvedEntries.filter((e) => e.reason === "manual").length;
-    const attn = shelvedEntries.filter((e) => e.needsAttn).length;
-    const prev = shared("machines.shelfMeta");
-    if (prev?.count !== count || prev?.offline !== offline || prev?.manual !== manual || prev?.attn !== attn) {
-      setShared("machines.shelfMeta", { count, offline, manual, attn });
-    }
-  }
-
-  archiveMachine(name, archived, cx) {
-    if (!name) return;
-    setMachineArchived(name, archived);
-    cx.notify();
-  }
-
-  onWindowMouseMove(e, cx) {
-    const drag = this.machineDrag;
-    if (!drag) return;
-    if (e.pressed_button !== "left") {
-      this.machineDrag = null;
-      cx.notify();
-      return;
-    }
-    if (!drag.active) {
-      const dx = (e.position?.x ?? 0) - drag.startX;
-      const dy = (e.position?.y ?? 0) - drag.startY;
-      if (Math.hypot(dx, dy) >= 7) {
-        drag.active = true;
-        cx.notify();
-      }
-    }
-  }
-
-  setDragHit(hit, cx) {
-    const drag = this.machineDrag;
-    if (!drag || !drag.active) return;
-    const next = Boolean(hit);
-    if (drag.overDock !== next) {
-      drag.overDock = next;
-      cx.notify();
-    }
-  }
-
-  onWindowMouseUp(cx) {
-    const drag = this.machineDrag;
-    if (!drag) return;
-    this.machineDrag = null;
-    if (!drag.active) {
-      drag.onTap?.(cx);
-      return;
-    }
-    if (drag.overDock) {
-      this.archiveMachine(drag.name, true, cx);
-      return;
-    }
-    cx.notify();
-  }
-
-  dragDockBar(t) {
-    const drag = this.machineDrag;
-    if (!drag?.active) return null;
-    const over = Boolean(drag.overDock);
-    const label = over ? `松手收纳「${drag.name}」` : `拖到此处收纳「${drag.name}」`;
-
-    return h_flex()
-      .id("machine-drop-shelf")
-      .flex_none()
-      .mx(6)
-      .mt(4)
-      .mb(5)
-      .h(34)
-      .px(10)
-      .gap(7)
-      .rounded(8)
-      .border_1()
-      .items_center()
-      .justify_center()
-      .when(over, (el) => el.bg(t.accent + "22").border_color(t.accent).text_color(t.foreground).font_medium())
-      .when(!over, (el) => el.bg(t.surface).border_color(t.input).text_color(t.muted))
-      .on_window_mouse_move((e, cx) => {
-        if (!this.machineDrag?.active) return;
-        const lp = e.local_position;
-        const b = e.bounds;
-        const hit = Boolean(lp && b && lp.x >= -4 && lp.x <= b.width + 4 && lp.y >= -8 && lp.y <= b.height + 28);
-        this.setDragHit(hit, cx);
-      })
-      .child(svg(C("archive")).size(13).flex_none().text_color(over ? t.accent : t.muted))
-      .child(div().min_w(0).truncate().text_size(11.5).child(label));
   }
 
   recordLatency(key, ms, reset = false) {
@@ -4655,7 +4161,6 @@ export class SpaceList {
 
     // Single-machine mode (no remote machines): zero L0 header, zero extra left indent
     if (!remoteRaw.length) {
-      this.syncShelfMeta([]);
       if (!filtering && loading(null) && !rows.length) return [loadingRow(null)];
       const out = [];
       for (const r of rows) pushSpace(r, false, true, out);
@@ -4671,6 +4176,8 @@ export class SpaceList {
     const scopeMap = activeScope
       ? resolveScopeNeighborMap(activeScope, this.machines, this.localCoreId, discAll, livePeerLinks)
       : null;
+    const machineByName = new Map(this.machines.map((k) => [k.name, k]));
+    const isOnline = (m) => !m || (machineByName.get(m)?.state ?? "connected") === "connected";
 
     const allMachines = [null, ...remoteRaw].sort((a, b) => {
       if (activeScope) {
@@ -4679,6 +4186,8 @@ export class SpaceList {
       }
       const pa = Boolean(profs[foldKey(a)]?.pinned), pb = Boolean(profs[foldKey(b)]?.pinned);
       if (pa !== pb) return pb - pa;
+      const oa = isOnline(a) ? 0 : 1, ob = isOnline(b) ? 0 : 1;
+      if (oa !== ob) return oa - ob;
       if (activeScope && scopeMap) {
         const ma = scopeMap.knownPeers.get(a)?.isManagedChild ? 0 : 1;
         const mb = scopeMap.knownPeers.get(b)?.isManagedChild ? 0 : 1;
@@ -4691,7 +4200,6 @@ export class SpaceList {
       return a.localeCompare(b);
     });
     const visuals = this.resolveVisuals(allMachines);
-    const machineByName = new Map(this.machines.map((k) => [k.name, k]));
     const routeByName = new Map();
     for (const m of allMachines) {
       if (!m) continue;
@@ -4699,45 +4207,6 @@ export class SpaceList {
       const route = resolveRelayRoute(m, machine, this.machines);
       if (route) routeByName.set(m, route);
     }
-
-    // Archive shelf is global across ALL machines (direct + bridged, uncategorized)
-    const globalShelvedEntries = [];
-    const shelvedNames = new Set();
-    for (const m of allMachines) {
-      if (!m) continue;
-      const mine = allRows.filter((r) => (r.w.machine ?? null) === m);
-      const repair = this.reconnecting[m];
-      const machine = machineByName.get(m) ?? repair?.machine;
-      const hasActive = mine.some((r) => r.w.active);
-      const reason = filtering ? null : this.machineShelfReason(m, machine, hasActive);
-      if (!reason) continue;
-      const rebuilt = this.rebuilt(machine) || !!repair;
-      const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
-      const mStatus = maxStatus(...mine.map((r) => snap.spaceStatusMap.get(r.w.id)));
-      const needsAttn = Boolean(rebuilt || login || mStatus === "blocked");
-      globalShelvedEntries.push({ m, reason, machine, repair, mine, hasActive, rebuilt, login, mStatus, needsAttn });
-      shelvedNames.add(m);
-    }
-    if (!filtering && this.machinesLoaded) {
-      for (const { parentName, item } of collectRemoteOfflineItems(this.machines)) {
-        globalShelvedEntries.push({
-          m: item.remoteName || item.host || `${parentName}-node`,
-          reason: "offline",
-          machine: null,
-          repair: null,
-          mine: [],
-          hasActive: false,
-          rebuilt: false,
-          login: null,
-          mStatus: null,
-          needsAttn: false,
-          isRemoteOffline: true,
-        });
-      }
-    }
-    globalShelvedEntries.sort((a, b) => (b.needsAttn - a.needsAttn)
-      || ((a.reason === "manual" ? 0 : 1) - (b.reason === "manual" ? 0 : 1))
-      || a.m.localeCompare(b.m));
 
     // Scope filter (1st-person perspective):
     // - null ("This computer"): local machine + direct 1st-hop HC machines
@@ -4755,11 +4224,9 @@ export class SpaceList {
       return Boolean(route && route.parentName === activeScope);
     };
 
-    const visibleMachines = filtering
+    const primaryMachines = filtering
       ? allMachines.filter((m) => rows.some((r) => (r.w.machine ?? null) === m))
       : allMachines.filter(inActiveScope);
-
-    const primaryMachines = visibleMachines.filter((m) => !m || !shelvedNames.has(m));
 
     const dark = luminance(t?.chrome) < 0.2;
     const monoFont = settings()?.font_family ?? "JetBrains Mono";
@@ -4863,8 +4330,6 @@ export class SpaceList {
       const pipColor = (rebuilt || login || lingerWarn) ? t.blocked : connected ? t.ansi2 : t.dim;
       const pipRing = t.chrome;
       const isHovered = this.hoveredMachine === mKey;
-      const canDragMachine = !collapsed && Boolean(m);
-      const isDragged = Boolean(this.machineDrag?.active && this.machineDrag.name === m);
       // Only a folded active host takes the single sculpted focus card (zero Russian-doll outer boxes on expanded trees!)
       const isFoldedFocusCard = !collapsed && hasActive && folded;
 
@@ -4877,7 +4342,6 @@ export class SpaceList {
               hostHint,
               latText ? `${latText} Core RPC` : null,
               connected ? (machine?.version ? `hc ${machine.version}` : "connected") : stateText,
-              "拖拽向下或右键收纳",
             ].filter(Boolean).join(" · ")
           : `${label} · ${subText}`;
 
@@ -4937,12 +4401,12 @@ export class SpaceList {
         .tooltip(tip)
         .when(collapsed, (el) => el.mt(3).w(RAIL_CELL).justify_center().rounded(8))
         .when(collapsed && hasActive && folded, (el) => el.bg(t.selected))
-        .when(isDragged, (el) => el.opacity(0.45).border_color(t.accent.slice(0, 7) + "66"))
-        .when(!isDragged && isFoldedFocusCard, (el) => el
+        .when(!connected && !rebuilt && !login && !hasActive, (el) => el.opacity(0.68))
+        .when(isFoldedFocusCard, (el) => el
           .bg(dark ? t.raised : t.background)
           .border_color(dark ? fgBase + "18" : t.border)
           .shadow_xs())
-        .when(!isDragged && !isFoldedFocusCard, (el) => el
+        .when(!isFoldedFocusCard, (el) => el
           .when(!collapsed, (b) => b.border_color("#00000000"))
           .hover((s) => s.bg(t.hover)))
         .on_hover((over, cx) => {
@@ -4950,21 +4414,10 @@ export class SpaceList {
           else if (this.hoveredMachine === mKey) this.hoveredMachine = null;
           cx.notify();
         })
-        .when(canDragMachine, (el) => el.on_mouse_down("left", (e, cx) => {
-          cx.stop_propagation();
-          this.machineDrag = {
-            name: m,
-            startX: e.position?.x ?? 0,
-            startY: e.position?.y ?? 0,
-            active: false,
-            overDock: false,
-            onTap: (cx) => this.toggleFold(m, folded, cx),
-          };
-        }))
-        .when(!canDragMachine, (el) => el.on_click((_e, cx) => {
+        .on_click((_e, cx) => {
           if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
           this.toggleFold(m, folded, cx);
-        }))
+        })
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
           this.openMachineMenu(m, machine, vis, route);
@@ -5164,9 +4617,6 @@ export class SpaceList {
       }
     }
 
-    // Publish global shelf summary across ALL machines (direct + bridged) without polluting the Spaces list
-    this.syncShelfMeta(globalShelvedEntries);
-
     return out;
   }
 
@@ -5201,9 +4651,8 @@ export class SpaceList {
     const listRows = !collapsed && this.filterMode !== "all"
       ? this.inboxRows(t, snap, colors)
       : this.grouped(t, collapsed, sp, ms, colors, snap, width);
-    const dragDockBottom = !collapsed && this.filterMode === "all" ? this.dragDockBar(t) : null;
 
-    return { snap, attention, rows: listRows, dragDockBottom };
+    return { snap, attention, rows: listRows };
   }
 
   // Backward-compatible wrapper if anything calls rows() directly
