@@ -10,9 +10,10 @@
 
 import { PathBuilder, div, svg } from "gpui-kit";
 import { h_flex, v_flex, TextareaState, Textarea } from "gpui-base";
-import { checking, closeOverlay, machines, settings, window } from "herdr";
+import { checking, closeOverlay, exec, machines, settings, window } from "herdr";
 import {
   DISCOVERY_TTL_MS,
+  isValidHcName,
   probeParentDownstream,
   readAllLocalMachines,
   readLocalCoreId,
@@ -220,6 +221,8 @@ export class TopologyOverlay {
     // Minimal draft: { consumer, provider, ttlSec: 0 | 1800 | 7200 }
     this.draft = null;
     this.selectedLinkId = null;
+    this.selectedExtId = null;
+    this._neighborProbeInFlight = false;
 
     this.busy = false;
     this.error = "";
@@ -240,25 +243,7 @@ export class TopologyOverlay {
         if (Array.isArray(ms)) this.hcMachines = ms;
         if (cid) this.localCoreId = cid;
         if (!this.closed) cx.notify();
-
-        // Lazily refresh read-only 1st-hop neighbors for online nodes whose cache is stale (>30s)
-        // so real native edges (e.g. company -> This Mac / company -> pve) render truthfully.
-        const disc = relayDiscoveryState();
-        const now = Date.now();
-        const toProbe = (this.hcMachines ?? []).filter((m) => {
-          if (!m?.name || m.temporary || m.state !== "connected") return false;
-          const prev = disc[m.name];
-          return !(prev?.status === "ok" && Array.isArray(prev.neighbors) && (now - (prev.at ?? 0)) < DISCOVERY_TTL_MS);
-        });
-        if (toProbe.length > 0 && !this.closed) {
-          await Promise.allSettled(toProbe.map(async (m) => {
-            const res = await probeParentDownstream(m, this.localCoreId, this.hcMachines, { allowViaReadOnly: true });
-            if (res?.status === "ok") {
-              setParentDiscoveryState(m.name, { ...res, at: Date.now() });
-            }
-          }));
-          if (!this.closed) cx.notify();
-        }
+        this.refreshNeighbors(cx, false);
       });
     });
 
@@ -272,8 +257,38 @@ export class TopologyOverlay {
           await refreshPeers();
           if (!this.closed) cx.notify();
         });
-      } else if (live.length > 0) {
+      } else if (live.length > 0 || this.selectedExtId) {
         cx.notify();
+      }
+      if (this._tick % 12 === 0) {
+        this.refreshNeighbors(cx, true);
+      }
+    });
+  }
+
+  refreshNeighbors(cx, force = false) {
+    if (this.closed || checking() || this._neighborProbeInFlight) return;
+    const disc = relayDiscoveryState();
+    const now = Date.now();
+    const toProbe = (this.hcMachines ?? []).filter((m) => {
+      if (!m?.name || m.temporary || m.state !== "connected") return false;
+      if (force) return true;
+      const prev = disc[m.name];
+      return !(prev?.status === "ok" && Array.isArray(prev.neighbors) && (now - (prev.at ?? 0)) < DISCOVERY_TTL_MS);
+    });
+    if (toProbe.length === 0) return;
+    this._neighborProbeInFlight = true;
+    cx.spawn(async (cx) => {
+      try {
+        await Promise.allSettled(toProbe.map(async (m) => {
+          const res = await probeParentDownstream(m, this.localCoreId, this.hcMachines, { allowViaReadOnly: true });
+          if (res?.status === "ok") {
+            setParentDiscoveryState(m.name, { ...res, at: Date.now() });
+          }
+        }));
+      } finally {
+        this._neighborProbeInFlight = false;
+        if (!this.closed) cx.notify();
       }
     });
   }
@@ -288,7 +303,7 @@ export class TopologyOverlay {
     return key;
   }
 
-  buildGraph(canvasH) {
+  buildGraph(canvasH, liveLinks = []) {
     const slots = (machines() ?? []).filter((m) => m && m.name && !m.temporary);
     const slotByName = new Map(slots.map((s) => [s.name, s]));
     const hcList = Array.isArray(this.hcMachines) ? this.hcMachines.filter((m) => m && m.name && !m.temporary) : [];
@@ -430,15 +445,22 @@ export class TopologyOverlay {
       if (!existingEdgeAlias.has(`local->${n.key}`)) existingEdgeAlias.set(`local->${n.key}`, n.key);
     }
 
-    // Real cross/reverse permanent HC edges discovered read-only from each node's 1st-hop address book
-    // (e.g. company -> This Mac as `home`, company -> pve as `pve`)
+    // Real cross/reverse permanent HC edges AND synced external temporary reverse tunnels
+    // discovered read-only from each node's 1st-hop address book.
     const realCrossEdges = [];
+    const externalPeers = [];
     const seenCross = new Set();
+    const seenExternal = new Set();
+    const localPeerPairs = new Set(
+      (liveLinks ?? []).map((l) => `${l?.consumer?.machine ?? ""}->${l?.provider?.machine ?? ""}`),
+    );
+    const localPeerIds = new Set((liveLinks ?? []).map((l) => l?.linkId).filter(Boolean));
+
     for (const n of nodes) {
       if (n.key === "local") continue;
       const nbs = Array.isArray(discAll[n.key]?.neighbors) ? discAll[n.key].neighbors : [];
       for (const nb of nbs) {
-        if (!nb || nb.temporary) continue;
+        if (!nb) continue;
         let targetKey = null;
         if (nb.isLocalSelf || nb.localKey === null || (this.localCoreId && nb.id === this.localCoreId)) {
           targetKey = "local";
@@ -449,6 +471,37 @@ export class TopologyOverlay {
         }
         if (!targetKey || targetKey === n.key || !byKey.has(targetKey)) continue;
         const pair = `${n.key}->${targetKey}`;
+        const isLiveNeighbor = nb.remoteState === "connected" || nb.remoteState === "connecting";
+
+        if (nb.temporary) {
+          if (!isLiveNeighbor) continue;
+          existingDirected.add(pair);
+          if (nb.remoteName) existingEdgeAlias.set(pair, nb.remoteName);
+          if (localPeerPairs.has(pair) || (nb.peerSig?.peerId && localPeerIds.has(nb.peerSig.peerId))) continue;
+          if (seenExternal.has(pair)) continue;
+          seenExternal.add(pair);
+          const hubCoreId = nb.peerSig?.peerHub ?? null;
+          const hubNodeKey = hubCoreId ? (byCoreId.get(hubCoreId) ?? null) : null;
+          const hubLabel = hubNodeKey
+            ? this.machineDisplayName(hubNodeKey)
+            : (hubCoreId && hubCoreId !== "local" ? hubCoreId : null);
+          externalPeers.push({
+            extId: `ext:${n.key}:${nb.peerSig?.peerId || nb.remoteName || targetKey}`,
+            from: n,
+            to: byKey.get(targetKey),
+            consumerMachine: n.key,
+            providerMachine: targetKey,
+            alias: nb.remoteName || targetKey,
+            peerId: nb.peerSig?.peerId ?? null,
+            hubCoreId,
+            hubLabel,
+            expiresAt: nb.peerSig?.peerExpMs ?? null,
+            isAnytimePeer: Boolean(nb.peerSig?.peerId),
+            connected: n.connected && isLiveNeighbor,
+          });
+          continue;
+        }
+
         existingDirected.add(pair);
         if (nb.remoteName) existingEdgeAlias.set(pair, nb.remoteName);
         if (structuralPairSet.has(pair) || seenCross.has(pair)) continue;
@@ -457,30 +510,53 @@ export class TopologyOverlay {
           from: n,
           to: byKey.get(targetKey),
           alias: nb.remoteName || targetKey,
-          connected: n.connected && (nb.remoteState === "connected" || nb.remoteState === "connecting"),
+          connected: n.connected && isLiveNeighbor,
         });
       }
     }
 
-    return { nodes, byKey, structuralEdges, realCrossEdges, existingDirected, existingEdgeAlias };
+    return { nodes, byKey, structuralEdges, realCrossEdges, externalPeers, existingDirected, existingEdgeAlias };
   }
 
-  beginDraft(consumerKey, providerKey, cx, existingDirected, existingEdgeAlias) {
+  beginDraft(consumerKey, providerKey, cx, existingDirected, existingEdgeAlias, externalPeers = []) {
     if (!consumerKey || !providerKey || consumerKey === providerKey) return;
     this.linkSource = null;
     this.drag = null;
     this.selectedLinkId = null;
+    this.selectedExtId = null;
     this.error = "";
     this.notice = "";
 
-    // If user dragged an already-connected native edge (e.g. This Mac -> cloud-dev or company -> pve),
-    // smoothly auto-flip to the reverse direction if reverse isn't connected yet!
+    const selectExistingReverse = (fromK, toK) => {
+      const localDup = activePeers().find((l) => l.consumer?.machine === fromK && l.provider?.machine === toK);
+      if (localDup) {
+        this.selectedLinkId = localDup.linkId;
+        cx.notify();
+        return true;
+      }
+      const extDup = (externalPeers ?? []).find((e) => e.consumerMachine === fromK && e.providerMachine === toK);
+      if (extDup) {
+        this.selectedExtId = extDup.extId;
+        const byHub = extDup.hubLabel ? ` ${extDup.hubLabel} ` : "其他端";
+        this.notice = `该反向链路已由${byHub}建立（${fromK} 上 hc: ${extDup.alias}）`;
+        cx.notify();
+        return true;
+      }
+      return false;
+    };
+
+    // 1. If the exact requested direction already has an active local or synced external reverse peer, select it directly.
+    if (selectExistingReverse(consumerKey, providerKey)) return;
+
+    // 2. If user dragged an already-connected native permanent edge (e.g. This Mac -> cloud-dev or company -> pve),
+    // smoothly auto-flip to the reverse direction if reverse isn't permanently connected yet!
     let c = consumerKey;
     let p = providerKey;
     if (existingDirected?.has(`${c}->${p}`)) {
       if (!existingDirected.has(`${p}->${c}`) && p !== "local") {
         [c, p] = [p, c];
       } else {
+        if (selectExistingReverse(p, c)) return;
         const aliasFwd = existingEdgeAlias?.get(`${c}->${p}`);
         const aliasRev = existingEdgeAlias?.get(`${p}->${c}`);
         const aliasNote = c !== "local" && aliasFwd
@@ -492,13 +568,8 @@ export class TopologyOverlay {
       }
     }
 
-    // Check if an active peer link already exists for this exact direction
-    const dup = activePeers().find((l) => l.consumer?.machine === c && l.provider?.machine === p);
-    if (dup) {
-      this.selectedLinkId = dup.linkId;
-      cx.notify();
-      return;
-    }
+    // 3. Re-check after auto-flip in case reverse direction already has a local or synced external peer
+    if (selectExistingReverse(c, p)) return;
 
     this.draft = { consumer: c, provider: p, ttlSec: 0 };
     const defaultAlias = p === "local" ? "mac" : p;
@@ -554,7 +625,7 @@ export class TopologyOverlay {
     cx.notify();
   }
 
-  handleCanvasMouseUp(cx, nodes, existingDirected, existingEdgeAlias) {
+  handleCanvasMouseUp(cx, nodes, existingDirected, existingEdgeAlias, externalPeers = []) {
     if (!this.drag) return;
     const d = this.drag;
     this.drag = null;
@@ -562,7 +633,7 @@ export class TopologyOverlay {
 
     if (d.moved) {
       if (hit && hit.connected && hit.key !== d.from) {
-        this.beginDraft(d.from, hit.key, cx, existingDirected, existingEdgeAlias);
+        this.beginDraft(d.from, hit.key, cx, existingDirected, existingEdgeAlias, externalPeers);
       } else {
         cx.notify();
       }
@@ -572,6 +643,7 @@ export class TopologyOverlay {
     if (!this.linkSource) {
       this.linkSource = d.from;
       this.selectedLinkId = null;
+      this.selectedExtId = null;
       this.draft = null;
       this.error = "";
       this.notice = "";
@@ -580,7 +652,7 @@ export class TopologyOverlay {
       this.linkSource = null;
       cx.notify();
     } else {
-      this.beginDraft(this.linkSource, d.from, cx, existingDirected, existingEdgeAlias);
+      this.beginDraft(this.linkSource, d.from, cx, existingDirected, existingEdgeAlias, externalPeers);
     }
   }
 
@@ -824,6 +896,132 @@ export class TopologyOverlay {
       .when(Boolean(this.error), (el) => el.child(div().truncate().text_size(10.5).text_color(t.blocked).child(this.error)));
   }
 
+  removeExternalPeer(ext, cx) {
+    if (!ext || !isValidHcName(ext.consumerMachine) || !isValidHcName(ext.alias)) return;
+    this.error = "";
+    this.notice = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        // Ownership-guarded remote removal: verifies `ANYTIME_PEER_ID=<peerId>` (or `temporary == true`)
+        // on consumer before invoking `hc machine rm <alias> --json`.
+        const py = [
+          "import json, os, shutil, subprocess, sys",
+          "alias, peer_id = sys.argv[1], sys.argv[2]",
+          "hc = shutil.which('hc') or os.path.expanduser('~/.local/bin/hc')",
+          "ls = subprocess.run([hc, 'machine', 'ls', '--json'], capture_output=True, text=True, timeout=8)",
+          "if ls.returncode != 0: sys.exit(2)",
+          "items = json.loads(ls.stdout or '{}').get('machines') or []",
+          "ent = next((m for m in items if isinstance(m, dict) and m.get('name') == alias), None)",
+          "if ent is None: sys.exit(0)",
+          "tgt = str(ent.get('target') or '')",
+          "if peer_id and (f'ANYTIME_PEER_ID={peer_id}' not in tgt): sys.exit(3)",
+          "if not peer_id and not ent.get('temporary'): sys.exit(3)",
+          "rm = subprocess.run([hc, 'machine', 'rm', alias, '--json'], capture_output=True, text=True, timeout=8)",
+          "sys.exit(rm.returncode)",
+        ].join("\n");
+        const sq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+        const sh = `PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" python3 -c ${sq(py)} ${sq(ext.alias)} ${sq(ext.peerId || "")}`;
+        const res = await exec("/bin/sh", ["-c", sh], { on: ext.consumerMachine, timeout: 12000 });
+        if (this.closed) return;
+        if (res.code === 0) {
+          this.selectedExtId = null;
+          this.notice = `已从 ${this.machineDisplayName(ext.consumerMachine)} 移除临时设备「${ext.alias}」`;
+          const mObj = (this.hcMachines ?? []).find((m) => m?.name === ext.consumerMachine);
+          if (mObj) {
+            const p = await probeParentDownstream(mObj, this.localCoreId, this.hcMachines, { allowViaReadOnly: true });
+            if (p?.status === "ok") setParentDiscoveryState(ext.consumerMachine, { ...p, at: Date.now() });
+          }
+        } else if (res.code === 3) {
+          this.error = `远端设备「${ext.alias}」归属已变更，已中止移除`;
+        } else {
+          this.error = `未能从 ${this.machineDisplayName(ext.consumerMachine)} 移除设备「${ext.alias}」`;
+        }
+      } catch {
+        if (!this.closed) this.error = "移除远端临时设备失败";
+      }
+      if (!this.closed) cx.notify();
+    });
+  }
+
+  renderExternalInspectorSheet(t, ext, fgHex, accentHex, monoFont) {
+    if (!ext) return null;
+    const consumerLabel = this.machineDisplayName(ext.consumerMachine);
+    const providerLabel = this.machineDisplayName(ext.providerMachine);
+    const remSec = ext.expiresAt ? Math.max(0, Math.floor((ext.expiresAt - Date.now()) / 1000)) : null;
+    const tone = ext.isAnytimePeer ? t.ansi6 : t.dim;
+    const isCopied = this.copiedLinkId === ext.extId;
+    const hubText = ext.hubLabel
+      ? `由 ${ext.hubLabel} 中枢建立 · 只读同步`
+      : (ext.isAnytimePeer ? "由其他端 Anytime 建立 · 只读同步" : "外部临时 HC 设备 · 只读同步");
+    const usageCmd = `hc machine ls && hc exec --on ${ext.alias} -- hostname`;
+
+    return v_flex()
+      .id("topo-ext-inspector-sheet")
+      .flex_none()
+      .h(this.error ? 114 : SHEET_HEIGHT)
+      .px(16)
+      .py(11)
+      .gap(8)
+      .bg(t.background)
+      .border_t(1)
+      .border_color(t.border)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(h_flex().gap(8).items_center()
+        .child(div().size(7).rounded_full().flex_none().border(1.5).border_color(tone))
+        .child(div().text_size(12.5).font_semibold().text_color(t.foreground)
+          .child(`${consumerLabel} ──▶ ${providerLabel}`))
+        .child(div().px(7).py(1).rounded_full().bg(hex6(tone) + "1a").font_family(monoFont)
+          .text_size(10.5).font_medium().text_color(tone).child(`hc: ${ext.alias}`))
+        .when(remSec !== null, (el) => el.child(div().px(6.5).py(1).rounded_full().bg(fgHex + "09").font_family(monoFont)
+          .text_size(10.5).text_color(t.muted).child(`剩余 ${formatCountdown(remSec)}`)))
+        .child(div().flex_1())
+        .child(div().text_size(10.5).text_color(t.dim).child(hubText))
+        .child(div()
+          .id("topo-ext-close")
+          .size(22).rounded_full().flex().items_center().justify_center().cursor_pointer()
+          .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.selectedExtId = null; cx.notify(); })
+          .child(svg(I("x")).size(10))))
+      .child(h_flex().gap(10).items_center()
+        .child(h_flex().gap(12).items_center().flex_1().min_w(0).font_family(monoFont).text_size(11).text_color(t.muted)
+          .child(`来源中枢 ${ext.hubLabel || "其他端"}`)
+          .child("生命周期由建立端管理"))
+        .child(h_flex().gap(6).items_center().flex_none()
+          .child(h_flex()
+            .id("topo-ext-copy")
+            .h(28).px(11).gap(5).rounded(7.5).items_center().cursor_pointer()
+            .bg(isCopied ? hex6(t.done) + "22" : accentHex + "20")
+            .border_1().border_color(isCopied ? hex6(t.done) + "55" : accentHex + "48")
+            .text_size(11.5).font_medium().text_color(isCopied ? t.done : t.accent)
+            .hover((s) => s.opacity(0.88))
+            .tooltip(`复制验证命令：${usageCmd}`)
+            .on_click((_e, cx) => {
+              cx.write_to_clipboard(usageCmd);
+              this.copiedLinkId = ext.extId;
+              const gen = ++this.copiedGen;
+              cx.timer.after(2000, (cx) => {
+                if (!this.closed && this.copiedGen === gen) {
+                  this.copiedLinkId = null;
+                  cx.notify();
+                }
+              });
+              cx.notify();
+            })
+            .child(isCopied ? "已复制 ✓" : "复制 hc 命令"))
+          .child(h_flex()
+            .id("topo-ext-remove")
+            .h(28).px(10).gap(5).rounded(7.5).items_center().cursor_pointer()
+            .bg(fgHex + "07")
+            .border_1().border_color(t.border)
+            .text_size(11).font_medium().text_color(t.muted)
+            .hover((s) => s.bg(hex6(t.blocked) + "18").border_color(hex6(t.blocked) + "44").text_color(t.blocked))
+            .tooltip(`仅从 ${consumerLabel} 强制移除该临时 HC 条目，不影响建立端进程`)
+            .on_click((_e, cx) => this.removeExternalPeer(ext, cx))
+            .child("移除远端条目"))))
+      .when(Boolean(this.error), (el) => el.child(div().truncate().text_size(10.5).text_color(t.blocked).child(this.error)));
+  }
+
   renderInspectorSheet(t, link, fgHex, accentHex, monoFont) {
     if (!link) return null;
     const consumerLabel = this.machineDisplayName(link.consumer?.machine);
@@ -901,6 +1099,132 @@ export class TopologyOverlay {
       .when(Boolean(this.error), (el) => el.child(div().truncate().text_size(10.5).text_color(t.blocked).child(this.error)));
   }
 
+  removeExternalPeer(ext, cx) {
+    if (!ext || !isValidHcName(ext.consumerMachine) || !isValidHcName(ext.alias)) return;
+    this.error = "";
+    this.notice = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        // Ownership-guarded remote removal: verifies `ANYTIME_PEER_ID=<peerId>` (or `temporary == true`)
+        // on consumer before invoking `hc machine rm <alias> --json`.
+        const py = [
+          "import json, os, shutil, subprocess, sys",
+          "alias, peer_id = sys.argv[1], sys.argv[2]",
+          "hc = shutil.which('hc') or os.path.expanduser('~/.local/bin/hc')",
+          "ls = subprocess.run([hc, 'machine', 'ls', '--json'], capture_output=True, text=True, timeout=8)",
+          "if ls.returncode != 0: sys.exit(2)",
+          "items = json.loads(ls.stdout or '{}').get('machines') or []",
+          "ent = next((m for m in items if isinstance(m, dict) and m.get('name') == alias), None)",
+          "if ent is None: sys.exit(0)",
+          "tgt = str(ent.get('target') or '')",
+          "if peer_id and (f'ANYTIME_PEER_ID={peer_id}' not in tgt): sys.exit(3)",
+          "if not peer_id and not ent.get('temporary'): sys.exit(3)",
+          "rm = subprocess.run([hc, 'machine', 'rm', alias, '--json'], capture_output=True, text=True, timeout=8)",
+          "sys.exit(rm.returncode)",
+        ].join("\n");
+        const sq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+        const sh = `PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" python3 -c ${sq(py)} ${sq(ext.alias)} ${sq(ext.peerId || "")}`;
+        const res = await exec("/bin/sh", ["-c", sh], { on: ext.consumerMachine, timeout: 12000 });
+        if (this.closed) return;
+        if (res.code === 0) {
+          this.selectedExtId = null;
+          this.notice = `已从 ${this.machineDisplayName(ext.consumerMachine)} 移除临时设备「${ext.alias}」`;
+          const mObj = (this.hcMachines ?? []).find((m) => m?.name === ext.consumerMachine);
+          if (mObj) {
+            const p = await probeParentDownstream(mObj, this.localCoreId, this.hcMachines, { allowViaReadOnly: true });
+            if (p?.status === "ok") setParentDiscoveryState(ext.consumerMachine, { ...p, at: Date.now() });
+          }
+        } else if (res.code === 3) {
+          this.error = `远端设备「${ext.alias}」归属已变更，已中止移除`;
+        } else {
+          this.error = `未能从 ${this.machineDisplayName(ext.consumerMachine)} 移除设备「${ext.alias}」`;
+        }
+      } catch {
+        if (!this.closed) this.error = "移除远端临时设备失败";
+      }
+      if (!this.closed) cx.notify();
+    });
+  }
+
+  renderExternalInspectorSheet(t, ext, fgHex, accentHex, monoFont) {
+    if (!ext) return null;
+    const consumerLabel = this.machineDisplayName(ext.consumerMachine);
+    const providerLabel = this.machineDisplayName(ext.providerMachine);
+    const remSec = ext.expiresAt ? Math.max(0, Math.floor((ext.expiresAt - Date.now()) / 1000)) : null;
+    const tone = ext.isAnytimePeer ? t.ansi6 : t.dim;
+    const isCopied = this.copiedLinkId === ext.extId;
+    const hubText = ext.hubLabel
+      ? `由 ${ext.hubLabel} 中枢建立 · 只读同步`
+      : (ext.isAnytimePeer ? "由其他端 Anytime 建立 · 只读同步" : "外部临时 HC 设备 · 只读同步");
+    const usageCmd = `hc machine ls && hc exec --on ${ext.alias} -- hostname`;
+
+    return v_flex()
+      .id("topo-ext-inspector-sheet")
+      .flex_none()
+      .h(this.error ? 114 : SHEET_HEIGHT)
+      .px(16)
+      .py(11)
+      .gap(8)
+      .bg(t.background)
+      .border_t(1)
+      .border_color(t.border)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(h_flex().gap(8).items_center()
+        .child(div().size(7).rounded_full().flex_none().border(1.5).border_color(tone))
+        .child(div().text_size(12.5).font_semibold().text_color(t.foreground)
+          .child(`${consumerLabel} ──▶ ${providerLabel}`))
+        .child(div().px(7).py(1).rounded_full().bg(hex6(tone) + "1a").font_family(monoFont)
+          .text_size(10.5).font_medium().text_color(tone).child(`hc: ${ext.alias}`))
+        .when(remSec !== null, (el) => el.child(div().px(6.5).py(1).rounded_full().bg(fgHex + "09").font_family(monoFont)
+          .text_size(10.5).text_color(t.muted).child(`剩余 ${formatCountdown(remSec)}`)))
+        .child(div().flex_1())
+        .child(div().text_size(10.5).text_color(t.dim).child(hubText))
+        .child(div()
+          .id("topo-ext-close")
+          .size(22).rounded_full().flex().items_center().justify_center().cursor_pointer()
+          .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.selectedExtId = null; cx.notify(); })
+          .child(svg(I("x")).size(10))))
+      .child(h_flex().gap(10).items_center()
+        .child(h_flex().gap(12).items_center().flex_1().min_w(0).font_family(monoFont).text_size(11).text_color(t.muted)
+          .child(`来源中枢 ${ext.hubLabel || "其他端"}`)
+          .child("生命周期由建立端管理"))
+        .child(h_flex().gap(6).items_center().flex_none()
+          .child(h_flex()
+            .id("topo-ext-copy")
+            .h(28).px(11).gap(5).rounded(7.5).items_center().cursor_pointer()
+            .bg(isCopied ? hex6(t.done) + "22" : accentHex + "20")
+            .border_1().border_color(isCopied ? hex6(t.done) + "55" : accentHex + "48")
+            .text_size(11.5).font_medium().text_color(isCopied ? t.done : t.accent)
+            .hover((s) => s.opacity(0.88))
+            .tooltip(`复制验证命令：${usageCmd}`)
+            .on_click((_e, cx) => {
+              cx.write_to_clipboard(usageCmd);
+              this.copiedLinkId = ext.extId;
+              const gen = ++this.copiedGen;
+              cx.timer.after(2000, (cx) => {
+                if (!this.closed && this.copiedGen === gen) {
+                  this.copiedLinkId = null;
+                  cx.notify();
+                }
+              });
+              cx.notify();
+            })
+            .child(isCopied ? "已复制 ✓" : "复制 hc 命令"))
+          .child(h_flex()
+            .id("topo-ext-remove")
+            .h(28).px(10).gap(5).rounded(7.5).items_center().cursor_pointer()
+            .bg(fgHex + "07")
+            .border_1().border_color(t.border)
+            .text_size(11).font_medium().text_color(t.muted)
+            .hover((s) => s.bg(hex6(t.blocked) + "18").border_color(hex6(t.blocked) + "44").text_color(t.blocked))
+            .tooltip(`仅从 ${consumerLabel} 强制移除该临时 HC 条目，不影响建立端进程`)
+            .on_click((_e, cx) => this.removeExternalPeer(ext, cx))
+            .child("移除远端条目"))))
+      .when(Boolean(this.error), (el) => el.child(div().truncate().text_size(10.5).text_color(t.blocked).child(this.error)));
+  }
+
   render(t, cx) {
     const dark = luminance(t?.background) < 0.2;
     const monoFont = settings()?.font_family ?? "JetBrains Mono";
@@ -916,9 +1240,20 @@ export class TopologyOverlay {
       : null;
     if (this.selectedLinkId && !selectedLink) this.selectedLinkId = null;
 
-    const sheetH = (this.draft || selectedLink) ? (this.error ? 114 : SHEET_HEIGHT) : 0;
+    // Pre-pass canvas height (reserve sheet if draft, local link, or external synced peer is selected)
+    const tentativeSheetH = (this.draft || selectedLink || this.selectedExtId) ? (this.error ? 114 : SHEET_HEIGHT) : 0;
+    const tentativeCanvasH = TOPOLOGY_HEIGHT - HEADER_HEIGHT - tentativeSheetH;
+    const graph0 = this.buildGraph(tentativeCanvasH, liveLinks);
+    const selectedExt = this.selectedExtId
+      ? (graph0.externalPeers.find((e) => e.extId === this.selectedExtId) ?? null)
+      : null;
+    if (this.selectedExtId && !selectedExt) this.selectedExtId = null;
+
+    const sheetH = (this.draft || selectedLink || selectedExt) ? (this.error ? 114 : SHEET_HEIGHT) : 0;
     const canvasH = TOPOLOGY_HEIGHT - HEADER_HEIGHT - sheetH;
-    const { nodes, byKey, structuralEdges, realCrossEdges, existingDirected, existingEdgeAlias } = this.buildGraph(canvasH);
+    const {
+      nodes, byKey, structuralEdges, realCrossEdges, externalPeers, existingDirected, existingEdgeAlias,
+    } = sheetH === tentativeSheetH ? graph0 : this.buildGraph(canvasH, liveLinks);
     const onlineCount = nodes.filter((n) => n.connected).length;
     const activeLinkFrom = this.drag?.moved ? this.drag.from : this.linkSource;
     const focalKey = activeLinkFrom || this.hoverNode;
@@ -1043,10 +1378,68 @@ export class TopologyOverlay {
         .on_click((_e, cx) => {
           this.draft = null;
           this.linkSource = null;
+          this.selectedExtId = null;
           this.selectedLinkId = this.selectedLinkId === l.linkId ? null : l.linkId;
           cx.notify();
         })
         .child(div().size(5.5).rounded_full().flex_none().bg(tone))
+        .child(div().max_w(82).truncate().font_family(monoFont).text_size(10.5).font_medium().text_color(t.foreground).child(pillText))
+        .when(remSec !== null, (el) => el.child(div().flex_none().font_family(monoFont).text_size(10).text_color(tone).child(formatCountdown(remSec)))));
+    });
+
+    // 1b-2. Synced external reverse tunnels created by OTHER Anytime hubs (recognized via ANYTIME_PEER_ID)
+    externalPeers.forEach((ext, extIdx) => {
+      const arc = computePeerArc(ext.from, ext.to, liveLinks.length + extIdx, canvasH);
+      const remSec = ext.expiresAt ? Math.max(0, Math.floor((ext.expiresAt - Date.now()) / 1000)) : null;
+      const isSelected = this.selectedExtId === ext.extId;
+      const isHovered = this.hoverLinkId === ext.extId;
+      const baseTone = ext.isAnytimePeer ? t.ansi6 : t.dim;
+      const tone = isSelected ? t.accent : baseTone;
+      const strokePath = PathBuilder.stroke(isSelected || isHovered ? 2.2 : 1.75)
+        .move_to(arc.sx, arc.sy)
+        .cubic_bezier_to(arc.ex, arc.ey, arc.c1x, arc.c1y, arc.c2x, arc.c2y)
+        .dash_array([5, 4])
+        .build();
+      const arrowPath = buildArrowheadPath(arc.ex, arc.ey, arc.c2x, arc.c2y, 7.5, 4.0);
+      pathLayers.push(globalThis.window.paint_path(strokePath, tone).absolute().top(0).left(0).size_full());
+      pathLayers.push(globalThis.window.paint_path(arrowPath, tone).absolute().top(0).left(0).size_full());
+
+      const pillText = `hc: ${ext.alias}`;
+      const pillW = remSec !== null ? 138 : 96;
+      const pillH = 22;
+      const px = Math.max(10, Math.min(TOPOLOGY_WIDTH - pillW - 10, arc.mid.x - pillW / 2));
+      const py = Math.max(6, Math.min(canvasH - pillH - 6, arc.mid.y - pillH / 2));
+      linkPills.push(h_flex()
+        .id(`topo-ext-pill-${ext.extId}`)
+        .absolute()
+        .left(px)
+        .top(py)
+        .h(pillH)
+        .px(8)
+        .gap(5)
+        .rounded_full()
+        .items_center()
+        .cursor_pointer()
+        .bg(t.popover)
+        .border_1()
+        .border_color(hex6(tone) + (isSelected ? "bb" : "58"))
+        .shadow_sm()
+        .tooltip(ext.hubLabel ? `由 ${ext.hubLabel} 中枢建立的同步反向 HC 链路` : "其他端建立的临时反向 HC 链路")
+        .hover((s) => s.bg(t.selected))
+        .on_hover((over, cx) => {
+          if (over) this.hoverLinkId = ext.extId;
+          else if (this.hoverLinkId === ext.extId) this.hoverLinkId = null;
+          cx.notify();
+        })
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          this.draft = null;
+          this.linkSource = null;
+          this.selectedLinkId = null;
+          this.selectedExtId = this.selectedExtId === ext.extId ? null : ext.extId;
+          cx.notify();
+        })
+        .child(div().size(5.5).rounded_full().flex_none().border(1.5).border_color(tone))
         .child(div().max_w(82).truncate().font_family(monoFont).text_size(10.5).font_medium().text_color(t.foreground).child(pillText))
         .when(remSec !== null, (el) => el.child(div().flex_none().font_family(monoFont).text_size(10).text_color(tone).child(formatCountdown(remSec)))));
     });
@@ -1056,7 +1449,7 @@ export class TopologyOverlay {
       const from = byKey.get(this.draft.consumer);
       const to = byKey.get(this.draft.provider);
       if (from && to) {
-        const arc = computePeerArc(from, to, liveLinks.length, canvasH);
+        const arc = computePeerArc(from, to, liveLinks.length + externalPeers.length, canvasH);
         const strokePath = PathBuilder.stroke(2.2)
           .move_to(arc.sx, arc.sy)
           .cubic_bezier_to(arc.ex, arc.ey, arc.c1x, arc.c1y, arc.c2x, arc.c2y)
@@ -1096,8 +1489,10 @@ export class TopologyOverlay {
         structuralEdges.filter((e) => e.from.key === this.hoverNode && e.connected).length
         + realCrossEdges.filter((e) => e.from.key === this.hoverNode && e.connected).length
         + liveLinks.filter((l) => l.consumer?.machine === this.hoverNode).length
+        + externalPeers.filter((e) => e.consumerMachine === this.hoverNode).length
       )
       : 0;
+    const totalReverseCount = liveLinks.length + externalPeers.length;
     const hintText = activeLinkFrom
       ? `正在从 ${this.machineDisplayName(activeLinkFrom)} 连线 · 点选目标节点（Esc 取消）`
       : this.hoverNode
@@ -1127,8 +1522,9 @@ export class TopologyOverlay {
             this.error = "";
             cx.stop_propagation();
             cx.notify();
-          } else if (this.selectedLinkId) {
+          } else if (this.selectedLinkId || this.selectedExtId) {
             this.selectedLinkId = null;
+            this.selectedExtId = null;
             cx.stop_propagation();
             cx.notify();
           } else if (this.overlayId) {
@@ -1148,9 +1544,9 @@ export class TopologyOverlay {
         .child(svg(I("topology")).size(15).flex_none().text_color(t.accent))
         .child(div().text_size(13).font_semibold().text_color(t.foreground).child("HC 网络拓扑"))
         .child(h_flex().h(20).px(7).gap(5).rounded_full().items_center().bg(fgHex + "08")
-          .child(div().size(5).rounded_full().bg(liveLinks.length > 0 ? t.done : t.dim))
+          .child(div().size(5).rounded_full().bg(liveLinks.length > 0 ? t.done : (externalPeers.length > 0 ? t.ansi6 : t.dim)))
           .child(div().text_size(10.5).text_color(t.muted)
-            .child(liveLinks.length > 0 ? `${onlineCount} 台在线 · ${liveLinks.length} 条反向 HC` : `${onlineCount} 台在线`)))
+            .child(totalReverseCount > 0 ? `${onlineCount} 台在线 · ${totalReverseCount} 条反向 HC` : `${onlineCount} 台在线`)))
         .child(div().flex_1())
         .child(div().truncate().text_size(11).text_color(activeLinkFrom ? t.accent : t.dim).child(hintText))
         .when(liveLinks.length > 0 || this.busy, (el) => el.child(div()
@@ -1174,11 +1570,12 @@ export class TopologyOverlay {
         .overflow_hidden()
         .bg(canvasBg)
         .on_window_mouse_move((e, cx) => this.handleCanvasMouseMove(e, cx, nodes))
-        .on_window_mouse_up("left", (_e, cx) => this.handleCanvasMouseUp(cx, nodes, existingDirected, existingEdgeAlias))
+        .on_window_mouse_up("left", (_e, cx) => this.handleCanvasMouseUp(cx, nodes, existingDirected, existingEdgeAlias, externalPeers))
         .on_mouse_down("left", (_e, cx) => {
-          if (this.linkSource || this.selectedLinkId) {
+          if (this.linkSource || this.selectedLinkId || this.selectedExtId) {
             this.linkSource = null;
             this.selectedLinkId = null;
+            this.selectedExtId = null;
             cx.notify();
           }
         })
@@ -1189,7 +1586,7 @@ export class TopologyOverlay {
         .when(nodes.some((n) => n.col === 2), (el) => el.child(div()
           .absolute().left(616).top(14)
           .text_size(10).font_medium().text_color(t.dim).opacity(0.65).child("借道下游")))
-        .when(!this.draft && !selectedLink, (el) => el.child(h_flex()
+        .when(!this.draft && !selectedLink && !selectedExt, (el) => el.child(h_flex()
           .absolute().left(16).bottom(12).gap(14).items_center()
           .child(h_flex().gap(5).items_center()
             .child(div().w(16).h(1.5).bg(fgHex + "38"))
@@ -1199,7 +1596,13 @@ export class TopologyOverlay {
               .child(div().w(4).h(1.5).bg(t.done))
               .child(div().w(4).h(1.5).bg(t.done))
               .child(div().w(4).h(1.5).bg(t.done)))
-            .child(div().text_size(10).text_color(t.dim).child("反向 HC 发现（下线自动移除设备）")))))
+            .child(div().text_size(10).text_color(t.dim).child("反向 HC 发现（下线自动移除设备）")))
+          .when(externalPeers.length > 0, (e) => e.child(h_flex().gap(5).items_center()
+            .child(h_flex().gap(2).items_center()
+              .child(div().w(4).h(1.5).bg(t.ansi6))
+              .child(div().w(4).h(1.5).bg(t.ansi6))
+              .child(div().w(4).h(1.5).bg(t.ansi6)))
+            .child(div().text_size(10).text_color(t.dim).child("他端同步链路"))))))
         .when(Boolean(this.notice), (el) => el.child(h_flex()
           .absolute().right(14).bottom(10).h(24).px(10).gap(6).rounded_full().items_center()
           .bg(t.popover).border_1().border_color(hex6(t.done) + "48").shadow_sm()
@@ -1215,6 +1618,7 @@ export class TopologyOverlay {
         .children(focalAliasPills)
         .children(linkPills))
       .when(Boolean(this.draft), (el) => el.child(this.renderDraftSheet(t, dark, fgHex, accentHex, existingDirected)))
-      .when(!this.draft && Boolean(selectedLink), (el) => el.child(this.renderInspectorSheet(t, selectedLink, fgHex, accentHex, monoFont)));
+      .when(!this.draft && Boolean(selectedLink), (el) => el.child(this.renderInspectorSheet(t, selectedLink, fgHex, accentHex, monoFont)))
+      .when(!this.draft && !selectedLink && Boolean(selectedExt), (el) => el.child(this.renderExternalInspectorSheet(t, selectedExt, fgHex, accentHex, monoFont)));
   }
 }

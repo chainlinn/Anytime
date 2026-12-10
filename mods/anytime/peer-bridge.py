@@ -1675,8 +1675,10 @@ class PeerHubDaemon:
         # Single-line `--via` command (no embedded newlines) so `hc` stores & invokes it cleanly:
         # `sh -c '<via_cmd> "$1"' sh <remote-line>` passes `<port>` as argv[1], `<token>` as argv[2].
         b64_bridge = base64.b64encode(REMOTE_VIA_BRIDGE_PY.strip().encode("utf-8")).decode("ascii")
+        hub_tag = re.sub(r"[^A-Za-z0-9._-]", "", str(read_local_core_id() or ""))[:32] or "local"
+        exp_tag = int(rec.expires_at_wall) if rec.expires_at_wall else 0
         via_cmd = (
-            f"{rec.owner_tag} "
+            f"{rec.owner_tag} ANYTIME_PEER_HUB={hub_tag} ANYTIME_PEER_EXP={exp_tag} "
             f'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" '
             f'python3 -u -c "import base64;exec(base64.b64decode(\'{b64_bridge}\'))" '
             f"{rec.remote_port} {shlex.quote(rec.token)}"

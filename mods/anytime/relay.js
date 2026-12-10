@@ -179,6 +179,22 @@ export function buildRelayViaCommand(jumpTarget, destTarget, parentName = null, 
   return `${shellSingleQuote(adapter)} ${shellSingleQuote(jumpTarget.trim())} ${shellSingleQuote(destTarget.trim())}`;
 }
 
+// Extract non-secret Anytime reverse-peer signature metadata from a remote `--via` target.
+// Raw `--via` command strings are NEVER persisted in shared discovery state (prevents token leakage).
+export function parseAnytimePeerSignature(target) {
+  if (typeof target !== "string" || !target.includes("ANYTIME_PEER_ID=")) return null;
+  const idMatch = /\bANYTIME_PEER_ID=([A-Za-z0-9._-]{2,64})\b/.exec(target);
+  if (!idMatch) return null;
+  const hubMatch = /\bANYTIME_PEER_HUB=([A-Za-z0-9._-]{1,64})\b/.exec(target);
+  const expMatch = /\bANYTIME_PEER_EXP=([0-9]{1,12})\b/.exec(target);
+  const expSec = expMatch ? Number(expMatch[1]) : 0;
+  return {
+    peerId: idMatch[1],
+    peerHub: hubMatch ? hubMatch[1] : null,
+    peerExpMs: Number.isFinite(expSec) && expSec > 0 ? expSec * 1000 : null,
+  };
+}
+
 // Self-healing fallback: reconstruct parent/endpoint from either the clean short
 // `anytime-via <jump> <dest>` format or legacy quoted absolute `relay-ssh.sh` format.
 export function parseRelayViaTarget(target) {
@@ -346,6 +362,7 @@ export function resolveScopeNeighborMap(scope, allLocalMachines = [], localCoreI
         remoteState: n.remoteState ?? "connected",
         isManagedChild: false,
         isReversePeer: Boolean(n.temporary && n.via),
+        peerSig: n.peerSig ?? null,
       });
     } else if (!n.temporary) {
       const uk = n.id || `${scope}:${n.remoteName}`;
@@ -505,22 +522,25 @@ export async function probeParentDownstream(parentMachine, localCoreId, allLocal
     if (observedParentId && dId && dId === observedParentId) continue;
 
     // 1. Always capture truthful 1st-hop neighbor visibility (read-only, cycles allowed!)
+    // Security: parse non-secret Anytime peer signature from `--via` targets and NEVER persist raw `--via` commands.
     const nKey = dId ? `id:${dId}` : `name:${d.name || d.host || ""}`;
     if (!seenNeighbors.has(nKey)) {
       seenNeighbors.add(nKey);
       const isLocalSelf = Boolean(localCoreId && dId && dId === localCoreId);
       const localMatch = (!isLocalSelf && dId) ? (localById.get(dId) ?? null) : null;
+      const peerSig = d.via ? parseAnytimePeerSignature(d.target) : null;
       neighbors.push({
         remoteName: d.name || d.host || "node",
         id: dId,
         host: d.host ?? null,
-        target: d.target ?? "",
+        target: d.via ? "" : (d.target ?? ""),
         session: d.session ?? null,
         via: Boolean(d.via),
         temporary: Boolean(d.temporary),
         remoteState: d.state ?? "unknown",
         isLocalSelf,
         localKey: isLocalSelf ? null : (localMatch ? localMatch.name : undefined),
+        peerSig,
       });
     }
 
