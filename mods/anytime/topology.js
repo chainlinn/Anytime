@@ -11,7 +11,15 @@
 import { PathBuilder, div, svg } from "gpui-kit";
 import { h_flex, v_flex, TextareaState, Textarea } from "gpui-base";
 import { checking, closeOverlay, machines, settings, window } from "herdr";
-import { readAllLocalMachines, resolveRelayRoute } from "./relay.js";
+import {
+  DISCOVERY_TTL_MS,
+  probeParentDownstream,
+  readAllLocalMachines,
+  readLocalCoreId,
+  relayDiscoveryState,
+  resolveRelayRoute,
+  setParentDiscoveryState,
+} from "./relay.js";
 import {
   activePeers, connectPeer, describePeerTopology, disconnectAllPeers,
   disconnectPeer, refreshPeers,
@@ -143,12 +151,66 @@ function computePeerArc(from, to, slotIndex = 0, canvasH = 470) {
   return { sx, sy, ex, ey, c1x, c1y: botY, c2x, c2y: botY, mid };
 }
 
+function computePermanentCrossArc(from, to, hasReverseSibling = false, slotIndex = 0) {
+  if (from.col === to.col) {
+    // Vertical same-column edge (e.g. company -> pve)
+    const goDown = from.cy < to.cy;
+    const sx = from.cx;
+    const sy = goDown ? from.y + from.h : from.y;
+    const ex = to.cx;
+    const ey = goDown ? to.y : to.y + to.h;
+    const dist = Math.abs(ey - sy);
+    if (dist <= 95) {
+      const bow = hasReverseSibling ? (goDown ? -16 : 16) : 0;
+      const mx = sx + bow;
+      const my = (sy + ey) / 2;
+      const mid = cubicMidpoint(sx, sy, mx, sy + (ey - sy) * 0.35, mx, sy + (ey - sy) * 0.65, ex, ey);
+      return { sx, sy, ex, ey: goDown ? ey - 1 : ey + 1, c1x: mx, c1y: sy + (ey - sy) * 0.35, c2x: mx, c2y: sy + (ey - sy) * 0.65, mid: { x: mid.x, y: my } };
+    }
+    const dir = from.col === 2 ? -1 : 1;
+    const bx1 = dir === 1 ? from.x + from.w : from.x;
+    const bx2 = dir === 1 ? to.x + to.w : to.x;
+    const arch = 34 + slotIndex * 16;
+    const mid = cubicMidpoint(bx1, from.cy, bx1 + dir * arch, from.cy, bx2 + dir * arch, to.cy, bx2, to.cy);
+    return { sx: bx1, sy: from.cy, ex: bx2, ey: to.cy, c1x: bx1 + dir * arch, c1y: from.cy, c2x: bx2 + dir * arch, c2y: to.cy, mid };
+  }
+
+  // Right-to-left permanent native reverse edge (e.g. company -> This Mac as `home`)
+  if (from.col > to.col) {
+    const sx = from.x;
+    const sy = from.cy - 9;
+    const ex = to.x + to.w;
+    const ey = to.cy - 9;
+    const lift = 30 + slotIndex * 16;
+    const c1x = sx + (ex - sx) * 0.32;
+    const c2x = sx + (ex - sx) * 0.68;
+    const c1y = sy - lift;
+    const c2y = ey - lift;
+    const mid = cubicMidpoint(sx, sy, c1x, c1y, c2x, c2y, ex, ey);
+    return { sx, sy, ex: ex + 1, ey, c1x, c1y, c2x, c2y, mid };
+  }
+
+  // Left-to-right non-parent permanent edge
+  const sx = from.x + from.w;
+  const sy = from.cy + 9;
+  const ex = to.x;
+  const ey = to.cy + 9;
+  const drop = 28 + slotIndex * 14;
+  const c1x = sx + (ex - sx) * 0.32;
+  const c2x = sx + (ex - sx) * 0.68;
+  const c1y = sy + drop;
+  const c2y = ey + drop;
+  const mid = cubicMidpoint(sx, sy, c1x, c1y, c2x, c2y, ex, ey);
+  return { sx, sy, ex: ex - 1, ey, c1x, c1y, c2x, c2y, mid };
+}
+
 export class TopologyOverlay {
   constructor(overlayId, cx, preselect = null) {
     this.overlayId = overlayId;
     this.closed = false;
 
     this.hcMachines = [];
+    this.localCoreId = null;
     this.linkSource = preselect || null;
     this.drag = null;
     this.hoverNode = null;
@@ -174,9 +236,29 @@ export class TopologyOverlay {
     cx.timer.after(20, (cx) => {
       if (this.closed) return;
       cx.spawn(async (cx) => {
-        const [ms] = await Promise.all([readAllLocalMachines(), refreshPeers()]);
+        const [ms, cid] = await Promise.all([readAllLocalMachines(), readLocalCoreId(), refreshPeers()]);
         if (Array.isArray(ms)) this.hcMachines = ms;
+        if (cid) this.localCoreId = cid;
         if (!this.closed) cx.notify();
+
+        // Lazily refresh read-only 1st-hop neighbors for online nodes whose cache is stale (>30s)
+        // so real native edges (e.g. company -> This Mac / company -> pve) render truthfully.
+        const disc = relayDiscoveryState();
+        const now = Date.now();
+        const toProbe = (this.hcMachines ?? []).filter((m) => {
+          if (!m?.name || m.temporary || m.state !== "connected") return false;
+          const prev = disc[m.name];
+          return !(prev?.status === "ok" && Array.isArray(prev.neighbors) && (now - (prev.at ?? 0)) < DISCOVERY_TTL_MS);
+        });
+        if (toProbe.length > 0 && !this.closed) {
+          await Promise.allSettled(toProbe.map(async (m) => {
+            const res = await probeParentDownstream(m, this.localCoreId, this.hcMachines, { allowViaReadOnly: true });
+            if (res?.status === "ok") {
+              setParentDiscoveryState(m.name, { ...res, at: Date.now() });
+            }
+          }));
+          if (!this.closed) cx.notify();
+        }
       });
     });
 
@@ -316,23 +398,74 @@ export class TopologyOverlay {
       byKey.set(node.key, node);
     });
 
+    const byCoreId = new Map();
+    if (this.localCoreId) byCoreId.set(this.localCoreId, "local");
+    for (const m of allM) {
+      if (m.id) byCoreId.set(m.id, m.name);
+    }
+
+    const discAll = relayDiscoveryState();
     const structuralEdges = [];
+    const structuralPairSet = new Set();
     const existingDirected = new Set();
+    const existingEdgeAlias = new Map();
+
     for (const n of nodes) {
       if (!n.parentKey) continue;
       const p = byKey.get(n.parentKey);
       if (!p) continue;
       p.hasChildren = true;
-      structuralEdges.push({ from: p, to: n, connected: p.connected && n.connected });
+      // Resolve exact remote alias on parent if available (e.g. `cloud-dev`)
+      let edgeAlias = n.key;
+      if (p.key !== "local") {
+        const matchN = (discAll[p.key]?.neighbors ?? []).find((nb) => nb && (nb.localKey === n.key || (nb.id && byCoreId.get(nb.id) === n.key)));
+        if (matchN?.remoteName) edgeAlias = matchN.remoteName;
+      }
+      structuralEdges.push({ from: p, to: n, alias: edgeAlias, connected: p.connected && n.connected });
+      structuralPairSet.add(`${p.key}->${n.key}`);
       existingDirected.add(`${p.key}->${n.key}`);
+      existingEdgeAlias.set(`${p.key}->${n.key}`, edgeAlias);
       // This Mac already natively reaches every node in the tree via hc / anytime-via
       existingDirected.add(`local->${n.key}`);
+      if (!existingEdgeAlias.has(`local->${n.key}`)) existingEdgeAlias.set(`local->${n.key}`, n.key);
     }
 
-    return { nodes, byKey, structuralEdges, existingDirected };
+    // Real cross/reverse permanent HC edges discovered read-only from each node's 1st-hop address book
+    // (e.g. company -> This Mac as `home`, company -> pve as `pve`)
+    const realCrossEdges = [];
+    const seenCross = new Set();
+    for (const n of nodes) {
+      if (n.key === "local") continue;
+      const nbs = Array.isArray(discAll[n.key]?.neighbors) ? discAll[n.key].neighbors : [];
+      for (const nb of nbs) {
+        if (!nb || nb.temporary) continue;
+        let targetKey = null;
+        if (nb.isLocalSelf || nb.localKey === null || (this.localCoreId && nb.id === this.localCoreId)) {
+          targetKey = "local";
+        } else if (nb.id && byCoreId.has(nb.id)) {
+          targetKey = byCoreId.get(nb.id);
+        } else if (typeof nb.localKey === "string" && byKey.has(nb.localKey)) {
+          targetKey = nb.localKey;
+        }
+        if (!targetKey || targetKey === n.key || !byKey.has(targetKey)) continue;
+        const pair = `${n.key}->${targetKey}`;
+        existingDirected.add(pair);
+        if (nb.remoteName) existingEdgeAlias.set(pair, nb.remoteName);
+        if (structuralPairSet.has(pair) || seenCross.has(pair)) continue;
+        seenCross.add(pair);
+        realCrossEdges.push({
+          from: n,
+          to: byKey.get(targetKey),
+          alias: nb.remoteName || targetKey,
+          connected: n.connected && (nb.remoteState === "connected" || nb.remoteState === "connecting"),
+        });
+      }
+    }
+
+    return { nodes, byKey, structuralEdges, realCrossEdges, existingDirected, existingEdgeAlias };
   }
 
-  beginDraft(consumerKey, providerKey, cx, existingDirected) {
+  beginDraft(consumerKey, providerKey, cx, existingDirected, existingEdgeAlias) {
     if (!consumerKey || !providerKey || consumerKey === providerKey) return;
     this.linkSource = null;
     this.drag = null;
@@ -340,15 +473,20 @@ export class TopologyOverlay {
     this.error = "";
     this.notice = "";
 
-    // If user dragged an already-connected forward edge (e.g. This Mac -> cloud-dev),
-    // smoothly auto-flip to the reverse direction (`cloud-dev -> This Mac`) if reverse isn't connected!
+    // If user dragged an already-connected native edge (e.g. This Mac -> cloud-dev or company -> pve),
+    // smoothly auto-flip to the reverse direction if reverse isn't connected yet!
     let c = consumerKey;
     let p = providerKey;
     if (existingDirected?.has(`${c}->${p}`)) {
-      if (!existingDirected.has(`${p}->${c}`)) {
+      if (!existingDirected.has(`${p}->${c}`) && p !== "local") {
         [c, p] = [p, c];
       } else {
-        this.notice = `${this.machineDisplayName(c)} 与 ${this.machineDisplayName(p)} 之间已存在固有 HC 链路`;
+        const aliasFwd = existingEdgeAlias?.get(`${c}->${p}`);
+        const aliasRev = existingEdgeAlias?.get(`${p}->${c}`);
+        const aliasNote = c !== "local" && aliasFwd
+          ? `（${c} 上 hc 别名: ${aliasFwd}）`
+          : (p !== "local" && aliasRev ? `（${p} 上 hc 别名: ${aliasRev}）` : "");
+        this.notice = `${this.machineDisplayName(c)} 与 ${this.machineDisplayName(p)} 已双向原生直达${aliasNote}`;
         cx.notify();
         return;
       }
@@ -416,7 +554,7 @@ export class TopologyOverlay {
     cx.notify();
   }
 
-  handleCanvasMouseUp(cx, nodes, existingDirected) {
+  handleCanvasMouseUp(cx, nodes, existingDirected, existingEdgeAlias) {
     if (!this.drag) return;
     const d = this.drag;
     this.drag = null;
@@ -424,7 +562,7 @@ export class TopologyOverlay {
 
     if (d.moved) {
       if (hit && hit.connected && hit.key !== d.from) {
-        this.beginDraft(d.from, hit.key, cx, existingDirected);
+        this.beginDraft(d.from, hit.key, cx, existingDirected, existingEdgeAlias);
       } else {
         cx.notify();
       }
@@ -442,7 +580,7 @@ export class TopologyOverlay {
       this.linkSource = null;
       cx.notify();
     } else {
-      this.beginDraft(this.linkSource, d.from, cx, existingDirected);
+      this.beginDraft(this.linkSource, d.from, cx, existingDirected, existingEdgeAlias);
     }
   }
 
@@ -780,15 +918,41 @@ export class TopologyOverlay {
 
     const sheetH = (this.draft || selectedLink) ? (this.error ? 114 : SHEET_HEIGHT) : 0;
     const canvasH = TOPOLOGY_HEIGHT - HEADER_HEIGHT - sheetH;
-    const { nodes, byKey, structuralEdges, existingDirected } = this.buildGraph(canvasH);
+    const { nodes, byKey, structuralEdges, realCrossEdges, existingDirected, existingEdgeAlias } = this.buildGraph(canvasH);
     const onlineCount = nodes.filter((n) => n.connected).length;
     const activeLinkFrom = this.drag?.moved ? this.drag.from : this.linkSource;
+    const focalKey = activeLinkFrom || this.hoverNode;
 
     const pathLayers = [];
+    const focalAliasPills = [];
 
-    // 1a. Permanent structural SSH/HC edges
+    // 1a. Permanent structural SSH/HC edges (illuminate outgoing edges of hovered/active node)
     const structColor = fgHex + (dark ? "28" : "30");
-    const structOfflineColor = fgHex + (dark ? "10" : "14");
+    const structMutedColor = fgHex + (dark ? "10" : "13");
+    const structOfflineColor = fgHex + (dark ? "0e" : "12");
+    const pushFocalAliasPill = (id, mid, aliasText) => {
+      if (!aliasText) return;
+      const pw = Math.min(92, Math.max(42, aliasText.length * 6.5 + 14));
+      const ph = 18;
+      const px = Math.max(8, Math.min(TOPOLOGY_WIDTH - pw - 8, mid.x - pw / 2));
+      const py = Math.max(6, Math.min(canvasH - ph - 6, mid.y - ph / 2));
+      focalAliasPills.push(h_flex()
+        .id(id)
+        .absolute()
+        .left(px)
+        .top(py)
+        .h(ph)
+        .px(6)
+        .rounded_full()
+        .items_center()
+        .justify_center()
+        .bg(t.popover)
+        .border_1()
+        .border_color(accentHex + "55")
+        .shadow_xs()
+        .child(div().max_w(80).truncate().font_family(monoFont).text_size(9.5).font_medium().text_color(t.accent).child(aliasText)));
+    };
+
     for (const e of structuralEdges) {
       const x1 = e.from.x + e.from.w;
       const y1 = e.from.cy;
@@ -796,15 +960,38 @@ export class TopologyOverlay {
       const y2 = e.to.cy;
       const c1x = x1 + (x2 - x1) * 0.45;
       const c2x = x1 + (x2 - x1) * 0.55;
-      const col = e.connected ? structColor : structOfflineColor;
-      const strokePath = PathBuilder.stroke(1.35)
+      const isFocalOut = Boolean(focalKey && e.from.key === focalKey && e.connected);
+      const col = !e.connected ? structOfflineColor : (isFocalOut ? t.accent : (focalKey ? structMutedColor : structColor));
+      const strokePath = PathBuilder.stroke(isFocalOut ? 1.85 : 1.35)
         .move_to(x1, y1)
         .cubic_bezier_to(x2 - 5, y2, c1x, y1, c2x, y2)
         .build();
-      const arrowPath = buildArrowheadPath(x2 - 1, y2, c2x, y2, 6, 3.1);
+      const arrowPath = buildArrowheadPath(x2 - 1, y2, c2x, y2, isFocalOut ? 7 : 6, isFocalOut ? 3.6 : 3.1);
       pathLayers.push(globalThis.window.paint_path(strokePath, col).absolute().top(0).left(0).size_full());
       pathLayers.push(globalThis.window.paint_path(arrowPath, col).absolute().top(0).left(0).size_full());
+      if (isFocalOut && e.from.key !== "local" && e.alias && e.alias !== e.to.key) {
+        const mid = cubicMidpoint(x1, y1, c1x, y1, c2x, y2, x2 - 5, y2);
+        pushFocalAliasPill(`topo-edge-s-${e.from.key}-${e.to.key}`, mid, e.alias);
+      }
     }
+
+    // 1a-2. Real native cross/reverse permanent edges (e.g. company -> This Mac `home`, company -> pve)
+    realCrossEdges.forEach((e, idx) => {
+      const hasRev = existingDirected.has(`${e.to.key}->${e.from.key}`);
+      const arc = computePermanentCrossArc(e.from, e.to, hasRev, idx);
+      const isFocalOut = Boolean(focalKey && e.from.key === focalKey && e.connected);
+      const col = !e.connected ? structOfflineColor : (isFocalOut ? t.accent : (focalKey ? structMutedColor : structColor));
+      const strokePath = PathBuilder.stroke(isFocalOut ? 1.85 : 1.25)
+        .move_to(arc.sx, arc.sy)
+        .cubic_bezier_to(arc.ex, arc.ey, arc.c1x, arc.c1y, arc.c2x, arc.c2y)
+        .build();
+      const arrowPath = buildArrowheadPath(arc.ex, arc.ey, arc.c2x, arc.c2y, isFocalOut ? 7 : 6, isFocalOut ? 3.6 : 3.1);
+      pathLayers.push(globalThis.window.paint_path(strokePath, col).absolute().top(0).left(0).size_full());
+      pathLayers.push(globalThis.window.paint_path(arrowPath, col).absolute().top(0).left(0).size_full());
+      if (isFocalOut && e.alias) {
+        pushFocalAliasPill(`topo-edge-c-${e.from.key}-${e.to.key}`, arc.mid, e.alias);
+      }
+    });
 
     // 1b. Active reverse/cross-node HC peer arcs + midpoint pills
     const linkPills = [];
@@ -904,9 +1091,18 @@ export class TopologyOverlay {
       }
     }
 
+    const hoverOutCount = this.hoverNode && !activeLinkFrom
+      ? (
+        structuralEdges.filter((e) => e.from.key === this.hoverNode && e.connected).length
+        + realCrossEdges.filter((e) => e.from.key === this.hoverNode && e.connected).length
+        + liveLinks.filter((l) => l.consumer?.machine === this.hoverNode).length
+      )
+      : 0;
     const hintText = activeLinkFrom
       ? `正在从 ${this.machineDisplayName(activeLinkFrom)} 连线 · 点选目标节点（Esc 取消）`
-      : "拖曳或依次点选两台节点，建立双向 / 跨节点 HC 发现";
+      : this.hoverNode
+        ? `${this.machineDisplayName(this.hoverNode)} 当前直达 ${hoverOutCount} 台设备 · 拖曳拉线新增反向发现`
+        : "拖曳或依次点选两台节点，建立双向 / 跨节点 HC 发现";
 
     return v_flex()
       .id("anytime-topology")
@@ -978,7 +1174,7 @@ export class TopologyOverlay {
         .overflow_hidden()
         .bg(canvasBg)
         .on_window_mouse_move((e, cx) => this.handleCanvasMouseMove(e, cx, nodes))
-        .on_window_mouse_up("left", (_e, cx) => this.handleCanvasMouseUp(cx, nodes, existingDirected))
+        .on_window_mouse_up("left", (_e, cx) => this.handleCanvasMouseUp(cx, nodes, existingDirected, existingEdgeAlias))
         .on_mouse_down("left", (_e, cx) => {
           if (this.linkSource || this.selectedLinkId) {
             this.linkSource = null;
@@ -1016,6 +1212,7 @@ export class TopologyOverlay {
             .child("×"))))
         .children(pathLayers)
         .children(nodes.map((n) => this.renderNodeCard(t, n, dark, fgHex, monoFont, activeLinkFrom)))
+        .children(focalAliasPills)
         .children(linkPills))
       .when(Boolean(this.draft), (el) => el.child(this.renderDraftSheet(t, dark, fgHex, accentHex, existingDirected)))
       .when(!this.draft && Boolean(selectedLink), (el) => el.child(this.renderInspectorSheet(t, selectedLink, fgHex, accentHex, monoFont)));

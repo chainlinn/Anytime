@@ -2,7 +2,8 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
 import { coreMachines, DEFAULT_COLOR, PALETTE, inkFor, markFill, place } from "./spaces.js";
-import { directScopeRoots, relayDiscoveryState, relayScope, resolveRelayRoute, setRelayScope } from "./relay.js";
+import { allScopeTargets, readLocalCoreId, relayDiscoveryState, relayScope, resolveScopeNeighborMap, setRelayScope } from "./relay.js";
+import { activePeers } from "./peer.js";
 
 export function formatShortcut(keys, mac) {
   const labels = mac
@@ -64,14 +65,26 @@ export class SidebarMenu {
     this.focus.focus();
     if (options.menu !== "space") {
       this.scroll = ScrollHandle.new();
+      this.localCoreId = null;
       const scope = relayScope();
       if (scope) {
-        const initialRoots = directScopeRoots(machines().map((m) => ({ name: m.name, via: false })), spaces());
-        const idx = initialRoots.indexOf(scope);
+        const initialAll = allScopeTargets(machines().map((m) => ({ name: m.name, via: false })), spaces()).all;
+        const idx = initialAll.indexOf(scope);
         if (idx >= 0) this.at = idx + 1;
       }
       cx.spawn(async cx => {
-        try { this.coreMachines = await coreMachines(); cx.notify(); } catch {}
+        try {
+          const [cm, cid] = await Promise.all([coreMachines(), readLocalCoreId()]);
+          this.coreMachines = cm;
+          this.localCoreId = cid;
+          const sc = relayScope();
+          if (sc && Array.isArray(cm)) {
+            const ordered = allScopeTargets(cm, spaces()).all;
+            const idx = ordered.indexOf(sc);
+            if (idx >= 0) this.at = idx + 1;
+          }
+          cx.notify();
+        } catch {}
       });
       return;
     }
@@ -100,20 +113,15 @@ export class SidebarMenu {
     const slotList = machines().map((m) => ({ name: m.name, via: false }));
     const mergedList = coreList.length ? coreList : slotList;
     const allSpaces = spaces();
-    const roots = directScopeRoots(mergedList, allSpaces);
+    const { direct, bridged } = allScopeTargets(mergedList, allSpaces);
     const discovery = relayDiscoveryState();
+    const livePeerLinks = activePeers();
 
-    // Count bridged or discovered downstream devices per scope root (subtle hint, zero clutter)
-    const countDownstream = (rootName) => {
-      const ids = new Set();
-      for (const m of coreList) {
-        const r = resolveRelayRoute(m.name, m, coreList);
-        if (r && r.parentName === rootName) ids.add(m.id || m.name);
-      }
-      for (const it of discovery[rootName]?.items ?? []) {
-        if (it?.id) ids.add(it.id);
-      }
-      return ids.size;
+    // Count truthful 1st-hop direct neighbors per device perspective
+    const countNeighbors = (machineName) => {
+      const map = resolveScopeNeighborMap(machineName, mergedList, this.localCoreId, discovery, livePeerLinks);
+      const unregOnline = map.unregistered.filter((n) => n?.remoteState === "connected").length;
+      return map.knownPeers.size + unregOnline;
     };
 
     const items = [
@@ -121,17 +129,30 @@ export class SidebarMenu {
         label: "This computer",
         icon: "monitor",
         checked: currentScope === null,
-        hint: roots.length > 0 ? `${roots.length + 1}` : "",
+        hint: direct.length > 0 ? `+${direct.length}` : "",
         action: () => {
           setRelayScope(null);
           close();
         },
       },
-      ...roots.map((name) => {
-        const subCount = countDownstream(name);
+      ...direct.map((name) => {
+        const subCount = countNeighbors(name);
         return {
           label: name,
           icon: "server",
+          checked: currentScope === name,
+          hint: subCount > 0 ? `+${subCount}` : "",
+          action: () => {
+            setRelayScope(name);
+            close();
+          },
+        };
+      }),
+      ...bridged.map(({ name }) => {
+        const subCount = countNeighbors(name);
+        return {
+          label: name,
+          customIcon: "mods/anytime/icons/relay.svg",
           checked: currentScope === name,
           hint: subCount > 0 ? `+${subCount}` : "",
           action: () => {
@@ -207,7 +228,7 @@ export class SidebarMenu {
             item.action();
             cx.notify();
           })
-          .child(icon(item.icon, 14).text_color(t.muted))
+          .child((item.customIcon ? svg(item.customIcon).size(14).flex_none() : icon(item.icon, 14)).text_color(t.muted))
           .child(div().flex_1().truncate().child(item.label))
           .when(Boolean(item.hint), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(item.hint)))
           .when(item.checked, el => el.child(icon("check", 14)))

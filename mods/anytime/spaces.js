@@ -19,6 +19,7 @@ import {
 import {
   AUTO_CONNECT_FAIL_COOLDOWN_MS,
   DISCOVERY_TTL_MS,
+  allScopeTargets,
   directScopeRoots,
   disconnectRelayMachine,
   dismissedRelayIds,
@@ -32,6 +33,7 @@ import {
   relayRoutes,
   relayScope,
   resolveRelayRoute,
+  resolveScopeNeighborMap,
   safeReconnectRelayMachine,
   saveRelayRoutes,
   setParentDiscoveryState,
@@ -39,6 +41,7 @@ import {
   setRelayIdDismissed,
   setRelayScope,
 } from "./relay.js";
+import { activePeers } from "./peer.js";
 import { TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 
 const MOD = "anytime";
@@ -398,7 +401,7 @@ export function renderMachineMenu(t, info, overlayId) {
   const copyTarget = route
     ? (route.displayEndpoint || "")
     : (info.via ? "" : (info.target || ""));
-  const canOpenScope = Boolean(m && !route && !info.via);
+  const canOpenScope = Boolean(m);
 
   const item = (id, iconPath, label, action, danger = false) => h_flex()
     .id(id).h(29).px(8).gap(9).rounded(7).items_center().cursor_pointer()
@@ -457,7 +460,7 @@ export function renderMachineMenu(t, info, overlayId) {
     .when(canOpenScope, (el) => el.child(item(
       "mm-scope",
       I("relay"),
-      relayScope() === m ? "切回 This computer 视角" : `切换到 ${m} 下游视角`,
+      relayScope() === m ? "切回 This computer 视角" : `切换到 ${m} 视角`,
       () => {
         setRelayScope(relayScope() === m ? null : m);
         closeOverlay(overlayId);
@@ -1594,15 +1597,30 @@ export class SpaceList {
       this.foldState[mk] = false;
       this.save("machines.foldState", this.foldState);
     }
+    const curScope = relayScope();
+    const targetMachine = sp.machine ?? null;
+    const targetVisibleInCurScope = (() => {
+      if (curScope === null) {
+        if (!targetMachine) return true;
+        const mInfo = this.machines.find((k) => k.name === targetMachine) ?? this.reconnecting[targetMachine]?.machine;
+        return !resolveRelayRoute(targetMachine, mInfo, this.machines);
+      }
+      if (targetMachine === curScope) return true;
+      const scopeMap = resolveScopeNeighborMap(curScope, this.machines, this.localCoreId, relayDiscoveryState(), activePeers());
+      return scopeMap.knownPeers.has(targetMachine);
+    })();
+
     if (sp.machine) {
       const mInfo = this.machines.find((k) => k.name === sp.machine) ?? this.reconnecting[sp.machine]?.machine;
       const mRoute = resolveRelayRoute(sp.machine, mInfo, this.machines);
-      const targetScope = mRoute ? mRoute.parentName : null;
-      if (relayScope() !== targetScope) setRelayScope(targetScope);
+      if (!targetVisibleInCurScope) {
+        const targetScope = mRoute ? mRoute.parentName : null;
+        if (curScope !== targetScope) setRelayScope(targetScope);
+      }
       if (this.machineShelfReason(sp.machine, mInfo, false) !== null) {
         openOverlay({ mod: MOD, kind: "popup", width: 276, height: 320, props: { machineShelf: true } });
       }
-    } else if (relayScope() !== null) {
+    } else if (!targetVisibleInCurScope && curScope !== null) {
       setRelayScope(null);
     }
     this.collapsedActive.delete(sp.id);
@@ -1655,15 +1673,30 @@ export class SpaceList {
       this.foldState[mk] = false;
       this.save("machines.foldState", this.foldState);
     }
+    const curScope = relayScope();
+    const targetMachine = sp.machine ?? null;
+    const targetVisibleInCurScope = (() => {
+      if (curScope === null) {
+        if (!targetMachine) return true;
+        const mInfo = this.machines.find((k) => k.name === targetMachine) ?? this.reconnecting[targetMachine]?.machine;
+        return !resolveRelayRoute(targetMachine, mInfo, this.machines);
+      }
+      if (targetMachine === curScope) return true;
+      const scopeMap = resolveScopeNeighborMap(curScope, this.machines, this.localCoreId, relayDiscoveryState(), activePeers());
+      return scopeMap.knownPeers.has(targetMachine);
+    })();
+
     if (sp.machine) {
       const mInfo = this.machines.find((k) => k.name === sp.machine) ?? this.reconnecting[sp.machine]?.machine;
       const mRoute = resolveRelayRoute(sp.machine, mInfo, this.machines);
-      const targetScope = mRoute ? mRoute.parentName : null;
-      if (relayScope() !== targetScope) setRelayScope(targetScope);
+      if (!targetVisibleInCurScope) {
+        const targetScope = mRoute ? mRoute.parentName : null;
+        if (curScope !== targetScope) setRelayScope(targetScope);
+      }
       if (this.machineShelfReason(sp.machine, mInfo, false) !== null) {
         openOverlay({ mod: MOD, kind: "popup", width: 276, height: 320, props: { machineShelf: true } });
       }
-    } else if (relayScope() !== null) {
+    } else if (!targetVisibleInCurScope && curScope !== null) {
       setRelayScope(null);
     }
     this.collapsedActive.delete(sp.id);
@@ -2182,10 +2215,13 @@ export class SpaceList {
           this.refreshLatencies(cx);
           const scope = relayScope();
           if (scope) {
-            const roots = directScopeRoots(known, spaces());
-            if (!roots.includes(scope)) setRelayScope(null);
+            const targets = allScopeTargets(known, spaces()).all;
+            if (!targets.includes(scope)) setRelayScope(null);
           }
           if (relayAutoDiscover()) this.ensureAllDirectDiscovery(cx, false);
+          if (scope && this.machines.some((m) => m.name === scope && m.state === "connected")) {
+            this.ensureScopeDiscovery(scope, cx, false, true);
+          }
         }
       } catch {}
       cx.notify();
@@ -2204,11 +2240,13 @@ export class SpaceList {
     if (rescanTok !== this.lastRelayRescanToken) {
       this.lastRelayRescanToken = rescanTok;
       this.ensureAllDirectDiscovery(cx, true);
+      const cur = relayScope();
+      if (cur) this.ensureScopeDiscovery(cur, cx, true, true);
     }
     const scope = relayScope();
     if (scope !== this.lastSeenScope) {
       this.lastSeenScope = scope;
-      if (scope && relayAutoDiscover()) this.ensureScopeDiscovery(scope, cx, false);
+      if (scope) this.ensureScopeDiscovery(scope, cx, false, true);
     }
   }
 
@@ -2220,19 +2258,21 @@ export class SpaceList {
       m?.name && !m.temporary && !m.via && m.state === "connected" && !isBridgedMachine(m.name, m, this.machines)
     ));
     for (const parent of directParents) {
-      this.ensureScopeDiscovery(parent.name, cx, force);
+      this.ensureScopeDiscovery(parent.name, cx, force, false);
     }
   }
 
-  ensureScopeDiscovery(scope, cx, force = false) {
+  ensureScopeDiscovery(scope, cx, force = false, userSelected = false) {
     if (!scope || checking() || !this.persist) return;
-    if (!force && !relayAutoDiscover()) return;
+    if (!force && !userSelected && !relayAutoDiscover()) return;
     const parent = this.machines.find((m) => m.name === scope) ?? null;
-    if (!parent || parent.state !== "connected" || parent.via || isBridgedMachine(scope, parent, this.machines)) return;
+    if (!parent || parent.state !== "connected") return;
+    const isDirect = !parent.via && !isBridgedMachine(scope, parent, this.machines);
+    if (!isDirect && !userSelected && !force) return;
     if (this.discoveryInFlight.has(scope)) return;
     const prev = relayDiscoveryState()[scope] ?? null;
-    if (!force && prev?.status === "ok" && Date.now() - (prev.at ?? 0) < DISCOVERY_TTL_MS) {
-      if (relayAutoDiscover()) this.autoBridgeScope(parent, prev.items ?? [], cx, false);
+    if (!force && prev?.status === "ok" && Array.isArray(prev.neighbors) && Date.now() - (prev.at ?? 0) < DISCOVERY_TTL_MS) {
+      if (isDirect && relayAutoDiscover()) this.autoBridgeScope(parent, prev.items ?? [], cx, false);
       return;
     }
 
@@ -2242,6 +2282,7 @@ export class SpaceList {
         status: "loading",
         error: null,
         items: prev?.items ?? [],
+        neighbors: prev?.neighbors ?? [],
         at: prev?.at ?? 0,
       });
       cx.notify();
@@ -2251,10 +2292,10 @@ export class SpaceList {
       try {
         if (!this.localCoreId) this.localCoreId = await readLocalCoreId();
         const allLocal = (await readAllLocalMachines()) ?? this.machines;
-        const result = await probeParentDownstream(parent, this.localCoreId, allLocal);
+        const result = await probeParentDownstream(parent, this.localCoreId, allLocal, { allowViaReadOnly: !isDirect });
         setParentDiscoveryState(scope, { ...result, at: Date.now() });
         cx.notify();
-        if (result.status === "ok" && result.items.length > 0 && relayAutoDiscover()) {
+        if (isDirect && result.status === "ok" && result.items.length > 0 && relayAutoDiscover()) {
           this.autoBridgeScope(parent, result.items, cx, force);
         }
       } catch (e) {
@@ -2262,6 +2303,7 @@ export class SpaceList {
           status: "error",
           error: String(e?.message ?? e ?? "探测失败"),
           items: prev?.items ?? [],
+          neighbors: prev?.neighbors ?? [],
           at: Date.now(),
         });
         cx.notify();
@@ -4622,8 +4664,13 @@ export class SpaceList {
 
     const profs = profiles();
     const rawScope = relayScope();
-    const scopeRoots = directScopeRoots(this.machines, sp);
-    const activeScope = rawScope && (!this.machinesLoaded || scopeRoots.includes(rawScope)) ? rawScope : null;
+    const scopeTargets = allScopeTargets(this.machines, sp).all;
+    const activeScope = rawScope && (!this.machinesLoaded || scopeTargets.includes(rawScope)) ? rawScope : null;
+    const discAll = relayDiscoveryState();
+    const livePeerLinks = activePeers();
+    const scopeMap = activeScope
+      ? resolveScopeNeighborMap(activeScope, this.machines, this.localCoreId, discAll, livePeerLinks)
+      : null;
 
     const allMachines = [null, ...remoteRaw].sort((a, b) => {
       if (activeScope) {
@@ -4632,6 +4679,11 @@ export class SpaceList {
       }
       const pa = Boolean(profs[foldKey(a)]?.pinned), pb = Boolean(profs[foldKey(b)]?.pinned);
       if (pa !== pb) return pb - pa;
+      if (activeScope && scopeMap) {
+        const ma = scopeMap.knownPeers.get(a)?.isManagedChild ? 0 : 1;
+        const mb = scopeMap.knownPeers.get(b)?.isManagedChild ? 0 : 1;
+        if (ma !== mb) return ma - mb;
+      }
       const ha = rows.some((r) => (r.w.machine ?? null) === a), hb = rows.some((r) => (r.w.machine ?? null) === b);
       if (ha !== hb) return hb - ha;
       if (a === null) return -1;
@@ -4687,9 +4739,10 @@ export class SpaceList {
       || ((a.reason === "manual" ? 0 : 1) - (b.reason === "manual" ? 0 : 1))
       || a.m.localeCompare(b.m));
 
-    // Scope filter:
-    // - null ("This computer"): local machine + direct HC machines (excludes bridged children)
-    // - "<parent>" (e.g. "company"): that jump host + bridged machines belonging to it
+    // Scope filter (1st-person perspective):
+    // - null ("This computer"): local machine + direct 1st-hop HC machines
+    // - "<machine>" (e.g. "company" / "pve" / "cloud-dev"): that machine + ALL of its 1st-hop HC neighbors
+    //   (managed bridged children + already-direct peers like `This Mac`/`pve` + live reverse-mounted peers)
     const inActiveScope = (m) => {
       if (filtering) return true;
       if (activeScope === null) {
@@ -4697,6 +4750,7 @@ export class SpaceList {
         return !routeByName.has(m);
       }
       if (m === activeScope) return true;
+      if (scopeMap?.knownPeers.has(m)) return true;
       const route = m ? routeByName.get(m) : null;
       return Boolean(route && route.parentName === activeScope);
     };
@@ -4834,6 +4888,18 @@ export class SpaceList {
         out.push(div().w_full().my(4).h(1).flex_none().bg(t.border).opacity(hideDivider ? 0 : (dark ? 0.55 : 0.75)));
       }
 
+      const scopePeerMeta = (activeScope && m !== activeScope) ? (scopeMap?.knownPeers.get(m) ?? null) : null;
+      const showScopeAlias = Boolean(
+        scopePeerMeta
+        && !scopePeerMeta.isManagedChild
+        && (scopePeerMeta.isReversePeer || scopePeerMeta.temporary || (scopePeerMeta.remoteName && scopePeerMeta.remoteName !== (m ?? ""))),
+      );
+      const scopeAliasText = showScopeAlias
+        ? (scopePeerMeta.isReversePeer || scopePeerMeta.temporary
+          ? `hc: ${scopePeerMeta.remoteName} · 反向`
+          : `hc: ${scopePeerMeta.remoteName}`)
+        : "";
+
       const line2 = route && !stateText
         ? h_flex().min_w(0).items_center().gap(3)
           .child(viaTagEl(route.parentName, t, monoFont))
@@ -4849,6 +4915,11 @@ export class SpaceList {
               .text_color((rebuilt || login || lingerWarn || parentOffline) ? t.blocked : t.dim)
               .child(stateText))
           : h_flex().min_w(0).items_center().gap(2)
+            .when(showScopeAlias, (e) => e
+              .child(div().flex_none().font_family(monoFont).text_size(10.5)
+                .text_color((scopePeerMeta.isReversePeer || scopePeerMeta.temporary) ? t.done : t.muted)
+                .child(scopeAliasText))
+              .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·")))
             .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
               .text_color(m && (rebuilt || login || lingerWarn) ? t.blocked : t.dim)
               .child(subText))
@@ -4980,17 +5051,34 @@ export class SpaceList {
       prevBottomHighlighted = renderMachine(primaryMachines[idx], idx, prevBottomHighlighted);
     }
 
-    // In a remote scope (e.g. `company`), gracefully render transient connecting / retry / discovery status rows
+    // In a remote scope (e.g. `company` / `cloud-dev`), gracefully render pending auto-bridge rows
+    // or read-only 2nd/3rd-hop unregistered 1st-hop neighbors (visible without recursive auto-bridging)
     if (!collapsed && !filtering && activeScope) {
-      const disc = relayDiscoveryState()[activeScope] ?? null;
+      const disc = discAll[activeScope] ?? null;
       const registeredIds = new Set(this.machines.map((k) => k.id).filter(Boolean));
       const dismissed = dismissedRelayIds();
       const pendingItems = (disc?.items ?? []).filter((it) => it
         && !it.localName
         && !registeredIds.has(it.id)
         && it.eligibility !== "offline_remote");
+      const pendingIds = new Set(pendingItems.map((it) => it.id).filter(Boolean));
+      const readOnlyUnreg = (scopeMap?.unregistered ?? []).filter((n) => n
+        && n.remoteState === "connected"
+        && (!n.id || (!registeredIds.has(n.id) && !pendingIds.has(n.id))));
+      const displayPending = [
+        ...pendingItems,
+        ...readOnlyUnreg.map((n) => ({
+          remoteName: n.remoteName,
+          id: n.id || `ro:${n.remoteName}`,
+          host: n.host,
+          target: n.target,
+          via: n.via,
+          remoteState: n.remoteState,
+          eligibility: "remote_only",
+        })),
+      ];
 
-      for (const item of pendingItems) {
+      for (const item of displayPending) {
         const isConnecting = this.connectingRelayIds.has(item.id);
         const failInfo = this.bridgeFailCooldown.get(`${activeScope}:${item.id}`) ?? null;
         const isDismissed = Boolean(dismissed[item.id]);
@@ -5002,14 +5090,16 @@ export class SpaceList {
             ? "连接失败 · 点此重试"
             : isDismissed
               ? "已断开 · 点此重连"
-              : item.eligibility === "offline_remote"
-                ? "远端离线"
-                : item.eligibility === "unsupported"
-                  ? "自定义通道"
-                  : item.eligibility === "invalid_target"
-                    ? "地址不受支持"
-                    : "准备连接…";
-        const pip = isConnecting ? t.working : failInfo ? t.blocked : t.dim;
+              : item.eligibility === "remote_only"
+                ? `仅在 ${activeScope} 可达`
+                : item.eligibility === "offline_remote"
+                  ? "远端离线"
+                  : item.eligibility === "unsupported"
+                    ? "自定义通道"
+                    : item.eligibility === "invalid_target"
+                      ? "地址不受支持"
+                      : "准备连接…";
+        const pip = isConnecting ? t.working : failInfo ? t.blocked : (item.eligibility === "remote_only" ? t.ansi2 : t.dim);
         const rowId = `relay-cand-${activeScope}-${item.id}`;
         const isHovered = this.hoveredMachine === rowId;
 
@@ -5058,16 +5148,16 @@ export class SpaceList {
         prevBottomHighlighted = isHovered;
       }
 
-      if (disc?.status === "loading" && pendingItems.length === 0 && primaryMachines.length <= 1) {
+      if (disc?.status === "loading" && displayPending.length === 0 && primaryMachines.length <= 1) {
         out.push(h_flex().id(`relay-loading-${activeScope}`).h(28).px(10).gap(6).flex_none().items_center()
           .font_family(monoFont).text_size(10.5).text_color(t.dim)
-          .child(`正在发现 ${activeScope} 的下游设备…`));
+          .child(`正在读取 ${activeScope} 的直连设备…`));
       } else if (disc?.status === "error" && disc.error) {
         out.push(h_flex().id(`relay-err-${activeScope}`).h(28).px(10).gap(6).flex_none().items_center().rounded(6)
           .cursor_pointer().hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => {
             cx.stop_propagation();
-            this.ensureScopeDiscovery(activeScope, cx, true);
+            this.ensureScopeDiscovery(activeScope, cx, true, true);
           })
           .child(div().flex_1().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim)
             .child(`${disc.error} · 点击重试`)));

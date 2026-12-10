@@ -247,6 +247,136 @@ export function directScopeRoots(allMachines = [], allSpaces = []) {
   return [...names].sort();
 }
 
+// All selectable device perspectives in the bottom-left Scope Switcher (direct hosts + bridged hosts).
+export function allScopeTargets(allMachines = [], allSpaces = []) {
+  const direct = directScopeRoots(allMachines, allSpaces);
+  const directSet = new Set(direct);
+  const directRank = new Map(direct.map((n, i) => [n, i]));
+  const bridgedMap = new Map();
+
+  for (const m of allMachines ?? []) {
+    if (!m?.name || m.temporary || directSet.has(m.name)) continue;
+    const route = resolveRelayRoute(m.name, m, allMachines);
+    bridgedMap.set(m.name, { name: m.name, parentName: route?.parentName ?? null });
+  }
+  for (const s of allSpaces ?? []) {
+    if (!s?.machine || directSet.has(s.machine) || bridgedMap.has(s.machine)) continue;
+    const m = (allMachines ?? []).find((x) => x?.name === s.machine) ?? null;
+    if (m?.temporary) continue;
+    const route = resolveRelayRoute(s.machine, m, allMachines);
+    bridgedMap.set(s.machine, { name: s.machine, parentName: route?.parentName ?? null });
+  }
+
+  const bridged = [...bridgedMap.values()].sort((a, b) => {
+    const pa = directRank.get(a.parentName) ?? 99;
+    const pb = directRank.get(b.parentName) ?? 99;
+    if (pa !== pb) return pa - pb;
+    return a.name.localeCompare(b.name);
+  });
+  return {
+    direct,
+    bridged,
+    all: [...direct, ...bridged.map((b) => b.name)],
+  };
+}
+
+// Resolve all 1st-hop neighbors of `scope` into:
+// - `knownPeers`: Map<machineKey (null for This Mac | string), meta> for entities already on This Mac
+// - `unregistered`: 1st-hop neighbors on `scope` not registered on This Mac yet
+export function resolveScopeNeighborMap(scope, allLocalMachines = [], localCoreId = null, discState = null, livePeers = []) {
+  const knownPeers = new Map();
+  const unregistered = [];
+  if (!scope) return { knownPeers, unregistered };
+
+  const localById = new Map();
+  const localByName = new Map();
+  for (const lm of allLocalMachines ?? []) {
+    if (!lm?.name || lm.temporary) continue;
+    localByName.set(lm.name, lm);
+    if (lm.id) localById.set(lm.id, lm);
+  }
+
+  // 1. Managed bridged children directly parented by `scope`
+  for (const lm of allLocalMachines ?? []) {
+    if (!lm?.name || lm.temporary || lm.name === scope) continue;
+    const route = resolveRelayRoute(lm.name, lm, allLocalMachines);
+    if (route && route.parentName === scope) {
+      knownPeers.set(lm.name, {
+        remoteName: route.remoteName || lm.name,
+        temporary: false,
+        via: Boolean(lm.via),
+        remoteState: lm.state ?? "connected",
+        isManagedChild: true,
+        isReversePeer: false,
+      });
+    }
+  }
+
+  // 2. Read-only 1st-hop address book probed from `scope`'s own `hc machine ls --json`
+  const disc = (discState ?? relayDiscoveryState())?.[scope] ?? null;
+  const rawNeighbors = Array.isArray(disc?.neighbors) ? disc.neighbors : [];
+  const seenUnreg = new Set();
+  for (const n of rawNeighbors) {
+    if (!n || typeof n !== "object") continue;
+    let localKey;
+    if (n.isLocalSelf || (localCoreId && n.id && n.id === localCoreId)) {
+      localKey = null;
+    } else if (n.id && localById.has(n.id)) {
+      localKey = localById.get(n.id).name;
+    } else if (n.localKey === null) {
+      localKey = null;
+    } else if (typeof n.localKey === "string" && localByName.has(n.localKey)) {
+      localKey = n.localKey;
+    } else {
+      localKey = undefined;
+    }
+
+    if (localKey === scope) continue;
+    if (localKey !== undefined) {
+      const existing = knownPeers.get(localKey);
+      if (existing?.isManagedChild) {
+        if (n.remoteName) existing.remoteName = n.remoteName;
+        continue;
+      }
+      if (n.remoteState && n.remoteState !== "connected" && n.remoteState !== "connecting") continue;
+      knownPeers.set(localKey, {
+        remoteName: n.remoteName || (localKey ?? "mac"),
+        temporary: Boolean(n.temporary),
+        via: Boolean(n.via),
+        remoteState: n.remoteState ?? "connected",
+        isManagedChild: false,
+        isReversePeer: Boolean(n.temporary && n.via),
+      });
+    } else if (!n.temporary) {
+      const uk = n.id || `${scope}:${n.remoteName}`;
+      if (!seenUnreg.has(uk)) {
+        seenUnreg.add(uk);
+        unregistered.push(n);
+      }
+    }
+  }
+
+  // 3. Active reverse-mounted HC peer links orchestrated by local Anytime Hub (instant 0ms sync)
+  for (const link of livePeers ?? []) {
+    if (!link || link.consumer?.machine !== scope) continue;
+    if (link.state !== "active" && link.state !== "connecting") continue;
+    const prov = link.provider?.machine;
+    const localKey = !prov || prov === "local" ? null : (localByName.has(prov) ? prov : undefined);
+    if (localKey === undefined || localKey === scope) continue;
+    if (knownPeers.get(localKey)?.isManagedChild) continue;
+    knownPeers.set(localKey, {
+      remoteName: link.alias || (localKey ?? "mac"),
+      temporary: true,
+      via: true,
+      remoteState: link.state === "active" ? "connected" : "connecting",
+      isManagedChild: false,
+      isReversePeer: true,
+    });
+  }
+
+  return { knownPeers, unregistered };
+}
+
 export function normalizeAliasSegment(raw) {
   return String(raw ?? "")
     .toLowerCase()
@@ -307,16 +437,19 @@ export async function readAllLocalMachines() {
 
 // Single bounded read-only discovery probe over the existing HC link to `parentMachine`.
 // Uses non-login POSIX PATH lookup + `$HOME/.local/bin/hc` fallback (verified on macOS + Linux/PVE).
-export async function probeParentDownstream(parentMachine, localCoreId, allLocalMachines) {
+// Returns:
+// - `items`: auto-bridgeable / managed downstream entries (always empty when `parentMachine.via` to prevent recursive bridging)
+// - `neighbors`: full truthful 1st-hop address book of `parentMachine` (read-only visibility, including known peers & temp links)
+export async function probeParentDownstream(parentMachine, localCoreId, allLocalMachines, { allowViaReadOnly = false } = {}) {
   const parentName = parentMachine?.name;
   if (!parentName || parentMachine.state !== "connected") {
-    return { status: "error", error: "跳板机当前离线", items: [], parentId: parentMachine?.id ?? null };
+    return { status: "error", error: "跳板机当前离线", items: [], neighbors: [], parentId: parentMachine?.id ?? null };
   }
-  if (parentMachine.via) {
-    return { status: "error", error: "当前跳板为自定义通道，暂不支持自动发现", items: [], parentId: parentMachine.id ?? null };
+  if (parentMachine.via && !allowViaReadOnly) {
+    return { status: "error", error: "当前跳板为自定义通道，暂不支持自动发现", items: [], neighbors: [], parentId: parentMachine.id ?? null };
   }
   if (!isValidSession(parentMachine.session)) {
-    return { status: "error", error: "跳板机 session 名称无效", items: [], parentId: parentMachine.id ?? null };
+    return { status: "error", error: "跳板机 session 名称无效", items: [], neighbors: [], parentId: parentMachine.id ?? null };
   }
 
   const sessPrefix = parentMachine.session ? `HC_SESSION=${shellSingleQuote(parentMachine.session)} ` : "";
@@ -331,14 +464,14 @@ export async function probeParentDownstream(parentMachine, localCoreId, allLocal
   const res = await exec("/bin/sh", ["-c", probeScript], { on: parentName, timeout: 8000 });
   if (res.code !== 0) {
     if ((res.stderr || "").includes(NO_HC_MARK)) {
-      return { status: "error", error: "远端未检测到 hc", items: [], parentId: parentMachine.id ?? null };
+      return { status: "error", error: "远端未检测到 hc", items: [], neighbors: [], parentId: parentMachine.id ?? null };
     }
-    return { status: "error", error: parseHcErr(res), items: [], parentId: parentMachine.id ?? null };
+    return { status: "error", error: parseHcErr(res), items: [], neighbors: [], parentId: parentMachine.id ?? null };
   }
 
   const parts = (res.stdout || "").split(SPLIT_MARK);
   if (parts.length < 2) {
-    return { status: "error", error: "远端返回格式异常", items: [], parentId: parentMachine.id ?? null };
+    return { status: "error", error: "远端返回格式异常", items: [], neighbors: [], parentId: parentMachine.id ?? null };
   }
 
   let statusDoc = null;
@@ -347,31 +480,58 @@ export async function probeParentDownstream(parentMachine, localCoreId, allLocal
     statusDoc = JSON.parse(parts[0].trim());
     lsDoc = JSON.parse(parts[1].trim());
   } catch {
-    return { status: "error", error: "远端 JSON 解析失败", items: [], parentId: parentMachine.id ?? null };
+    return { status: "error", error: "远端 JSON 解析失败", items: [], neighbors: [], parentId: parentMachine.id ?? null };
   }
 
   const observedParentId = statusDoc?.core?.id ?? null;
   if (parentMachine.id && observedParentId && observedParentId !== parentMachine.id) {
-    return { status: "error", error: "远端核心身份与当前连接不一致", items: [], parentId: observedParentId };
+    return { status: "error", error: "远端核心身份与当前连接不一致", items: [], neighbors: [], parentId: observedParentId };
   }
 
   const localById = new Map();
   for (const lm of allLocalMachines ?? []) {
-    if (lm?.id) localById.set(lm.id, lm);
+    if (lm?.id && !lm.temporary) localById.set(lm.id, lm);
   }
 
   const rawMachines = Array.isArray(lsDoc?.machines) ? lsDoc.machines : [];
   const items = [];
+  const neighbors = [];
   const seenIds = new Set();
+  const seenNeighbors = new Set();
 
   for (const d of rawMachines) {
-    if (!d || d.temporary || !d.id || typeof d.id !== "string") continue;
-    if (localCoreId && d.id === localCoreId) continue; // Eliminate cycles pointing back to This Mac
-    if (observedParentId && d.id === observedParentId) continue;
-    if (seenIds.has(d.id)) continue;
-    seenIds.add(d.id);
+    if (!d || typeof d !== "object") continue;
+    const dId = typeof d.id === "string" && d.id ? d.id : null;
+    if (observedParentId && dId && dId === observedParentId) continue;
 
-    const existing = localById.get(d.id) ?? null;
+    // 1. Always capture truthful 1st-hop neighbor visibility (read-only, cycles allowed!)
+    const nKey = dId ? `id:${dId}` : `name:${d.name || d.host || ""}`;
+    if (!seenNeighbors.has(nKey)) {
+      seenNeighbors.add(nKey);
+      const isLocalSelf = Boolean(localCoreId && dId && dId === localCoreId);
+      const localMatch = (!isLocalSelf && dId) ? (localById.get(dId) ?? null) : null;
+      neighbors.push({
+        remoteName: d.name || d.host || "node",
+        id: dId,
+        host: d.host ?? null,
+        target: d.target ?? "",
+        session: d.session ?? null,
+        via: Boolean(d.via),
+        temporary: Boolean(d.temporary),
+        remoteState: d.state ?? "unknown",
+        isLocalSelf,
+        localKey: isLocalSelf ? null : (localMatch ? localMatch.name : undefined),
+      });
+    }
+
+    // 2. Strict auto-bridge candidate list (ONLY for direct jump hosts; skips temporary, self, via, already-direct)
+    if (parentMachine.via) continue;
+    if (d.temporary || !dId) continue;
+    if (localCoreId && dId === localCoreId) continue; // Eliminate cycles pointing back to This Mac
+    if (seenIds.has(dId)) continue;
+    seenIds.add(dId);
+
+    const existing = localById.get(dId) ?? null;
     if (existing) {
       const route = resolveRelayRoute(existing.name, existing, allLocalMachines);
       if (!route) {
@@ -386,7 +546,7 @@ export async function probeParentDownstream(parentMachine, localCoreId, allLocal
             parentName,
             parentId: observedParentId ?? parentMachine.id ?? route.parentId ?? null,
             parentTarget: parentMachine.target ?? route.parentTarget,
-            expectedCoreId: d.id,
+            expectedCoreId: dId,
             remoteName: d.name || route.remoteName,
             displayEndpoint: d.via ? (d.host || d.name || route.displayEndpoint) : (d.target || route.displayEndpoint),
             remoteHost: d.host ?? route.remoteHost ?? null,
@@ -396,7 +556,7 @@ export async function probeParentDownstream(parentMachine, localCoreId, allLocal
         }
         items.push({
           remoteName: d.name,
-          id: d.id,
+          id: dId,
           host: d.host ?? null,
           target: d.target ?? "",
           session: d.session ?? null,
@@ -418,7 +578,7 @@ export async function probeParentDownstream(parentMachine, localCoreId, allLocal
 
     items.push({
       remoteName: d.name,
-      id: d.id,
+      id: dId,
       host: d.host ?? null,
       target: d.target ?? "",
       session: d.session ?? null,
@@ -434,6 +594,7 @@ export async function probeParentDownstream(parentMachine, localCoreId, allLocal
     error: null,
     parentId: observedParentId ?? parentMachine.id ?? null,
     items,
+    neighbors,
   };
 }
 

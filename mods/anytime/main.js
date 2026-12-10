@@ -159,8 +159,8 @@ export default class SheetSide extends View {
       ? `全设备收纳 ${shelfCount} 台${shelfParts.length ? `（${shelfParts.join(" · ")}）` : ""}`
       : "全设备收纳（离线或隐藏的直连/借道设备统一收纳于此）";
     const scopeTip = scope
-      ? `当前视角：${scope} 及下游设备（点击切换视角）`
-      : "当前视角：本机及直连设备（点击切换视角）";
+      ? `当前视角：${scope} 及一级直连设备（点击切换视角）`
+      : "当前视角：本机及一级直连设备（点击切换视角）";
 
     const shelfBtn = h_flex()
       .id("sheet-machine-shelf")
