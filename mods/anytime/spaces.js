@@ -355,12 +355,12 @@ function viaTagEl(parentName, t, monoFont, size = 10.5) {
     .child(div().font_family(monoFont).text_size(size).text_color(t.muted).child(parentName));
 }
 
-function reverseViaTagEl(viaName, t, monoFont, size = 10.5) {
+function reverseViaTagEl(viaName, accentColor, t, monoFont, size = 10.5) {
   return h_flex()
     .flex_none()
     .items_center()
-    .gap(3)
-    .child(svg(I("reverse-hop")).size(size + 0.5).flex_none().text_color(t.dim))
+    .gap(3.5)
+    .child(svg(I("reverse-hop")).size(size + 0.5).flex_none().text_color(accentColor).opacity(0.9))
     .child(div().font_family(monoFont).text_size(size).text_color(t.muted).child(viaName));
 }
 
@@ -397,6 +397,7 @@ function resolveScopeCardMeta({
       remoteAlias,
       diffAlias,
       viaHost: null,
+      viaAnchor: null,
       viaRelayNote: null,
       peerHubId: null,
       detailText: "",
@@ -431,14 +432,18 @@ function resolveScopeCardMeta({
     viaHost = activeJump;
   }
 
-  const rawDetail = machineKey === null ? subText : (endpoint || host || "");
-  const detailRedundant = Boolean(
-    machineKey !== null
-    && rawDetail
-    && rawDetail.toLowerCase() === label.toLowerCase(),
-  );
-  let detailText = detailRedundant ? "" : rawDetail;
-  if (!viaHost && !detailText) detailText = subText;
+  const viaAnchor = viaHost || remoteAlias || subText;
+  let detailText = "";
+  if (machineKey === null) {
+    detailText = viaHost ? (diffAlias ? remoteAlias : subText) : subText;
+  } else {
+    const rawDetail = endpoint || host || "";
+    const detailRedundant = Boolean(
+      rawDetail
+      && (rawDetail.toLowerCase() === label.toLowerCase() || rawDetail.toLowerCase() === viaAnchor.toLowerCase()),
+    );
+    detailText = detailRedundant ? (diffAlias && remoteAlias.toLowerCase() !== viaAnchor.toLowerCase() ? remoteAlias : "") : rawDetail;
+  }
 
   const hops = [];
   if (activeJump && activeJump !== viaHost) hops.push(activeJump);
@@ -451,6 +456,7 @@ function resolveScopeCardMeta({
     remoteAlias,
     diffAlias,
     viaHost,
+    viaAnchor,
     viaRelayNote,
     peerHubId,
     detailText,
@@ -4367,10 +4373,11 @@ export class SpaceList {
       return h_flex()
         .id(`machine-lat-${machine.name}`)
         .flex_none()
-        .gap(4)
+        .gap(3.5)
         .items_center()
         .rounded(4)
-        .px(2)
+        .pl(1)
+        .pr(2)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .tooltip(tip)
@@ -4509,56 +4516,21 @@ export class SpaceList {
         out.push(div().w_full().my(4).h(1).flex_none().bg(t.border).opacity(hideDivider ? 0 : (dark ? 0.55 : 0.75)));
       }
 
-      const reverseBadgeTone = scopeCard.isLocalOwned ? t.done : t.ansi6;
-      const reverseBadgeHex = typeof reverseBadgeTone === "string" && reverseBadgeTone.length >= 7
-        ? reverseBadgeTone.slice(0, 7)
-        : "#7ac29c";
-      const reverseBadgeEl = scopeCard.isReverse
-        ? h_flex()
-          .h(16)
-          .px(4.5)
-          .gap(3)
-          .rounded(4.5)
-          .flex_none()
-          .max_w(118)
-          .items_center()
-          .bg(reverseBadgeHex + (dark ? "18" : "1c"))
-          .border_1()
-          .border_color(reverseBadgeHex + (dark ? "38" : "44"))
-          .child(svg(I("reverse-hop")).size(9.5).flex_none().text_color(reverseBadgeTone))
-          .child(div().flex_none().text_size(9.5).font_medium().text_color(reverseBadgeTone).child("反向"))
-          .when(scopeCard.diffAlias, (e) => e
-            .child(div().flex_none().text_size(9).text_color(reverseBadgeTone).opacity(0.55).child("·"))
-            .child(div().min_w(0).truncate().font_family(monoFont).text_size(9.5).text_color(reverseBadgeTone).opacity(0.92).child(scopeCard.remoteAlias)))
-        : (scopeCard.diffAlias
-          ? h_flex()
-            .h(16)
-            .px(5)
-            .rounded(4.5)
-            .flex_none()
-            .max_w(96)
-            .items_center()
-            .bg(fgBase + (dark ? "0D" : "0A"))
-            .border_1()
-            .border_color(fgBase + (dark ? "18" : "14"))
-            .child(div().min_w(0).truncate().font_family(monoFont).text_size(9.5).text_color(t.muted).child(scopeCard.remoteAlias))
-          : null);
-
+      const cardKind = scopeCard.isReverse ? "reverse-relay" : vis.kind;
+      const reverseAccent = scopeCard.isLocalOwned ? t.done : t.ansi6;
       const forwardEndpoint = endpoint && endpoint.toLowerCase() !== label.toLowerCase() ? endpoint : "";
 
       const line2 = scopeCard.isReverse && !stateText
         ? h_flex().min_w(0).items_center().gap(3)
-          .when(Boolean(scopeCard.viaHost), (e) => e.child(reverseViaTagEl(scopeCard.viaHost, t, monoFont)))
-          .when(Boolean(scopeCard.viaHost && scopeCard.detailText), (e) => e
-            .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·")))
+          .child(reverseViaTagEl(scopeCard.viaAnchor, reverseAccent, t, monoFont))
           .when(Boolean(scopeCard.detailText), (e) => e
+            .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
             .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5).text_color(t.dim).child(scopeCard.detailText)))
           .when(Boolean(m && connected && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight, route)))
         : scopeCard.isReverse && stateText
           ? h_flex().min_w(0).items_center().gap(3)
-            .when(Boolean(scopeCard.viaHost), (e) => e
-              .child(reverseViaTagEl(scopeCard.viaHost, t, monoFont))
-              .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·")))
+            .child(reverseViaTagEl(scopeCard.viaAnchor, reverseAccent, t, monoFont))
+            .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·"))
             .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
               .text_color((rebuilt || login || lingerWarn || parentOffline) ? t.blocked : t.dim)
               .child(stateText))
@@ -4576,7 +4548,10 @@ export class SpaceList {
                 .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
                   .text_color((rebuilt || login || lingerWarn || parentOffline) ? t.blocked : t.dim)
                   .child(stateText))
-              : h_flex().min_w(0).items_center().gap(2)
+              : h_flex().min_w(0).items_center().gap(3)
+                .when(scopeCard.diffAlias && !stateText, (e) => e
+                  .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.muted).child(scopeCard.remoteAlias))
+                  .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.dim).opacity(0.6).child("·")))
                 .child(div().min_w(0).truncate().font_family(monoFont).text_size(10.5)
                   .text_color(m && (rebuilt || login || lingerWarn) ? t.blocked : t.dim)
                   .child(subText))
@@ -4615,19 +4590,18 @@ export class SpaceList {
           cx.stop_propagation();
           this.openMachineMenu(m, machine, vis, route);
         })
-        .when(collapsed, (el) => el.child(this.deviceBadge(vis.kind, hex, pipColor, pipRing, hasActive, t, 24)))
+        .when(collapsed, (el) => el.child(this.deviceBadge(cardKind, hex, pipColor, pipRing, hasActive, t, 24)))
         .when(!collapsed, (el) => el
           // Restraint: bare monochrome 15.5px sculptural icon (bright on active host, muted on others)
           .child(h_flex().w(18).flex_none().items_center().justify_center()
-            .child(svg(I(vis.kind)).size(15.5).text_color(hasActive ? t.foreground : (isHovered ? t.foreground : t.muted))))
+            .child(svg(I(cardKind)).size(15.5).text_color(hasActive ? t.foreground : (isHovered ? t.foreground : t.muted))))
           .child(v_flex().flex_1().min_w(0).gap(2)
-            // Line 1: Clear L0 typographic anchor — authoritative 13px semibold + tiny live dot + restrained reverse/alias micro-badge
+            // Line 1: Clear L0 typographic anchor — always pure 13px semibold + tiny live dot (zero boxes/badges)
             .child(h_flex().min_w(0).gap(5.5).items_center()
               .child(div().min_w(0).truncate().text_size(13).font_semibold()
                 .text_color(hasActive || !folded ? t.foreground : (dark ? fgBase + "D4" : t.foreground))
                 .child(label))
               .child(div().size(5.5).rounded_full().flex_none().bg(pipColor))
-              .when(Boolean(reverseBadgeEl), (e) => e.child(reverseBadgeEl))
               .when(lingerWarn, (e) => e.child(div().id(`machine-logout-${m}`).flex_none().text_size(11).text_color(t.blocked)
                 .tooltip("Agents stop when you disconnect. Click for the fix.")
                 .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
