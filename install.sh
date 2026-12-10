@@ -10,9 +10,10 @@ Usage: ./install.sh [--collect]
 
   (default)    Backup existing anytime assets in ~/.config/herdr-app, install
                layouts/anytime.json, mods/anytime/, and themes/*.json,
+               safely merge keys.json (layout:anytime, non-destructive),
                then run `herdr-app check` if available.
   --collect    Pull live edits from ~/.config/herdr-app back into this repository
-               (excluding generated gpui-kit.d.ts and runtime files).
+               (including layout:anytime keybindings, excluding generated files).
 EOF
 }
 
@@ -51,6 +52,25 @@ collect_from_herdr() {
       chmod 644 "$repo_theme"
     fi
   done
+
+  if [[ -f "$HERDR_HOME/keys.json" ]] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$HERDR_HOME/keys.json" "$REPO_DIR/keys.json" <<'PY'
+import json, sys
+src_path, dst_path = sys.argv[1], sys.argv[2]
+try:
+    with open(src_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception as e:
+    print(f"Warning: could not parse {src_path}: {e}", file=sys.stderr)
+    sys.exit(0)
+section = data.get("layout:anytime")
+if isinstance(section, dict) and section:
+    with open(dst_path, "w", encoding="utf-8") as f:
+        json.dump({"layout:anytime": section}, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+PY
+    [[ -f "$REPO_DIR/keys.json" ]] && chmod 644 "$REPO_DIR/keys.json"
+  fi
 
   echo "Done. Review changes with: git status && git diff"
 }
@@ -104,6 +124,57 @@ install_to_herdr() {
     cp "$repo_theme" "$HERDR_HOME/themes/$tname"
     chmod 644 "$HERDR_HOME/themes/$tname"
   done
+
+  if [[ -f "$REPO_DIR/keys.json" ]]; then
+    if [[ ! -f "$HERDR_HOME/keys.json" ]]; then
+      echo "Note: $HERDR_HOME/keys.json not found yet; launch Herdr once and re-run ./install.sh to merge keys.json (layout:anytime)."
+    elif command -v python3 >/dev/null 2>&1; then
+      local merge_out
+      merge_out="$(python3 - "$REPO_DIR/keys.json" "$HERDR_HOME/keys.json" "$backup_dir/keys.json" <<'PY'
+import json, os, shutil, sys
+repo_path, user_path, backup_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(repo_path, "r", encoding="utf-8") as f:
+    incoming = json.load(f)
+with open(user_path, "r", encoding="utf-8") as f:
+    current = json.load(f)
+if not isinstance(incoming, dict) or not isinstance(current, dict):
+    sys.exit(0)
+added = []
+skipped = []
+for sec, bindings in incoming.items():
+    if not isinstance(bindings, dict):
+        continue
+    cur_sec = current.get(sec)
+    if cur_sec is None:
+        current[sec] = {}
+        cur_sec = current[sec]
+    elif not isinstance(cur_sec, dict):
+        skipped.append(f"{sec} (non-object section in user keys.json)")
+        continue
+    for key, val in bindings.items():
+        if key not in cur_sec:
+            cur_sec[key] = val
+            added.append(f"{sec}: {key} -> {val}")
+        elif cur_sec[key] != val:
+            skipped.append(f"{sec}: {key} (kept existing {cur_sec[key]!r}, repo suggests {val!r})")
+if added:
+    os.makedirs(os.path.dirname(backup_path), exist_ok=True)
+    shutil.copy2(user_path, backup_path)
+    tmp_path = user_path + ".anytime.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(current, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp_path, user_path)
+    print("Merged keybindings into " + user_path + ": " + ", ".join(added))
+for msg in skipped:
+    print("Skipped conflicting keybinding: " + msg)
+PY
+)"
+      [[ -n "$merge_out" ]] && echo "$merge_out"
+    else
+      echo "Note: 'python3' not found; merge keys.json into $HERDR_HOME/keys.json manually if desired."
+    fi
+  fi
 
   if command -v herdr-app >/dev/null 2>&1; then
     echo "Running herdr-app check on $HERDR_HOME/mods/anytime ..."

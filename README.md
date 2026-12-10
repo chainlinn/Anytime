@@ -22,7 +22,7 @@ The repository ships a complete Herdr 6-section [`RECIPE.md`](RECIPE.md) and [`p
 ./install.sh
 ```
 
-`install.sh` backs up any existing `anytime` assets to `~/.config/herdr-app/backups/`, installs `layouts/anytime.json`, `mods/anytime/`, and `themes/*.json`, and runs `herdr-app check`. Then switch to **`Anytime`** in Herdr (`⇧⌘L` / Command Palette / Settings → Layout).
+`install.sh` backs up any existing `anytime` assets to `~/.config/herdr-app/backups/`, installs `layouts/anytime.json`, `mods/anytime/`, and `themes/*.json`, safely merges `keys.json` (`layout:anytime`, never overwriting existing custom keys), and runs `herdr-app check`. Then switch to **`Anytime`** in Herdr (`⇧⌘L` / Command Palette / Settings → Layout).
 
 To sync live edits made in `~/.config/herdr-app/` back into this repo:
 
@@ -77,6 +77,7 @@ Anytime/
 ├── themes/
 │   ├── obsidian.json           # Default dark theme (restrained matte obsidian)
 │   └── coastal-linen.json      # Default light theme (warm linen paper)
+├── keys.json                   # Layout-scoped keybindings ("layout:anytime": { "ctrl--": "anytime.back" })
 ├── settings.example.json       # Optional terminal & layout option reference
 └── install.sh                  # Install to / collect from ~/.config/herdr-app
 ```
