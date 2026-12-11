@@ -1239,6 +1239,9 @@ export class TopologyOverlay {
     const tone = remSec !== null && remSec <= 120 ? t.working : t.done;
     const isCopied = this.copiedLinkId === link.linkId;
     const viaJump = link.consumer?.jumpName || link.provider?.jumpName;
+    const pathTitle = viaJump
+      ? `${consumerLabel} ┄┄▶ ${viaJump} ┄┄▶ ${providerLabel}`
+      : `${consumerLabel} ──▶ ${providerLabel}`;
     const trustTag = viaJump ? `经 ${viaJump} 中转 · 下线自动移除` : "直连中转 · 下线自动移除";
     const usageCmd = `hc machine ls && hc exec --on ${link.alias} -- hostname`;
 
