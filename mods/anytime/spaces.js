@@ -415,6 +415,7 @@ function resolveScopeCardMeta({
   }
 
   const peerHubId = scopePeerMeta?.peerSig?.peerHub ?? null;
+  const peerViaId = scopePeerMeta?.peerSig?.peerVia ?? null;
   const isLocalOwned = Boolean(
     localPeerLink
     || (localCoreId && peerHubId && peerHubId === localCoreId),
@@ -422,8 +423,11 @@ function resolveScopeCardMeta({
   const activeJump = localPeerLink?.consumer?.jumpName || routeByName.get(activeScope)?.parentName || null;
   const providerJump = localPeerLink?.provider?.jumpName || (machineKey ? (routeByName.get(machineKey)?.parentName || null) : null);
 
+  const resolvedViaLabel = (peerViaId && peerViaId !== "local") ? (coreIdToLabel.get(peerViaId) ?? null) : null;
   let viaHost = null;
-  if (machineKey === null) {
+  if (resolvedViaLabel && resolvedViaLabel.toLowerCase() !== label.toLowerCase()) {
+    viaHost = resolvedViaLabel;
+  } else if (machineKey === null) {
     if (isLocalOwned) {
       viaHost = activeJump && activeJump.toLowerCase() !== label.toLowerCase() ? activeJump : null;
     } else if (peerHubId && peerHubId !== "local") {

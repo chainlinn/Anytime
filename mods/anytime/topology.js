@@ -20,6 +20,7 @@ import {
   readAllLocalMachines,
   readLocalCoreId,
   relayDiscoveryState,
+  resolveInboundReverseAnchor,
   resolveRelayRoute,
   sanitizeInboundMachine,
   setParentDiscoveryState,
@@ -383,12 +384,27 @@ export class TopologyOverlay {
       };
     });
 
+    const byCoreId = new Map();
+    if (this.localCoreId) byCoreId.set(this.localCoreId, "local");
+    for (const m of allM) {
+      if (m.id && !m.isInboundReversePeer) byCoreId.set(m.id, m.name);
+    }
+
     const direct = [];
     const bridged = [];
     for (const m of allM) {
-      const route = m.isInboundReversePeer ? null : resolveRelayRoute(m.name, m, allM);
-      if (route && route.parentName) bridged.push({ machine: m, route });
-      else direct.push({ machine: m, route: null });
+      if (m.isInboundReversePeer) {
+        const anchorKey = resolveInboundReverseAnchor(m.peerSig, this.localCoreId, m.id, byCoreId);
+        if (anchorKey) {
+          bridged.push({ machine: m, route: { parentName: anchorKey, displayEndpoint: "" }, isInboundReverse: true });
+        } else {
+          direct.push({ machine: m, route: null, isInboundReverse: true });
+        }
+        continue;
+      }
+      const route = resolveRelayRoute(m.name, m, allM);
+      if (route && route.parentName) bridged.push({ machine: m, route, isInboundReverse: false });
+      else direct.push({ machine: m, route: null, isInboundReverse: false });
     }
 
     const bridgedByParent = new Map();
@@ -473,6 +489,7 @@ export class TopologyOverlay {
         connected: m.connected,
         parentKey: isInbound ? null : "local",
         isInboundReversePeer: isInbound,
+        reverseAnchorKey: isInbound ? "local" : null,
         peerSig: m.peerSig ?? null,
         ring: 1,
       }, cx, cy);
@@ -500,20 +517,26 @@ export class TopologyOverlay {
       if (count >= 2) {
         orbitRings.push({ cx: pNode.cx, cy: pNode.cy, rx: childRx, ry: childRy, primary: false });
       }
-      kids.forEach(({ machine: m, route }, idx) => {
+      kids.forEach(({ machine: m, route, isInboundReverse }, idx) => {
         const offset = count === 1 ? 0 : (-maxFan / 2 + (maxFan * idx) / Math.max(1, count - 1));
         const theta = pMeta.theta + offset;
         const cx = pNode.cx + Math.cos(theta) * childRx;
         const cy = pNode.cy + Math.sin(theta) * childRy;
-        const ep = cleanEndpoint(route.displayEndpoint) || m.host || "";
+        const isInbound = Boolean(isInboundReverse || m.isInboundReversePeer);
+        const ep = isInbound
+          ? (m.host && m.host !== m.name ? m.host : `经 ${pNode.key} 反向`)
+          : (cleanEndpoint(route.displayEndpoint) || m.host || "");
         const node = makeNode({
           key: m.name,
           label: m.name,
           subtitle: ep || `经 ${route.parentName}`,
-          icon: "relay",
+          icon: isInbound ? "reverse-relay" : "relay",
           connected: m.connected,
-          parentKey: pNode.key,
+          parentKey: isInbound ? null : pNode.key,
           jumpName: route.parentName,
+          isInboundReversePeer: isInbound,
+          reverseAnchorKey: isInbound ? pNode.key : null,
+          peerSig: m.peerSig ?? null,
           ring: 2,
         }, cx, cy);
         nodes.push(node);
@@ -521,19 +544,23 @@ export class TopologyOverlay {
       });
     }
 
-    orphanBridged.forEach(({ machine: m, route }, idx) => {
+    orphanBridged.forEach(({ machine: m, route, isInboundReverse }, idx) => {
       const theta = Math.PI + (idx - (orphanBridged.length - 1) / 2) * 0.42;
       const cx = Math.cos(theta) * 260;
       const cy = Math.sin(theta) * 195;
-      const ep = cleanEndpoint(route.displayEndpoint) || m.host || "";
+      const isInbound = Boolean(isInboundReverse || m.isInboundReversePeer);
+      const ep = isInbound ? (m.host && m.host !== m.name ? m.host : "反向挂载") : (cleanEndpoint(route.displayEndpoint) || m.host || "");
       const node = makeNode({
         key: m.name,
         label: m.name,
         subtitle: ep || `经 ${route.parentName}`,
-        icon: "relay",
+        icon: isInbound ? "reverse-relay" : "relay",
         connected: m.connected,
-        parentKey: "local",
+        parentKey: isInbound ? null : "local",
         jumpName: route.parentName,
+        isInboundReversePeer: isInbound,
+        reverseAnchorKey: isInbound ? "local" : null,
+        peerSig: m.peerSig ?? null,
         ring: 2,
       }, cx, cy);
       nodes.push(node);
@@ -602,10 +629,9 @@ export class TopologyOverlay {
       r.cy += shiftY;
     }
 
-    const byCoreId = new Map();
-    if (this.localCoreId) byCoreId.set(this.localCoreId, "local");
+    // Complete byCoreId with inbound reverse nodes too (after transit anchor resolution)
     for (const m of allM) {
-      if (m.id) byCoreId.set(m.id, m.name);
+      if (m.id && !byCoreId.has(m.id)) byCoreId.set(m.id, m.name);
     }
 
     const discAll = relayDiscoveryState();
@@ -645,12 +671,18 @@ export class TopologyOverlay {
     );
     const localPeerIds = new Set((liveLinks ?? []).map((l) => l?.linkId).filter(Boolean));
 
-    // Include inbound temporary reverse HC machines mounted ON This Mac by another Anytime hub
+    // Include inbound reverse HC machines mounted ON This Mac, attached to their real transit hop
+    // (e.g. `company ┄┄▶ mmm` when `ANYTIME_PEER_VIA` matches `company`, or `This Mac ┄┄▶ mmm` for 1-hop direct reverse)
     for (const n of nodes) {
       if (!n.isInboundReversePeer) continue;
+      const anchorKey = n.reverseAnchorKey || "local";
+      const anchorNode = byKey.get(anchorKey) ?? localNode;
       const pair = `local->${n.key}`;
       existingDirected.add(pair);
       existingEdgeAlias.set(pair, n.key);
+      if (anchorKey !== "local") {
+        existingDirected.add(`${anchorKey}->${n.key}`);
+      }
       if (seenExternal.has(pair)) continue;
       seenExternal.add(pair);
       const sig = n.peerSig ?? null;
@@ -661,10 +693,12 @@ export class TopologyOverlay {
         : (hubCoreId && hubCoreId !== "local" ? hubCoreId : null);
       externalPeers.push({
         extId: `ext:local:${sig?.peerId || n.key}`,
-        from: localNode,
+        from: anchorNode,
         to: n,
         consumerMachine: "local",
         providerMachine: n.key,
+        viaAnchorKey: anchorKey !== "local" ? anchorKey : null,
+        viaAnchorLabel: anchorKey !== "local" ? this.machineDisplayName(anchorKey) : null,
         alias: n.key,
         peerId: sig?.peerId ?? null,
         hubCoreId,
@@ -722,6 +756,10 @@ export class TopologyOverlay {
           });
           continue;
         }
+
+        // Topology solid cross edges represent ONLY real 1st-hop direct links (`!nb.via`),
+        // never 2-hop `anytime-via` bridged machines (e.g. company's `anytime-via home` entries).
+        if (nb.via) continue;
 
         if (n.connected && isLiveNeighbor) {
           existingDirected.add(pair);
@@ -1218,7 +1256,7 @@ export class TopologyOverlay {
       .child(h_flex().gap(8).items_center()
         .child(div().size(7).rounded_full().flex_none().bg(tone))
         .child(div().text_size(12.5).font_semibold().text_color(t.foreground)
-          .child(`${consumerLabel} ──▶ ${providerLabel}`))
+          .child(pathTitle))
         .child(div().px(7).py(1).rounded_full().bg(hex6(tone) + "1a").font_family(monoFont)
           .text_size(10.5).font_medium().text_color(tone).child(`hc: ${link.alias}`))
         .when(remSec !== null, (el) => el.child(div().px(6.5).py(1).rounded_full().bg(fgHex + "09").font_family(monoFont)
@@ -1331,9 +1369,14 @@ export class TopologyOverlay {
     const remSec = ext.expiresAt ? Math.max(0, Math.floor((ext.expiresAt - Date.now()) / 1000)) : null;
     const tone = ext.isAnytimePeer ? t.ansi6 : t.dim;
     const isCopied = this.copiedLinkId === ext.extId;
-    const hubText = ext.hubLabel
-      ? `由 ${ext.hubLabel} 中枢建立 · 只读同步`
-      : (ext.isAnytimePeer ? "由其他端 Anytime 建立 · 只读同步" : "外部临时 HC 设备 · 只读同步");
+    const pathTitle = ext.viaAnchorLabel
+      ? `${consumerLabel} ──▶ ${ext.viaAnchorLabel} ┄┄▶ ${providerLabel}`
+      : `${consumerLabel} ──▶ ${providerLabel}`;
+    const hubText = ext.viaAnchorLabel
+      ? `经 ${ext.viaAnchorLabel} 反向接入 · 只读同步`
+      : ext.hubLabel
+        ? `由 ${ext.hubLabel} 中枢建立 · 只读同步`
+        : (ext.isAnytimePeer ? "由其他端 Anytime 建立 · 只读同步" : "外部临时 HC 设备 · 只读同步");
     const usageCmd = `hc machine ls && hc exec --on ${ext.alias} -- hostname`;
 
     return v_flex()
@@ -1350,7 +1393,7 @@ export class TopologyOverlay {
       .child(h_flex().gap(8).items_center()
         .child(div().size(7).rounded_full().flex_none().border(1.5).border_color(tone))
         .child(div().text_size(12.5).font_semibold().text_color(t.foreground)
-          .child(`${consumerLabel} ──▶ ${providerLabel}`))
+          .child(pathTitle))
         .child(div().px(7).py(1).rounded_full().bg(hex6(tone) + "1a").font_family(monoFont)
           .text_size(10.5).font_medium().text_color(tone).child(`hc: ${ext.alias}`))
         .when(remSec !== null, (el) => el.child(div().px(6.5).py(1).rounded_full().bg(fgHex + "09").font_family(monoFont)
@@ -1437,7 +1480,6 @@ export class TopologyOverlay {
     const isPanned = Math.abs(this.panX) > 2 || Math.abs(this.panY) > 2;
 
     const pathLayers = [];
-    const focalAliasPills = [];
 
     // 0. Subtle concentric orbital guide rings around center hub & multi-child jump hubs
     for (const ring of orbitRings) {
@@ -1450,46 +1492,29 @@ export class TopologyOverlay {
     const structColor = fgHex + (dark ? "2a" : "32");
     const structMutedColor = fgHex + (dark ? "10" : "13");
     const structOfflineColor = fgHex + (dark ? "0e" : "12");
-    const pushFocalAliasPill = (id, mid, aliasText) => {
-      if (!aliasText) return;
-      const pw = Math.min(92, Math.max(42, aliasText.length * 6.5 + 14));
-      const ph = 18;
-      const px = mid.x - pw / 2;
-      const py = mid.y - ph / 2;
-      focalAliasPills.push(h_flex()
-        .id(id)
-        .absolute()
-        .left(px)
-        .top(py)
-        .h(ph)
-        .px(6)
-        .rounded_full()
-        .items_center()
-        .justify_center()
-        .bg(t.popover)
-        .border_1()
-        .border_color(accentHex + "55")
-        .shadow_xs()
-        .child(div().max_w(80).truncate().font_family(monoFont).text_size(9.5).font_medium().text_color(t.accent).child(aliasText)));
-    };
+
+    // Highlight first hop (This Mac -> anchor) when hovering an inbound reverse child anchored behind a jump host
+    const focalNodeObj = focalKey ? byKey.get(focalKey) : null;
+    const focalReverseAnchor = focalNodeObj?.isInboundReversePeer && focalNodeObj.reverseAnchorKey && focalNodeObj.reverseAnchorKey !== "local"
+      ? focalNodeObj.reverseAnchorKey
+      : null;
 
     for (const e of structuralEdges) {
       const arc = computeRadialArc(e.from, e.to, 0, 6);
       const isFocalOut = Boolean(focalKey && e.from.key === focalKey && e.connected);
-      const col = !e.connected ? structOfflineColor : (isFocalOut ? t.accent : (focalKey ? structMutedColor : structColor));
-      const strokePath = PathBuilder.stroke(isFocalOut ? 1.85 : 1.35)
+      const isReverseFirstHop = Boolean(focalReverseAnchor && e.from.key === "local" && e.to.key === focalReverseAnchor && e.connected);
+      const isLit = isFocalOut || isReverseFirstHop;
+      const col = !e.connected ? structOfflineColor : (isReverseFirstHop ? t.ansi6 : (isFocalOut ? t.accent : (focalKey ? structMutedColor : structColor)));
+      const strokePath = PathBuilder.stroke(isLit ? 1.85 : 1.35)
         .move_to(arc.sx, arc.sy)
         .cubic_bezier_to(arc.ex, arc.ey, arc.c1x, arc.c1y, arc.c2x, arc.c2y)
         .build();
-      const arrowPath = buildArrowheadPath(arc.ex, arc.ey, arc.c2x, arc.c2y, isFocalOut ? 7 : 6, isFocalOut ? 3.6 : 3.1);
+      const arrowPath = buildArrowheadPath(arc.ex, arc.ey, arc.c2x, arc.c2y, isLit ? 7 : 6, isLit ? 3.6 : 3.1);
       pathLayers.push(globalThis.window.paint_path(strokePath, col).absolute().top(0).left(0).size_full());
       pathLayers.push(globalThis.window.paint_path(arrowPath, col).absolute().top(0).left(0).size_full());
-      if (isFocalOut && e.from.key !== "local" && e.alias && e.alias !== e.to.key) {
-        pushFocalAliasPill(`topo-edge-s-${e.from.key}-${e.to.key}`, arc.mid, e.alias);
-      }
     }
 
-    // 1a-2. Real native cross/reverse permanent edges (e.g. company -> This Mac `home`, company -> pve)
+    // 1a-2. Real native cross/reverse permanent edges (e.g. company -> This Mac)
     realCrossEdges.forEach((e, idx) => {
       const hasRev = existingDirected.has(`${e.to.key}->${e.from.key}`);
       const arc = computePermanentCrossArc(e.from, e.to, hasRev, idx, nodes);
@@ -1502,9 +1527,6 @@ export class TopologyOverlay {
       const arrowPath = buildArrowheadPath(arc.ex, arc.ey, arc.c2x, arc.c2y, isFocalOut ? 7 : 6, isFocalOut ? 3.6 : 3.1);
       pathLayers.push(globalThis.window.paint_path(strokePath, col).absolute().top(0).left(0).size_full());
       pathLayers.push(globalThis.window.paint_path(arrowPath, col).absolute().top(0).left(0).size_full());
-      if (isFocalOut && e.alias) {
-        pushFocalAliasPill(`topo-edge-c-${e.from.key}-${e.to.key}`, arc.mid, e.alias);
-      }
     });
 
     // 1b. Active reverse/cross-node HC peer arcs + midpoint pills
@@ -1566,12 +1588,14 @@ export class TopologyOverlay {
         .when(remSec !== null, (el) => el.child(div().flex_none().font_family(monoFont).text_size(10).text_color(tone).child(formatCountdown(remSec)))));
     });
 
-    // 1b-2. Synced external reverse tunnels created by OTHER Anytime hubs (recognized via ANYTIME_PEER_ID)
+    // 1b-2. Synced external & inbound reverse tunnels (anchored to their real transit hop when `ANYTIME_PEER_VIA` matches!)
     externalPeers.forEach((ext, extIdx) => {
-      const arc = computePeerArc(ext.from, ext.to, liveLinks.length + extIdx, nodes);
+      const arc = ext.viaAnchorKey
+        ? computeRadialArc(ext.from, ext.to, 0, 7)
+        : computePeerArc(ext.from, ext.to, liveLinks.length + extIdx, nodes);
       const remSec = ext.expiresAt ? Math.max(0, Math.floor((ext.expiresAt - Date.now()) / 1000)) : null;
       const isSelected = this.selectedExtId === ext.extId;
-      const isHovered = this.hoverLinkId === ext.extId;
+      const isHovered = this.hoverLinkId === ext.extId || focalKey === ext.providerMachine || (ext.viaAnchorKey && focalKey === ext.viaAnchorKey);
       const baseTone = ext.isAnytimePeer ? t.ansi6 : t.dim;
       const tone = isSelected ? t.accent : baseTone;
       const strokePath = PathBuilder.stroke(isSelected || isHovered ? 2.2 : 1.75)
@@ -1672,7 +1696,7 @@ export class TopologyOverlay {
     const hintText = activeLinkFrom
       ? `正在从 ${this.machineDisplayName(activeLinkFrom)} 连线 · 点选目标节点（Esc 取消）`
       : this.hoverNode
-        ? `${this.machineDisplayName(this.hoverNode)} 当前直达 ${hoverOutCount} 台设备 · 拖曳拉线新增反向发现`
+        ? `${this.machineDisplayName(this.hoverNode)} 直连 ${hoverOutCount} 台设备 · 拖曳拉线新增反向发现`
         : "拖节点连线建立反向 HC · 拖空白或双指滚动平移画布";
 
     return v_flex()
@@ -1793,7 +1817,6 @@ export class TopologyOverlay {
             .child("×"))))
         .children(pathLayers)
         .children(nodes.map((n) => this.renderNodeCard(t, n, dark, fgHex, monoFont, activeLinkFrom)))
-        .children(focalAliasPills)
         .children(linkPills))
       .when(Boolean(this.draft), (el) => el.child(this.renderDraftSheet(t, dark, fgHex, accentHex, existingDirected)))
       .when(!this.draft && Boolean(selectedLink), (el) => el.child(this.renderInspectorSheet(t, selectedLink, fgHex, accentHex, monoFont)))

@@ -185,13 +185,31 @@ export function parseAnytimePeerSignature(target) {
   const idMatch = /\bANYTIME_PEER_ID=([A-Za-z0-9._-]{2,64})\b/.exec(target);
   if (!idMatch) return null;
   const hubMatch = /\bANYTIME_PEER_HUB=([A-Za-z0-9._-]{1,64})\b/.exec(target);
+  const viaMatch = /\bANYTIME_PEER_VIA=([A-Za-z0-9._-]{1,64})\b/.exec(target);
   const expMatch = /\bANYTIME_PEER_EXP=([0-9]{1,12})\b/.exec(target);
   const expSec = expMatch ? Number(expMatch[1]) : 0;
   return {
     peerId: idMatch[1],
     peerHub: hubMatch ? hubMatch[1] : null,
+    peerVia: viaMatch ? viaMatch[1] : null,
     peerExpMs: Number.isFinite(expSec) && expSec > 0 ? expSec * 1000 : null,
   };
+}
+
+// Resolve which local transit node on This Mac an inbound reverse HC peer physically came through:
+// 1. Explicit `ANYTIME_PEER_VIA` jump host (e.g. `company` in `mmm -> company -> home`)
+// 2. Otherwise `ANYTIME_PEER_HUB` if the orchestrating hub is a separate known node (cross-node relay)
+// 3. Otherwise `null` (1-hop direct reverse or unknown intermediate -> hangs off This Mac directly)
+export function resolveInboundReverseAnchor(peerSig, selfCoreId, machineId, byCoreId) {
+  if (!peerSig || !byCoreId) return null;
+  const pick = (cid) => {
+    if (!cid || cid === "local") return null;
+    if (selfCoreId && cid === selfCoreId) return null;
+    if (machineId && cid === machineId) return null;
+    const matched = byCoreId.get(cid) ?? null;
+    return matched && matched !== "local" ? matched : null;
+  };
+  return pick(peerSig.peerVia) || pick(peerSig.peerHub) || null;
 }
 
 // Inbound reverse-mounted Anytime HC peer on This Mac (`hc machine add --name ... --via ...` with `ANYTIME_PEER_ID=`,
@@ -367,6 +385,8 @@ export function resolveScopeNeighborMap(scope, allLocalMachines = [], localCoreI
   for (const n of rawNeighbors) {
     if (!n || typeof n !== "object") continue;
     const isRevPeer = Boolean(n.isReversePeer || n.temporary || (n.via && n.peerSig?.peerId));
+    // Scope view shows ONLY real 1st-hop direct machines (+ live reverse HC peers), never 2-hop `via` relays!
+    if (n.via && !isRevPeer) continue;
     if (isRevPeer && n.peerSig?.peerExpMs && n.peerSig.peerExpMs <= nowMs) continue;
     // Herdr shared state can store an unmatched localKey as null. Match self by core identity.
     let localKey;

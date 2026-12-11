@@ -397,9 +397,11 @@ def resolve_node_route(machine_name, machines=None, transport_pref="auto"):
     if jump_machine:
         jump_name = jump_machine["name"]
         jump_target = (jump_machine.get("target") or "").strip()
+        jump_core_id = jump_machine.get("id")
     else:
         jump_name = jump_hint
         jump_target = jump_hint
+        jump_core_id = None
 
     jump_host, jump_port = parse_ssh_target(jump_target)
     kind = "proxyjump" if transport_pref == "proxyjump" else "nested"
@@ -410,6 +412,7 @@ def resolve_node_route(machine_name, machines=None, transport_pref="auto"):
         "coreId": core_id,
         "session": session,
         "jumpName": jump_name,
+        "jumpCoreId": jump_core_id,
         "jumpTarget": jump_target,
         "jumpHost": jump_host,
         "jumpPort": jump_port,
@@ -1767,9 +1770,14 @@ class PeerHubDaemon:
         b64_bridge = base64.b64encode(REMOTE_VIA_BRIDGE_PY.strip().encode("utf-8")).decode("ascii")
         raw_hub = re.sub(r"[^A-Za-z0-9._-]", "", str(read_local_core_id() or ""))[:64]
         hub_part = f"ANYTIME_PEER_HUB={raw_hub} " if raw_hub else ""
+        # Record the immediate transit hop Core ID seen by consumer (e.g. jump host B in A -> B -> C)
+        # so consumer's topology & sidebar place the reverse node behind its real transit path instead of direct.
+        raw_via_id = rec.consumer_route.get("jumpCoreId") or ""
+        raw_via = re.sub(r"[^A-Za-z0-9._-]", "", str(raw_via_id))[:64]
+        via_part = f"ANYTIME_PEER_VIA={raw_via} " if raw_via else ""
         exp_tag = int(rec.expires_at_wall) if rec.expires_at_wall else 0
         via_cmd = (
-            f"{rec.owner_tag} {hub_part}ANYTIME_PEER_EXP={exp_tag} "
+            f"{rec.owner_tag} {hub_part}{via_part}ANYTIME_PEER_EXP={exp_tag} "
             f'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" '
             f'python3 -u -c "import base64;exec(base64.b64decode(\'{b64_bridge}\'))" '
             f"{rec.remote_port} {shlex.quote(rec.token)}"

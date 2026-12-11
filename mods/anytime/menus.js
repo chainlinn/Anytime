@@ -2,7 +2,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
 import { coreMachines, DEFAULT_COLOR, PALETTE, inkFor, markFill, place } from "./spaces.js";
-import { allScopeTargets, readLocalCoreId, relayDiscoveryState, relayScope, resolveScopeNeighborMap, setRelayScope } from "./relay.js";
+import { allScopeTargets, isInboundReverseMachine, readLocalCoreId, relayDiscoveryState, relayScope, resolveScopeNeighborMap, setRelayScope } from "./relay.js";
 import { activePeers } from "./peer.js";
 
 export function formatShortcut(keys, mac) {
@@ -124,12 +124,15 @@ export class SidebarMenu {
       return map.knownPeers.size + unregOnline;
     };
 
+    const inboundReverseCount = mergedList.filter((m) => isInboundReverseMachine(m)).length;
+    const localDirectCount = direct.length + inboundReverseCount;
+
     const items = [
       {
         label: "This computer",
         icon: "monitor",
         checked: currentScope === null,
-        hint: direct.length > 0 ? `+${direct.length}` : "",
+        hint: localDirectCount > 0 ? `+${localDirectCount}` : "",
         action: () => {
           setRelayScope(null);
           close();
