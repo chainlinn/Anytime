@@ -1,12 +1,13 @@
-// Anytime top tab bar: extends Herdr 0.1.21 sheet-tabs with a peer `Chat` dispatch drawer button
-// next to `Files` and `Changes` that stays open across Space switches.
+// Anytime top tab bar: extends Herdr 0.1.21 sheet-tabs with the unified `Timeline`
+// drawer button (carrying the global pending attention badge) next to `Files` and `Changes`.
 import { div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, spaces, panes, focused, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
+import { spaces, panes, focused, checking, run, openOverlay, closeOverlay, props, window, shared, setShared, layout, settings, nextCommand } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 import { markFill } from "./spaces.js";
 import { setRelayScope } from "./relay.js";
 import { TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
+import { InboxController, readInboxState } from "./inbox.js";
 
 const MOD = "anytime";
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -42,10 +43,23 @@ function shownPanel(panel, body) {
   return panel && !panel.hidden ? body?.active ?? null : null;
 }
 
+const PER_SPACE_PANELS = new Set(["files", "changes"]);
+
 function savedPanels() {
   try {
     const panels = JSON.parse(localStorage.getItem("tabs.panels") ?? "{}");
-    if (panels && typeof panels === "object" && !Array.isArray(panels)) return panels;
+    if (panels && typeof panels === "object" && !Array.isArray(panels)) {
+      const cleanMap = {};
+      let mutated = false;
+      for (const [k, v] of Object.entries(panels)) {
+        if (v === null || PER_SPACE_PANELS.has(v)) cleanMap[k] = v;
+        else mutated = true;
+      }
+      if (mutated && !checking()) {
+        try { localStorage.setItem("tabs.panels", JSON.stringify(cleanMap)); } catch {}
+      }
+      return cleanMap;
+    }
   } catch {}
   return {};
 }
@@ -81,10 +95,24 @@ export class AnytimeTabs {
         }
       } catch {}
 
+      // Always-mounted global attention & notification inbox reducer
+      this.inbox = new InboxController();
+      this.inbox.reconcile();
+      cx.timer.every(1000, (cx) => {
+        if (!window()?.visible) return;
+        const prev = readInboxState();
+        const next = this.inbox.reconcile();
+        if (next.count !== prev.count || next.blocked !== prev.blocked) cx.notify();
+      });
+
+      // Clear legacy chat.* shared keys & sanitize stale saved `chat` stack selection
+      if (shared("chat.badge") !== null) setShared("chat.badge", null);
+      if (shared("chat.ack") !== null) setShared("chat.ack", null);
+      savedPanels();
       const root = layout();
-      const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
-      if (shownPanel(panel, body) !== "chat" && shared("chat.badge") !== null) {
-        setShared("chat.badge", null);
+      const body = findNode(root, "panel-body");
+      if (body?.active === "chat") {
+        run("layout.select", { stack: "panel-body", child: "timeline" });
       }
 
       // Single authoritative listener for `anytime.*` commands (keybinding, command palette, CLI)
@@ -325,7 +353,7 @@ export class AnytimeTabs {
   }
 
   savePanel(space, value) {
-    if (value === "chat" || value === "timeline") return; // Global across Spaces, never overwrites per-Space Files/Changes memory
+    if (value !== null && !PER_SPACE_PANELS.has(value)) return; // Global Timeline never overwrites per-Space Files/Changes memory
     const panels = savedPanels();
     if (checking() || panels[space] === value) return;
     localStorage.setItem("tabs.panels", JSON.stringify({ ...panels, [space]: value }));
@@ -348,7 +376,7 @@ export class AnytimeTabs {
   }
 
   choosePanel(space, value, cx) {
-    if (space && value !== "chat" && value !== "timeline") this.savePanel(space.id, value);
+    if (space && (value === null || PER_SPACE_PANELS.has(value))) this.savePanel(space.id, value);
     this.showPanel(value, cx);
   }
 
@@ -386,16 +414,20 @@ export class AnytimeTabs {
     run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
-  // Global Chat stays pinned open when switching Spaces; Files/Changes keep per-Space memory.
+  // Global Timeline stays pinned open when switching Spaces; Files/Changes keep per-Space memory.
   syncPanel(space, panel, body, enabled, cx) {
     if (!space || !panel) return;
+    if (body?.active === "chat") {
+      run("layout.select", { stack: "panel-body", child: "timeline" });
+      return;
+    }
     const now = shownPanel(panel, body);
     const stored = savedPanels()[space.id];
     if (space.id !== this.space) {
       const switching = this.space !== undefined;
       this.space = space.id;
       this.pending = null;
-      if (now === "chat" || now === "timeline") return;
+      if (now === "timeline") return;
       const want = enabled.includes(stored) ? stored : null;
       if (switching && want !== now) {
         this.showPanel(want, cx);
@@ -404,7 +436,7 @@ export class AnytimeTabs {
     }
     if (this.pending && this.pending.want !== now) return;
     this.pending = null;
-    if (now === "chat" || now === "timeline") return;
+    if (now === "timeline") return;
     if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
       this.savePanel(space.id, now);
     }
@@ -475,7 +507,7 @@ export class AnytimeTabs {
     const right = compact ? 4 : 12;
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
     const tabRoom = rowWidth - left - right - restore - backWidth - captionWidth - 28;
-    const panelWidths = 68 + (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
+    const panelWidths = 88 + (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
     const iconWidths = (1 + enabled.filter((panel) => panel === "files" || panel === "changes").length) * 32;
     const panelLabels = tabRoom >= 110 + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
@@ -556,15 +588,10 @@ export class AnytimeTabs {
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     this.syncPanel(space, panel, body, enabled, cx);
 
-    // Summary-gated notification badge from Chat once mounted; falls back to live pending count before first open
-    const chatBadge = shared("chat.badge");
-    const agList = agents();
-    const pendingCount = typeof chatBadge?.count === "number"
-      ? chatBadge.count
-      : agList.filter((a) => a.status === "blocked" || a.status === "done").length;
-    const blockedCount = typeof chatBadge?.blocked === "number"
-      ? chatBadge.blocked
-      : agList.filter((a) => a.status === "blocked").length;
+    // Authoritative global attention count from always-mounted InboxController
+    const inboxState = this.inbox ? this.inbox.reconcile() : readInboxState();
+    const pendingCount = inboxState.count ?? 0;
+    const blockedCount = inboxState.blocked ?? 0;
 
     const panelButton = (id, lbl, iconPath, badge = 0, urgent = false) => {
       const on = panel && !panel.hidden && body?.active === id;
@@ -651,8 +678,7 @@ export class AnytimeTabs {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center().gap(2)
-        .when(panelIcons, (el) => el.child(panelButton("chat", "Chat", `mods/${MOD}/icons/chat.svg`, pendingCount, blockedCount > 0)))
-        .when(panelIcons, (el) => el.child(panelButton("timeline", "Timeline", `mods/${MOD}/icons/timeline.svg`)))
+        .when(panelIcons, (el) => el.child(panelButton("timeline", "Timeline", `mods/${MOD}/icons/timeline.svg`, pendingCount, blockedCount > 0)))
         .when(panelIcons && enabled.includes("files"), (el) => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), (el) => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
         .when(w?.buttons, (el) => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()

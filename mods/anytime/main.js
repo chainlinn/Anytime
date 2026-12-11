@@ -8,7 +8,6 @@ import { relayScope } from "./relay.js";
 import { activePeers } from "./peer.js";
 import { TopologyOverlay, TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 import { AnytimeTabs } from "./tabs.js";
-import { DispatchChat } from "./chat.js";
 import { TimelinePanel } from "./timeline.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 
@@ -35,8 +34,9 @@ export default class SheetSide extends View {
       this.toast = options;
       const toastMode = layoutOptions()?.in_app_toasts ?? "errors";
       const isAgentPopup = options.action?.name === "agent.focus" || options.action?.name === "pane.focus";
+      const hasInboxBadge = Boolean(shared("inbox.state"));
       this.suppressToast = toastMode === "off"
-        || (toastMode === "errors" && (options.level !== "error" || isAgentPopup));
+        || (toastMode === "errors" && (options.level !== "error" || (isAgentPopup && hasInboxBadge)));
       if (this.suppressToast && !checking() && options.overlay) {
         closeOverlay(options.overlay);
         cx.timer.after(0, () => closeOverlay(options.overlay));
@@ -55,15 +55,12 @@ export default class SheetSide extends View {
       this.agents = new AgentList(cx, persist);
     } else if (this.part === "tabs") {
       this.tabs = new AnytimeTabs(cx);
-    } else if (this.part === "chat") {
-      this.chat = new DispatchChat(cx, persist);
-    } else if (this.part === "timeline") {
+    } else if (this.part === "timeline" || this.part === "chat") {
       this.timeline = new TimelinePanel(cx, persist);
     }
   }
 
   close() {
-    this.chat?.close?.();
     this.timeline?.close?.();
     this.topology?.close?.();
   }
@@ -394,7 +391,6 @@ export default class SheetSide extends View {
     if (this.topology) return this.topology.render(t, cx);
     if (this.menu) return this.menu.render(t);
     if (this.tabs) return this.tabs.render(t, cx);
-    if (this.chat) return this.chat.render(t, cx);
     if (this.timeline) return this.timeline.render(t, cx);
     const root = layout();
     const node = findNode(root, SIDEBAR.id);

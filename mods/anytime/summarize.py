@@ -29,6 +29,16 @@ SYSTEM_PROMPT_CHAT = (
     "2. 汇报正文：1到2句简短自然的中文（20-55字），像同事在群里汇报一样直接说明结果或卡点，保留关键文件名、命令、错误或数字；不要引号、不要换行、不要客套寒暄。"
 )
 
+SYSTEM_PROMPT_BRIEF = (
+    "你是开发会话简报提炼器。根据当前阶段（Episode）的目标与最近几轮对话，输出严格的单行 JSON 对象："
+    '{"goal":"...","now":"...","next":"..."}。\n'
+    "规则：\n"
+    "- goal：15-32字，本阶段核心目标；\n"
+    "- now：18-44字，目前已完成到哪一步或正在执行什么，保留关键文件名/数字；\n"
+    "- next：15-38字，下一步动作或需要用户确认的卡点；\n"
+    "- 纯中文极简风格，不要 Markdown 代码块、不要多余解释、不要换行。"
+)
+
 ACTION_SAFETY_RE = re.compile(
     r"[?？]|请确认|等待确认|待确认|待审批|请审批|是否需要|要不要|需要你|请选择|(?<!没有)(?<![无零未0])(?:报错|失败|异常|冲突|阻塞)"
 )
@@ -218,15 +228,33 @@ def main():
         return
 
     is_chat = mode == "chat"
-    system_prompt = SYSTEM_PROMPT_CHAT if is_chat else SYSTEM_PROMPT_CARD
+    is_brief = mode == "brief"
+    system_prompt = SYSTEM_PROMPT_BRIEF if is_brief else (SYSTEM_PROMPT_CHAT if is_chat else SYSTEM_PROMPT_CARD)
     max_len = 110 if is_chat else 48
     candidates = [primary] + [m for m in DEFAULT_MODELS if m != primary]
-    user_prompt = f"窗口：{title}\n状态：{status}\n最近屏幕：\n{screen}"
+    user_prompt = (
+        f"会话：{title}\n状态：{status}\n对话摘录：\n{screen}"
+        if is_brief
+        else f"窗口：{title}\n状态：{status}\n最近屏幕：\n{screen}"
+    )
     last_err = ""
     for model_id in candidates:
         try:
             raw = summarize_with_model(model_id, system_prompt, user_prompt)
-            if is_chat:
+            if is_brief:
+                cleaned_raw = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", raw.strip()).strip()
+                m = re.search(r"\{[\s\S]*\}", cleaned_raw)
+                obj = json.loads(m.group(0) if m else cleaned_raw)
+                if isinstance(obj, dict) and (obj.get("goal") or obj.get("now") or obj.get("next")):
+                    out_brief = {
+                        "goal": clean_summary(str(obj.get("goal") or ""), 64),
+                        "now": clean_summary(str(obj.get("now") or ""), 96),
+                        "next": clean_summary(str(obj.get("next") or ""), 84),
+                        "model": model_id,
+                    }
+                    print(json.dumps(out_brief, ensure_ascii=False))
+                    return
+            elif is_chat:
                 summary, kind = parse_chat_output(raw, status, max_len)
                 if summary:
                     print(json.dumps({"summary": summary, "kind": kind, "model": model_id}, ensure_ascii=False))

@@ -1,9 +1,10 @@
-// Anytime — Single-Session Heartbeat Timeline & Brief Panel.
-// Complements horizontal `Chat` (Central Dispatch across 20+ agents) with vertical
-// single-session temporal awareness:
-// - 3-line Session Brief Card (Goal / Now / Next + zero-cost URL/PR/Commit chips)
-// - Compressed Heartbeat Timeline (colored active/blocked rail segments + wavy idle breaks)
-// - Multi-agent native transcript engine (Antigravity, Pi, Claude Code) + cross-machine remote exec
+// Anytime — Unified Notification Deck (iOS Stacked Cards) + 1v1 Single-Window Timeline.
+//
+// Mental model:
+// - Top: iOS-style stacked notification deck for global pending agents (`blocked` / `done`),
+//   collapsing to 0px when clear; click jumps directly, `✓` dismisses `done` with 8s Undo.
+// - Below: strict 1v1 session brief & heartbeat timeline for the currently focused terminal
+//   (Pi / Claude Code / Antigravity exact JSONL binding + honest unbound/shell fallback).
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
@@ -12,6 +13,9 @@ import {
   readTextFile, settings, spaces, terminals, window,
 } from "herdr";
 import { appIcon, clean } from "./agents.js";
+import {
+  dismissInboxDone, focusInboxItem, readActiveUndo, readInboxState, undoLastDismissal,
+} from "./inbox.js";
 import { findNode } from "./sidebar.js";
 
 const MOD = "anytime";
@@ -19,13 +23,13 @@ const I = (name) => `mods/${MOD}/icons/${name}.svg`;
 const C = (name) => `mods/workspace-chrome/${name}.svg`;
 
 const IDLE_BREAK_SEC = 300; // Collapse idle gaps >= 5 minutes into wavy break
-const REFRESH_TTL_MS = 12000;
+const REFRESH_ACTIVE_MS = 4500;
+const REFRESH_IDLE_MS = 12000;
+const FP_TTL_MS = 10000;
+const HOST_BACKOFF_MS = 18000;
+const SUMMARY_MODEL_STORAGE_KEY = "anytime.summaryModel.v1";
 
 let cachedPySource = null;
-
-function sq(s) {
-  return `'${String(s ?? "").replace(/'/g, "'\\''")}'`;
-}
 
 function hex6(color, fallback = "#ffffff") {
   return typeof color === "string" && color.length >= 7 ? color.slice(0, 7) : fallback;
@@ -65,35 +69,32 @@ function fmtDuration(sec) {
   return rh > 0 ? `${days}d${rh}h` : `${days}d`;
 }
 
-function sourceBadge(src) {
-  if (src === "antigravity") return "agy";
-  if (src === "claude") return "claude";
-  if (src === "pi") return "pi";
-  if (src === "codex") return "codex";
-  return "term";
+function fmtAge(ms) {
+  if (!ms || !Number.isFinite(ms)) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 30) return "刚刚";
+  return fmtDuration(sec);
 }
 
-function extractScreenEntities(rawText) {
-  if (!rawText) return [];
-  const seen = new Set();
-  const out = [];
-  const urlRe = /(?:https?:\/\/[^\s<>'"`)\]}]+|\blocalhost:\d{2,5}(?:\/[^\s<>'"`)\]}]*)?)/g;
-  const prRe = /\b(?:PR|pull|merge|merged|issue|closes?|fixes?)\s*#(\d{1,6})\b/gi;
-  let m;
-  while ((m = urlRe.exec(rawText)) !== null && out.length < 6) {
-    const u = m[0].replace(/[.,;:!?`"')\]}>]+$/, "");
-    if (u.length < 8 || u.includes("file://") || seen.has(`u:${u}`)) continue;
-    seen.add(`u:${u}`);
-    const lbl = u.replace(/^https?:\/\//, "");
-    out.push({ kind: "url", label: lbl.length > 34 ? `${lbl.slice(0, 33)}…` : lbl, value: u.startsWith("http") ? u : `http://${u}` });
+function sourceBadge(src) {
+  if (src === "antigravity") return "agy";
+  if (src === "claude") return "cc";
+  if (src === "pi") return "pi";
+  if (src === "shell") return "shell";
+  return null;
+}
+
+function activePolishModel() {
+  try {
+    return localStorage.getItem(SUMMARY_MODEL_STORAGE_KEY) || "cpa/deepseek-flash";
+  } catch {
+    return "cpa/deepseek-flash";
   }
-  while ((m = prRe.exec(rawText)) !== null && out.length < 6) {
-    const k = `pr:${m[1]}`;
-    if (seen.has(k)) continue;
-    seen.add(k);
-    out.push({ kind: "pr", label: `#${m[1]}`, value: `#${m[1]}` });
-  }
-  return out;
+}
+
+function isSupportedAgentHint(target) {
+  const p = (target.programName || "").toLowerCase();
+  return p.includes("claude") || p.includes("antigravity") || p === "agy" || p === "pi" || p === "π";
 }
 
 export class TimelinePanel {
@@ -101,20 +102,30 @@ export class TimelinePanel {
     this.persist = persist;
     this.closed = false;
     this.scroll = ScrollHandle.new();
-    this.cache = new Map(); // targetKey -> { data, at, error }
-    this.inFlight = new Set();
+    this.deckScroll = ScrollHandle.new();
+
+    this.deckExpanded = false;
+    this.cache = new Map(); // targetKey -> { data, at, error, statusSig }
+    this.fpCache = new Map(); // addr -> { fp, at, sig }
+    this.hostBackoffUntil = new Map(); // hostKey -> epoch ms
+    this.inFlight = new Set(); // targetKey
     this.lastTargetKey = null;
+    this.focusGen = 0;
+    this.reqSeq = 0;
+
     this.briefCollapsed = false;
-    this.expandedTools = new Set(); // turnId
-    this.expandedText = new Set(); // turnId
+    this.expandedTools = new Set();
+    this.expandedText = new Set();
+    this.polishedBriefs = new Map(); // `${sessionId}::${updatedAt}` -> { goal, now, next, model }
+    this.polishingKey = null;
     this.copiedKey = null;
     this.copiedGen = 0;
 
     if (checking() || !persist) return;
-    cx.timer.every(1200, (cx) => {
+    cx.timer.every(1500, (cx) => {
       if (this.closed || !window()?.visible) return;
       if (!this.isVisible()) return;
-      this.syncActive(cx, false);
+      this.syncActive(cx, false, false);
     });
   }
 
@@ -126,7 +137,7 @@ export class TimelinePanel {
     const root = layout();
     const panel = findNode(root, "panel");
     const body = findNode(root, "panel-body");
-    return Boolean(panel && !panel.hidden && body?.active === "timeline");
+    return Boolean(panel && !panel.hidden && (body?.active === "timeline" || body?.active === "chat"));
   }
 
   resolveFocusTarget() {
@@ -136,12 +147,23 @@ export class TimelinePanel {
     const allSpaces = spaces();
     const allAgents = agents();
 
-    let pane = allPanes.find((p) => p.pane === foc?.pane)
-      ?? allPanes.find((p) => p.focused)
-      ?? null;
-    if (!pane && foc?.tab) {
-      pane = allPanes.find((p) => p.tab === foc.tab) ?? null;
+    // Check explicit focused terminal first (supports layout terminal blocks without a pane)
+    let pane = null;
+    let directAddr = null;
+    if (foc?.pane) {
+      pane = allPanes.find((p) => p.pane === foc.pane) ?? null;
     }
+    if (!pane && foc?.terminal) {
+      pane = allPanes.find((p) => p.terminal === foc.terminal) ?? null;
+      if (!pane) directAddr = foc.terminal;
+    }
+    if (!pane && !directAddr) {
+      pane = allPanes.find((p) => p.focused) ?? null;
+    }
+    if (!pane && !directAddr && foc?.shown) {
+      pane = allPanes.find((p) => p.pane === foc.shown) ?? null;
+    }
+
     const tabMap = new Map();
     const spaceByTab = new Map();
     for (const s of allSpaces) {
@@ -150,9 +172,10 @@ export class TimelinePanel {
         spaceByTab.set(tab.id, s);
       }
     }
+
     const tab = pane ? tabMap.get(pane.tab) : (foc?.tab ? tabMap.get(foc.tab) : null);
     const space = pane ? spaceByTab.get(pane.tab) : (allSpaces.find((s) => s.active) ?? null);
-    const address = pane?.terminal ?? null;
+    const address = pane?.terminal ?? directAddr ?? null;
     const term = address ? (allTerms.find((x) => x.address === address) ?? null) : null;
     const agent = address ? (allAgents.find((x) => x.address === address) ?? null) : null;
 
@@ -162,15 +185,31 @@ export class TimelinePanel {
     const programName = program?.name || program?.key || "";
     const rawTitle = clean(pane?.title || term?.title || agent?.title || "");
     const tabName = tab?.name || "";
-    const displayTitle = tabName || rawTitle || programName || (address ? `Terminal ${address}` : "当前会话");
-    const status = agent?.status || term?.status?.state || "idle";
-    const statusMsg = agent?.message || term?.status?.msg || "";
-    const key = `${machine ?? "local"}::${address ?? pane?.pane ?? "none"}::${cwd}::${tabName}`;
+    const displayTitle = (tab?.named ? tabName : "")
+      || rawTitle
+      || tabName
+      || programName
+      || (address ? `Terminal ${address}` : "当前会话");
+
+    const termStrStatus = typeof term?.status === "string" ? term.status : term?.status?.state;
+    const liveStatus = agent?.status || termStrStatus || "idle";
+    const isErr = (term?.report?.state === "error" || termStrStatus === "error") && liveStatus !== "working";
+    const status = isErr ? "error" : liveStatus;
+    const blockKind = isErr ? "error" : (status === "blocked" ? (term?.report?.kind || "") : "");
+    const statusMsg = status === "working" ? "" : (agent?.message || term?.report?.msg || "").trim();
+    const turn = typeof term?.turn === "number" ? term.turn : 0;
+    const incarnation = term?.created_ms ? String(term.created_ms) : (term?.pid ? `p${term.pid}` : "0");
+
+    // Key identifies the exact terminal incarnation (not just cwd)
+    const key = `${machine ?? "local"}::${address ?? pane?.pane ?? "none"}::${incarnation}`;
+    const statusSig = `${status}::${turn}::${rawTitle}::${cwd}::${programName}`;
 
     return {
       key,
+      statusSig,
       machine,
       address,
+      paneId: pane?.pane ?? null,
       cwd,
       program,
       programName,
@@ -178,48 +217,133 @@ export class TimelinePanel {
       tabName,
       displayTitle,
       status,
+      blockKind,
       statusMsg,
+      turn,
       createdMs: term?.created_ms ?? 0,
+      statusMs: term?.status_ms ?? 0,
+      pid: term?.pid ?? null,
+      labels: term?.labels ?? {},
     };
   }
 
   getScriptSource() {
-    if (cachedPySource !== null) return cachedPySource;
+    if (cachedPySource) return cachedPySource;
     try {
-      cachedPySource = readTextFile(`${appHome()}/mods/${MOD}/transcript.py`) ?? "";
+      const src = readTextFile(`${appHome()}/mods/${MOD}/transcript.py`) ?? "";
+      if (src.trim()) cachedPySource = src;
+      return src;
     } catch {
-      cachedPySource = "";
+      return "";
     }
-    return cachedPySource;
+  }
+
+  async getFingerprint(target, force = false) {
+    const base = {
+      app: "",
+      program: target.programName || "",
+      fgName: "",
+      pid: target.pid || null,
+      cwd: target.cwd || "",
+      argv: [],
+      labels: target.labels || {},
+      title: target.rawTitle || "",
+      tabName: target.tabName || "",
+      createdMs: target.createdMs || 0,
+      statusMs: target.statusMs || 0,
+      status: target.status || "idle",
+      blockKind: target.blockKind || "",
+      statusMsg: target.statusMsg || "",
+    };
+    if (!target.address) return base;
+
+    const cached = this.fpCache.get(target.address);
+    const now = Date.now();
+    if (!force && cached && cached.sig === target.statusSig && (now - cached.at) < FP_TTL_MS) {
+      return {
+        ...cached.fp,
+        status: base.status,
+        blockKind: base.blockKind,
+        statusMsg: base.statusMsg,
+        title: base.title || cached.fp.title,
+        tabName: base.tabName,
+      };
+    }
+
+    try {
+      const r = await hc(["get", target.address, "--json"]);
+      if (r.code === 0 && (r.stdout || "").trim()) {
+        const info = JSON.parse(r.stdout.trim());
+        const fg = info?.foreground || {};
+        const st = info?.status || {};
+        const merged = {
+          ...base,
+          app: st.app || "",
+          fgName: fg.name || "",
+          pid: fg.pid ?? info?.pid ?? base.pid,
+          cwd: fg.cwd || info?.cwd || base.cwd,
+          argv: Array.isArray(fg.argv) && fg.argv.length ? fg.argv : (Array.isArray(info?.argv) ? info.argv : []),
+          labels: (info?.labels && typeof info.labels === "object") ? info.labels : base.labels,
+          title: clean(info?.title || base.title),
+          createdMs: info?.created_ms ?? base.createdMs,
+          statusMs: info?.status_ms ?? base.statusMs,
+        };
+        this.fpCache.set(target.address, { fp: merged, at: now, sig: target.statusSig });
+        return merged;
+      }
+    } catch {}
+    return base;
   }
 
   syncActive(cx, force = false, fromRender = false) {
     const target = this.resolveFocusTarget();
     if (!target.address && !target.cwd) return;
-    const prev = this.cache.get(target.key);
-    const now = Date.now();
+
     const switched = target.key !== this.lastTargetKey;
-    this.lastTargetKey = target.key;
+    if (switched) {
+      this.lastTargetKey = target.key;
+      this.focusGen += 1;
+      if (!fromRender) cx.notify();
+    }
 
-    if (switched && !fromRender) cx.notify();
+    const hostKey = target.machine ?? "local";
+    const now = Date.now();
+    if (!force && now < (this.hostBackoffUntil.get(hostKey) ?? 0)) return;
+
+    const prev = this.cache.get(target.key);
+    const sigChanged = Boolean(prev && prev.statusSig !== target.statusSig);
+    const ttl = target.status === "working" || target.status === "blocked" ? REFRESH_ACTIVE_MS : REFRESH_IDLE_MS;
+
     if (this.inFlight.has(target.key)) return;
-    if (!force && prev && (now - prev.at) < REFRESH_TTL_MS) return;
+    if (!force && prev && !sigChanged && (now - prev.at) < ttl) return;
 
+    const myFocusGen = this.focusGen;
+    const myReqSeq = ++this.reqSeq;
     this.inFlight.add(target.key);
     if (!fromRender) cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        const data = await this.fetchTranscript(target);
+        const data = await this.fetchTranscript(target, prev?.data ?? null, force || sigChanged);
         if (this.closed) return;
-        this.cache.set(target.key, { data, at: Date.now(), error: null });
+        // ABA guard: only commit if this response is still relevant for the key
+        if (myReqSeq < this.reqSeq && myFocusGen !== this.focusGen && target.key === this.lastTargetKey) return;
+        this.hostBackoffUntil.delete(hostKey);
+        this.cache.set(target.key, {
+          data,
+          at: Date.now(),
+          error: null,
+          statusSig: target.statusSig,
+        });
       } catch (err) {
         if (this.closed) return;
+        this.hostBackoffUntil.set(hostKey, Date.now() + HOST_BACKOFF_MS);
         const existing = this.cache.get(target.key);
         this.cache.set(target.key, {
           data: existing?.data ?? null,
           at: Date.now(),
           error: String(err?.message ?? err ?? "读取失败").slice(0, 120),
+          statusSig: target.statusSig,
         });
       } finally {
         this.inFlight.delete(target.key);
@@ -228,79 +352,125 @@ export class TimelinePanel {
     });
   }
 
-  async fetchTranscript(target) {
-    const scriptPath = `${appHome()}/mods/${MOD}/transcript.py`;
-    const cliArgs = [
-      "--cwd", target.cwd || "",
-      "--program", target.programName || "",
-      "--title", target.rawTitle || "",
-      "--tab-name", target.tabName || "",
-      "--status", target.status || "idle",
-      "--status-msg", target.statusMsg || "",
-      "--max-turns", "24",
-    ];
+  async fetchTranscript(target, prevData, forceFp) {
+    const fp = await this.getFingerprint(target, forceFp);
+    // Attach conditional file-identity check ONLY when we already have parsed turns AND status didn't flip urgency
+    const prevId = prevData?.fileIdentity;
+    const prevUrgent = Boolean(prevData?.brief?.urgent);
+    const curUrgent = target.status === "blocked" || target.status === "error";
+    if (prevId && prevId.path && prevUrgent === curUrgent && !forceFp) {
+      fp.prevPath = prevId.path;
+      fp.prevDev = prevId.dev;
+      fp.prevIno = prevId.ino;
+      fp.prevSize = prevId.size;
+      fp.prevMtimeNs = prevId.mtimeNs;
+    }
 
+    const fpJson = JSON.stringify(fp);
     let res = null;
     if (!target.machine) {
-      res = await exec("python3", [scriptPath, ...cliArgs], { timeout: 8000 });
+      const scriptPath = `${appHome()}/mods/${MOD}/transcript.py`;
+      res = await exec("python3", ["-B", scriptPath, "--fingerprint-json", fpJson, "--max-turns", "24"], { timeout: 6500 });
     } else {
       const pySrc = this.getScriptSource();
-      if (pySrc) {
-        const argStr = cliArgs.map(sq).join(" ");
-        const sh = `PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" python3 -c ${sq(pySrc)} ${argStr}`;
-        res = await exec("/bin/sh", ["-c", sh], { on: target.machine, timeout: 10000 });
+      if (!pySrc) throw new Error("无法读取本地 transcript.py");
+      res = await exec("python3", ["-B", "-c", pySrc, "--fingerprint-json", fpJson, "--max-turns", "24"], {
+        on: target.machine,
+        timeout: 8500,
+      });
+    }
+
+    if (!res || res.code !== 0) {
+      throw new Error((res?.stderr || res?.stdout || `exit ${res?.code ?? "?"}`).trim() || "远程读取超时");
+    }
+    const parsed = JSON.parse((res.stdout || "").trim());
+    if (!parsed || !parsed.ok) {
+      throw new Error(parsed?.error || "解析会话记录失败");
+    }
+
+    // Conditional unchanged short-circuit: preserve previous turns & artifacts, update live status hints
+    if (parsed.unchanged && prevData) {
+      const nextBrief = prevData.brief ? { ...prevData.brief } : null;
+      if (nextBrief) {
+        if (target.status === "blocked" || target.status === "error") {
+          nextBrief.urgent = true;
+          if (target.statusMsg) nextBrief.next = target.statusMsg;
+        } else if (target.status === "working") {
+          nextBrief.urgent = false;
+        }
       }
+      return {
+        ...prevData,
+        binding: parsed.binding ?? prevData.binding,
+        bindingReason: parsed.bindingReason ?? prevData.bindingReason,
+        fileIdentity: parsed.fileIdentity ?? prevData.fileIdentity,
+        brief: nextBrief,
+      };
     }
 
-    let parsed = null;
-    if (res && res.code === 0 && (res.stdout || "").trim()) {
+    // Plain shell fallback: read a tiny live tail ONLY for plain shells (never forge agent turns)
+    if (parsed.binding === "unsupported" && target.address) {
+      let tailLine = target.statusMsg || "";
       try {
-        parsed = JSON.parse(res.stdout.trim());
+        const r = await hc(["read", target.address, "--lines", "30"]);
+        if (r.code === 0 && r.stdout) {
+          const lines = r.stdout
+            .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+            .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+            .replace(/\r/g, "")
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l.length >= 2 && !/^[─━═\-_=·•\s]{4,}$/.test(l));
+          if (lines.length) tailLine = lines[lines.length - 1];
+        }
       } catch {}
+      parsed.screenTail = tailLine.length > 130 ? `${tailLine.slice(0, 129)}…` : tailLine;
     }
 
-    if (parsed && parsed.ok && (parsed.source !== "screen" || (parsed.turns?.length ?? 0) > 0)) {
-      return parsed;
-    }
+    return parsed;
+  }
 
-    // Graceful fallback: read live terminal screen via hc & extract links/PRs
-    let screenText = "";
-    if (target.address) {
+  polishBrief(target, data, cx) {
+    if (!data?.turns?.length) return;
+    const pKey = `${data.sessionId || target.key}::${data.updatedAt || 0}`;
+    if (this.polishingKey === pKey) return;
+    this.polishingKey = pKey;
+    cx.notify();
+
+    const excerpt = data.turns.slice(-6).map((t) => {
+      const who = t.role === "user" ? "User" : "Agent";
+      return `${who}: ${(t.text || "").slice(0, 180)}`;
+    }).join("\n");
+
+    cx.spawn(async (cx) => {
       try {
-        const r = await hc(["read", target.address, "--lines", "120"]);
-        if (r.code === 0) screenText = r.stdout || "";
+        const script = `${appHome()}/mods/${MOD}/summarize.py`;
+        const res = await exec("python3", [
+          script,
+          activePolishModel(),
+          String(target.status || "idle"),
+          String(target.displayTitle || ""),
+          excerpt,
+          "brief",
+        ], { timeout: 14000 });
+        if (this.closed) return;
+        if (res.code === 0 && (res.stdout || "").trim()) {
+          const obj = JSON.parse(res.stdout.trim());
+          if (obj && (obj.goal || obj.now || obj.next)) {
+            this.polishedBriefs.set(pKey, {
+              goal: obj.goal || data.brief?.goal || "",
+              now: obj.now || data.brief?.now || "",
+              next: obj.next || data.brief?.next || "",
+              model: obj.model || "",
+            });
+          }
+        }
       } catch {}
-    }
-    const cleanLines = screenText
-      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-      .replace(/\r/g, "")
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l.length >= 3 && !/^[─━═\-_=·•\s]{4,}$/.test(l));
-    const tailLine = cleanLines[cleanLines.length - 1] || target.statusMsg || "终端运行中";
-    const entities = extractScreenEntities(screenText);
-    return {
-      ok: true,
-      source: "screen",
-      sessionId: "",
-      sessionTitle: target.displayTitle,
-      model: "",
-      startedAt: target.createdMs || Date.now(),
-      updatedAt: Date.now(),
-      brief: {
-        goal: target.displayTitle,
-        now: tailLine.length > 130 ? `${tailLine.slice(0, 129)}…` : tailLine,
-        next: target.status === "blocked"
-          ? (target.statusMsg || "等待你的确认或输入")
-          : target.status === "working"
-            ? "终端正在输出中…"
-            : "当前窗口为普通终端或暂未产生结构化对话记录",
-        urgent: target.status === "blocked",
-      },
-      turns: [],
-      entities,
-    };
+      finally {
+        if (this.polishingKey === pKey) this.polishingKey = null;
+        if (!this.closed) cx.notify();
+      }
+    });
   }
 
   copyValue(key, value, cx) {
@@ -316,38 +486,280 @@ export class TimelinePanel {
     cx.notify();
   }
 
+  // ---------------- Top iOS Stacked Notification Deck ----------------
+
+  renderDeckCard(t, item, monoFont, fgHex, isTopCollapsed, extraCount, cx) {
+    const isBlocked = item.status === "blocked";
+    const blockedHex = hex6(t.blocked, "#e07396");
+    const doneHex = hex6(t.done, "#7ac29c");
+    const dotColor = isBlocked ? t.blocked : t.done;
+    const cardBorder = isBlocked ? blockedHex + "4D" : t.border;
+    const cardBg = isBlocked ? blockedHex + "0B" : t.raised;
+
+    return v_flex()
+      .id(`deck-card-${item.id}`)
+      .w_full()
+      .px(10)
+      .py(8.5)
+      .gap(4)
+      .rounded(10)
+      .bg(cardBg)
+      .border_1()
+      .border_color(cardBorder)
+      .shadow_xs()
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => {
+        this.deckExpanded = false;
+        focusInboxItem(item);
+        cx.timer.after(120, (cx) => {
+          if (!this.closed) this.syncActive(cx, false, false);
+        });
+        cx.notify();
+      })
+      // Row 1: status dot + title + remote pill + age + optional stack expand pill
+      .child(h_flex().items_center().gap(6)
+        .child(h_flex().size(12).flex_none().items_center().justify_center().rounded_full()
+          .bg((isBlocked ? blockedHex : doneHex) + "28")
+          .child(div().size(6).rounded_full().bg(dotColor)))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(item.title))
+        .when(Boolean(item.machine), (el) => el.child(div()
+          .flex_none().px(4.5).h(15).rounded(4).flex().items_center()
+          .bg(fgHex + "0C").font_family(monoFont).text_size(9.5).text_color(t.muted)
+          .child(item.machine)))
+        .when(Boolean(item.at), (el) => el.child(div()
+          .flex_none().font_family(monoFont).text_size(9.5).text_color(t.dim)
+          .child(fmtAge(item.at))))
+        .when(isTopCollapsed && extraCount > 0, (el) => el.child(h_flex()
+          .id("deck-expand-pill")
+          .h(18)
+          .px(5.5)
+          .gap(2.5)
+          .flex_none()
+          .items_center()
+          .rounded_full()
+          .bg(fgHex + "12")
+          .hover((s) => s.bg(fgHex + "20"))
+          .font_family(monoFont)
+          .text_size(10)
+          .font_semibold()
+          .text_color(t.foreground)
+          .tooltip(`展开全部 ${extraCount + 1} 条待处理通知`)
+          .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+          .on_click((_ev, cx) => {
+            cx.stop_propagation();
+            this.deckExpanded = true;
+            cx.notify();
+          })
+          .child(`+${extraCount}`)
+          .child(svg(C("chevron-down")).size(9.5).text_color(t.muted)))))
+      // Row 2: summary/reason subtitle + optional helper hint + `done` ✓ dismiss button
+      .child(h_flex().items_center().gap(6).pl(18)
+        .child(div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(11)
+          .text_color(isBlocked ? t.blocked : t.muted)
+          .child(item.subtitle || (isBlocked ? "等待处理" : "已完成")))
+        .when((item.blockedHelpers ?? 0) > 0, (el) => el.child(div()
+          .flex_none().px(4.5).h(15).rounded(4).flex().items_center()
+          .bg(blockedHex + "1E").text_size(9.5).font_medium().text_color(t.blocked)
+          .child(`+${item.blockedHelpers} 助手`)))
+        .when(!isBlocked, (el) => el.child(h_flex()
+          .id(`deck-dismiss-${item.addr}`)
+          .size(18)
+          .flex_none()
+          .items_center()
+          .justify_center()
+          .rounded(5)
+          .text_color(t.dim)
+          .hover((s) => s.bg(doneHex + "24").text_color(t.done))
+          .tooltip("标记已处理（8秒内可撤销）")
+          .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+          .on_click((_ev, cx) => {
+            cx.stop_propagation();
+            dismissInboxDone(item);
+            cx.notify();
+          })
+          .child(svg(I("check")).size(10.5)))));
+  }
+
+  renderStackedDeck(t, monoFont, fgHex, cx) {
+    const inbox = readInboxState();
+    const undo = readActiveUndo();
+    const items = Array.isArray(inbox?.items) ? inbox.items : [];
+
+    if (items.length <= 1 && this.deckExpanded) {
+      this.deckExpanded = false;
+    }
+
+    if (items.length === 0 && !undo) return null;
+
+    const undoStrip = undo ? h_flex()
+      .id("deck-undo-bar")
+      .w_full()
+      .h(26)
+      .px(9)
+      .gap(6)
+      .rounded(7)
+      .items_center()
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(`已忽略「${undo.title}」`))
+      .child(div()
+        .id("deck-undo-btn")
+        .flex_none()
+        .px(6)
+        .h(18)
+        .rounded(5)
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .bg(hex6(t.accent, "#6b9eff") + "1E")
+        .hover((s) => s.opacity(0.85))
+        .text_size(10.5)
+        .font_semibold()
+        .text_color(t.accent)
+        .on_click((_e, cx) => {
+          undoLastDismissal();
+          cx.notify();
+        })
+        .child("撤销")) : null;
+
+    if (items.length === 0) {
+      return v_flex().flex_none().px(12).pt(8).pb(4).child(undoStrip);
+    }
+
+    if (!this.deckExpanded) {
+      const top = items[0];
+      const extra = items.length - 1;
+      return v_flex()
+        .flex_none()
+        .px(12)
+        .pt(8)
+        .pb(4)
+        .gap(5)
+        .when(Boolean(undoStrip), (el) => el.child(undoStrip))
+        .child(v_flex().w_full().items_stretch()
+          .child(this.renderDeckCard(t, top, monoFont, fgHex, true, extra, cx))
+          // iOS lock-screen stacked peek layer #2
+          .when(items.length >= 2, (el) => el.child(div()
+            .id("deck-peek-1")
+            .mx(7)
+            .h(5.5)
+            .rounded_b(8)
+            .bg(t.raised)
+            .border_b(1)
+            .border_l(1)
+            .border_r(1)
+            .border_color(t.border)
+            .opacity(0.82)
+            .cursor_pointer()
+            .hover((s) => s.opacity(1))
+            .tooltip(`点击展开 ${items.length} 条待处理通知`)
+            .on_click((_e, cx) => {
+              this.deckExpanded = true;
+              cx.notify();
+            })))
+          // iOS lock-screen stacked peek layer #3
+          .when(items.length >= 3, (el) => el.child(div()
+            .id("deck-peek-2")
+            .mx(15)
+            .h(4.5)
+            .rounded_b(7)
+            .bg(t.raised)
+            .border_b(1)
+            .border_l(1)
+            .border_r(1)
+            .border_color(t.border)
+            .opacity(0.52)
+            .cursor_pointer()
+            .hover((s) => s.opacity(0.85))
+            .on_click((_e, cx) => {
+              this.deckExpanded = true;
+              cx.notify();
+            }))));
+    }
+
+    // Expanded scrollable stack
+    return v_flex()
+      .flex_none()
+      .px(12)
+      .pt(8)
+      .pb(6)
+      .gap(6)
+      .border_b(1)
+      .border_color(t.border)
+      .child(h_flex().items_center().justify_between().px(2)
+        .child(h_flex().items_center().gap(6)
+          .child(div().text_size(11).font_semibold().text_color(t.muted).child(`待处理通知 · ${items.length}`))
+          .when(inbox.blocked > 0, (el) => el.child(div().text_size(10).text_color(t.blocked).child(`${inbox.blocked} 阻塞`)))
+          .when(inbox.done > 0, (el) => el.child(div().text_size(10).text_color(t.done).child(`${inbox.done} 完成`))))
+        .child(h_flex()
+          .id("deck-collapse-btn")
+          .h(20)
+          .px(6)
+          .gap(3)
+          .rounded(5.5)
+          .items_center()
+          .cursor_pointer()
+          .text_size(10.5)
+          .text_color(t.dim)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => {
+            this.deckExpanded = false;
+            cx.notify();
+          })
+          .child("收起")))
+      .when(Boolean(undoStrip), (el) => el.child(undoStrip))
+      .child(v_flex()
+        .id("deck-expanded-scroll")
+        .w_full()
+        .max_h(216)
+        .gap(5)
+        .overflow_y_scrollbar()
+        .mode("hover")
+        .track_scroll(this.deckScroll)
+        .children(items.map((item) => this.renderDeckCard(t, item, monoFont, fgHex, false, 0, cx))));
+  }
+
+  // ---------------- 1v1 Single-Window Header, Brief & Timeline ----------------
+
   renderHeader(t, target, entry, loading, monoFont, fgHex, cx) {
-    const src = entry?.data?.source;
-    const srcTag = src ? sourceBadge(src) : null;
+    const data = entry?.data;
+    const srcTag = sourceBadge(data?.source);
+    const binding = data?.binding;
+    const bindingHint = binding === "tentative"
+      ? { label: "推测", color: t.dim, tip: `按工作目录与时间推测绑定（${data?.bindingReason || ""}）` }
+      : binding === "unbound"
+        ? { label: "未绑定", color: t.working, tip: `未找到唯一匹配的会话文件（${data?.bindingReason || ""}），不猜测其他窗口` }
+        : null;
+
     return h_flex()
       .flex_none()
-      .h(40)
+      .h(38)
       .px(12)
-      .gap(7)
+      .gap(6.5)
       .items_center()
       .border_b(1)
       .border_color(t.border)
-      .when(Boolean(target.program), (el) => el.child(appIcon(target.program, 14, t)))
-      .when(!target.program, (el) => el.child(svg(I("timeline")).size(14).flex_none().text_color(t.muted)))
+      .when(Boolean(target.program), (el) => el.child(appIcon(target.program, 13.5, t)))
+      .when(!target.program, (el) => el.child(svg(I("timeline")).size(13.5).flex_none().text_color(t.muted)))
       .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(target.displayTitle))
       .when(Boolean(target.machine), (el) => el.child(div()
-        .flex_none()
-        .px(5.5)
-        .h(17)
-        .rounded(4.5)
-        .flex()
-        .items_center()
-        .bg(fgHex + "0C")
-        .font_family(monoFont)
-        .text_size(10)
-        .text_color(t.muted)
+        .flex_none().px(5.5).h(17).rounded(4.5).flex().items_center()
+        .bg(fgHex + "0C").font_family(monoFont).text_size(10).text_color(t.muted)
         .child(target.machine)))
       .when(Boolean(srcTag), (el) => el.child(div()
-        .flex_none()
-        .font_family(monoFont)
-        .text_size(10)
-        .text_color(t.dim)
+        .flex_none().font_family(monoFont).text_size(10).text_color(t.dim)
         .child(srcTag)))
+      .when(Boolean(bindingHint), (el) => el.child(div()
+        .flex_none().px(4.5).h(15).rounded(4).flex().items_center()
+        .bg(fgHex + "0A").text_size(9.5).text_color(bindingHint.color)
+        .tooltip(bindingHint.tip)
+        .child(bindingHint.label)))
       .child(div()
         .id("tl-refresh")
         .size(24)
@@ -359,15 +771,22 @@ export class TimelinePanel {
         .cursor_pointer()
         .text_color(loading ? t.accent : t.dim)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip("刷新当前会话时间轴")
-        .on_click((_e, cx) => this.syncActive(cx, true))
+        .tooltip("刷新当前窗口时间轴")
+        .on_click((_e, cx) => this.syncActive(cx, true, false))
         .child(svg(I("refresh")).size(12.5).when(loading, (s) => s.spin(900))));
   }
 
   renderBriefCard(t, target, data, monoFont, fgHex, cx) {
-    const brief = data?.brief;
-    if (!brief) return null;
-    const entities = Array.isArray(data?.entities) ? data.entities : [];
+    const rawBrief = data?.brief;
+    if (!rawBrief) return null;
+    const pKey = `${data.sessionId || target.key}::${data.updatedAt || 0}`;
+    const polished = this.polishedBriefs.get(pKey) ?? null;
+    const polishing = this.polishingKey === pKey;
+    const brief = polished
+      ? { ...rawBrief, goal: polished.goal, now: polished.now, next: polished.next }
+      : rawBrief;
+
+    const artifacts = Array.isArray(data?.artifacts) ? data.artifacts : [];
     const accentHex = hex6(t.accent, "#6b9eff");
     const doneHex = hex6(t.done, "#7ac29c");
     const workHex = hex6(t.working, "#e5b567");
@@ -375,6 +794,12 @@ export class TimelinePanel {
     const isWorking = target.status === "working";
     const nowTone = isWorking ? t.working : t.done;
     const nowHex = isWorking ? workHex : doneHex;
+
+    const epHint = rawBrief.episodeStartKnown === false
+      ? "阶段起点超出窗口"
+      : (rawBrief.episodeStartTs && Date.now() - rawBrief.episodeStartTs >= 60_000)
+        ? `本阶段 · ${fmtAge(rawBrief.episodeStartTs)}`
+        : "";
 
     const iconChip = (bgHex, col, iconPath, spin = false) => h_flex()
       .size(18)
@@ -389,19 +814,19 @@ export class TimelinePanel {
     return v_flex()
       .flex_none()
       .mx(12)
-      .mt(10)
+      .mt(8)
       .mb(4)
       .px(11)
-      .py(10)
-      .gap(7)
+      .py(9.5)
+      .gap(6.5)
       .rounded(10)
       .bg(t.raised)
       .border_1()
-      .border_color(t.border)
-      // Goal row (clickable to fold/unfold card body)
+      .border_color(brief.urgent ? blockedHex + "44" : t.border)
+      // Goal row
       .child(h_flex()
         .id("tl-brief-toggle")
-        .gap(8)
+        .gap(7.5)
         .items_start()
         .cursor_pointer()
         .on_click((_e, cx) => {
@@ -409,58 +834,71 @@ export class TimelinePanel {
           cx.notify();
         })
         .child(iconChip(accentHex, t.accent, I("target")))
-        .child(div()
-          .flex_1()
-          .min_w(0)
-          .text_size(12.5)
-          .line_height("17px")
-          .font_semibold()
-          .text_color(t.foreground)
-          .child(brief.goal || target.displayTitle))
-        .child(svg(C(this.briefCollapsed ? "chevron-right" : "chevron-down"))
-          .size(11)
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(div()
+            .w_full()
+            .text_size(12.5)
+            .line_height("17px")
+            .font_semibold()
+            .text_color(t.foreground)
+            .child(brief.goal || target.displayTitle))
+          .when(Boolean(epHint || polished), (el) => el.child(h_flex().gap(6).items_center()
+            .when(Boolean(epHint), (x) => x.child(div().text_size(10).text_color(t.dim).child(epHint)))
+            .when(Boolean(polished), (x) => x.child(div().text_size(10).text_color(t.accent).child("✦ AI 润色"))))))
+        // Manual ✦ AI Brief Polish button (0 automatic LLM cost)
+        .when((data?.turns?.length ?? 0) > 0, (el) => el.child(h_flex()
+          .id("tl-brief-polish")
+          .size(20)
           .flex_none()
-          .mt(3)
-          .text_color(t.dim)))
+          .items_center()
+          .justify_center()
+          .rounded(5)
+          .cursor_pointer()
+          .text_color(polishing || polished ? t.accent : t.dim)
+          .hover((s) => s.bg(t.hover).text_color(t.accent))
+          .tooltip(polished ? "已 AI 润色（点击重新提炼）" : "用 AI 提炼本阶段简报（按需触发）")
+          .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+          .on_click((_ev, cx) => {
+            cx.stop_propagation();
+            this.polishBrief(target, data, cx);
+          })
+          .child(div().text_size(11.5).child(polishing ? "…" : "✦"))))
+        .child(svg(C(this.briefCollapsed ? "chevron-right" : "chevron-down"))
+          .size(11).flex_none().mt(3.5).text_color(t.dim)))
       .when(!this.briefCollapsed, (card) => card
         // Now row
-        .child(h_flex().gap(8).items_start()
-          .child(iconChip(nowHex, nowTone, isWorking ? I("refresh") : I("check"), isWorking))
+        .child(h_flex().gap(7.5).items_start()
+          .child(isWorking
+            ? h_flex().size(18).flex_none().mt(1).rounded(5).items_center().justify_center().bg(workHex + "24")
+              .child(div().size(6.5).rounded_full().bg(t.working))
+            : iconChip(nowHex, nowTone, I("check"), false))
           .child(div()
-            .flex_1()
-            .min_w(0)
-            .text_size(11.5)
-            .line_height("16.5px")
-            .text_color(t.muted)
+            .flex_1().min_w(0).text_size(11.5).line_height("16.5px").text_color(t.muted)
             .child(brief.now || "会话进行中")))
         // Next / Blocked row
-        .child(h_flex().gap(8).items_start()
+        .child(h_flex().gap(7.5).items_start()
           .child(iconChip(brief.urgent ? blockedHex : fgHex, brief.urgent ? t.blocked : t.muted, I("arrow-up-right")))
           .child(div()
-            .flex_1()
-            .min_w(0)
-            .text_size(11.5)
-            .line_height("16.5px")
+            .flex_1().min_w(0).text_size(11.5).line_height("16.5px")
             .when(brief.urgent, (d) => d.font_medium())
             .text_color(brief.urgent ? t.blocked : t.foreground)
             .child(brief.next || "可继续下达指令")))
-        // Entities row (URLs / PRs / Commits)
-        .when(entities.length > 0, (c) => c
+        // Verified Paired Artifacts (Files / Commits / URLs)
+        .when(artifacts.length > 0, (c) => c
           .child(div().w_full().h(1).bg(t.border).opacity(0.55).my(1))
           .child(h_flex().flex_wrap().gap(5).items_center()
-            .children(entities.map((ent, idx) => {
-              const ck = `ent-${idx}-${ent.value}`;
+            .children(artifacts.map((art, idx) => {
+              const ck = `art-${idx}-${art.value}`;
               const copied = this.copiedKey === ck;
-              const isPr = ent.kind === "pr";
-              const isCommit = ent.kind === "commit";
-              const chipTone = copied ? t.done : isPr ? t.done : isCommit ? t.accent : t.muted;
+              const isFile = art.kind === "file";
+              const isCommit = art.kind === "commit";
+              const chipTone = copied ? t.done : isCommit ? t.accent : isFile ? t.foreground : t.muted;
               const chipBg = copied
                 ? doneHex + "20"
-                : isPr
-                  ? doneHex + "18"
-                  : isCommit
-                    ? accentHex + "16"
-                    : fgHex + "0B";
+                : isCommit
+                  ? accentHex + "16"
+                  : fgHex + "0B";
+              const tip = isFile && art.detail ? `已修改文件（点击复制路径）：${art.detail}` : `点击复制：${art.value}`;
               return h_flex()
                 .id(ck)
                 .h(20)
@@ -470,24 +908,64 @@ export class TimelinePanel {
                 .items_center()
                 .cursor_pointer()
                 .bg(chipBg)
-                .hover((s) => s.opacity(0.85))
-                .tooltip(`点击复制：${ent.value}`)
-                .on_click((_e, cx) => this.copyValue(ck, ent.value, cx))
-                .when(ent.kind === "url", (e) => e.child(svg(I("link")).size(9.5).flex_none().text_color(chipTone)))
+                .hover((s) => s.opacity(0.82))
+                .tooltip(tip)
+                .on_click((_e, cx) => this.copyValue(ck, art.value, cx))
+                .when(art.kind === "url", (e) => e.child(svg(I("link")).size(9.5).flex_none().text_color(chipTone)))
+                .when(isCommit, (e) => e.child(div().size(5).rounded_full().flex_none().bg(t.accent)))
                 .child(div()
-                  .max_w(190)
+                  .max_w(170)
                   .truncate()
                   .font_family(monoFont)
                   .text_size(10.5)
                   .text_color(chipTone)
-                  .child(copied ? "已复制 ✓" : ent.label));
+                  .child(copied ? "已复制 ✓" : art.label));
             })))));
+  }
+
+  renderUnboundOrShell(t, target, data, monoFont, cx) {
+    const isShell = data?.binding === "unsupported";
+    const headline = isShell
+      ? "普通终端窗口"
+      : `暂未绑定到 ${sourceBadge(data?.source) || "Agent"} 会话记录`;
+    const sub = isShell
+      ? (data?.screenTail || "仅支持 Pi / Claude Code / Antigravity 自动解析结构化时间轴")
+      : "未能唯一确认此窗口对应的 JSONL 日志（为避免串台，不会猜测其他会话）";
+
+    return v_flex()
+      .flex_1()
+      .px(16)
+      .py(22)
+      .gap(10)
+      .items_start()
+      .child(v_flex()
+        .w_full()
+        .p(12)
+        .gap(6)
+        .rounded(10)
+        .bg(t.raised)
+        .border_1()
+        .border_color(t.border)
+        .child(h_flex().items_center().gap(7)
+          .child(svg(I("timeline")).size(14).text_color(isShell ? t.dim : t.working))
+          .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(headline)))
+        .child(div().text_size(11.5).line_height("17px").text_color(t.muted).child(sub))
+        .when(!isShell && Boolean(data?.bindingReason), (el) => el.child(div()
+          .font_family(monoFont).text_size(10).text_color(t.dim)
+          .child(`reason: ${data.bindingReason}`)))
+        .when(!isShell, (el) => el.child(h_flex().pt(2)
+          .child(div()
+            .id("tl-retry-bind")
+            .px(8).h(22).rounded(6).flex().items_center().cursor_pointer()
+            .bg(t.hover).text_size(11).text_color(t.foreground)
+            .on_click((_e, cx) => this.syncActive(cx, true, false))
+            .child("重新探测绑定")))));
   }
 
   renderTimelineRows(t, target, data, monoFont, fgHex, cx) {
     const turns = Array.isArray(data?.turns) ? data.turns : [];
     const nowMs = Date.now();
-    const statusDotColor = target.status === "blocked"
+    const statusDotColor = target.status === "blocked" || target.status === "error"
       ? t.blocked
       : target.status === "working"
         ? t.working
@@ -495,6 +973,7 @@ export class TimelinePanel {
           ? t.done
           : t.accent;
     const statusHex = hex6(statusDotColor, "#6b9eff");
+    const blockedHex = hex6(t.blocked, "#e07396");
     const spanSec = data?.startedAt ? Math.max(0, Math.floor((nowMs - data.startedAt) / 1000)) : 0;
 
     const rows = [];
@@ -522,12 +1001,11 @@ export class TimelinePanel {
         h_flex().flex_none().items_center().gap(8).py(8)
           .child(div().w(44).flex_none())
           .child(h_flex().w(18).flex_none().justify_center().child(div().w(1.5).h(22).bg(t.border).opacity(0.6)))
-          .child(div().flex_1().text_size(11.5).text_color(t.dim).child("暂无结构化对话节点，切到 Claude / Pi / Antigravity 会话将自动呈现完整时间轴")),
+          .child(div().flex_1().text_size(11.5).text_color(t.dim).child("已绑定会话，等待第一轮对话写入")),
       );
       return rows;
     }
 
-    // Reverse chronological: newest turn right below "Now"
     const desc = [...turns].reverse();
     let prevTs = nowMs;
     let lastDay = "";
@@ -549,7 +1027,7 @@ export class TimelinePanel {
         return;
       }
 
-      const barH = Math.round(Math.min(26, Math.max(10, 10 + (gapSec / 180) * 16)));
+      const barH = Math.round(Math.min(24, Math.max(10, 10 + (gapSec / 180) * 14)));
       const barW = segmentKind === "idle" ? 1.5 : 2.5;
       const barColor = segmentKind === "blocked"
         ? t.blocked
@@ -574,20 +1052,18 @@ export class TimelinePanel {
       const anchorTs = turn.endTs || turn.ts || prevTs;
       const gapSec = prevTs && anchorTs ? Math.max(0, Math.floor((prevTs - anchorTs) / 1000)) : 0;
 
-      // Determine connector color above this node (between prevTs and this turn)
       let segKind = "idle";
       if (i === 0) {
-        if (target.status === "blocked" || turn.kind === "asked") segKind = "blocked";
+        if (target.status === "blocked" || target.status === "error" || turn.kind === "asked") segKind = "blocked";
         else if (target.status === "working") segKind = "working";
       } else {
         const newerTurn = desc[i - 1];
-        if (turn.kind === "asked") segKind = "blocked";
+        if (turn.kind === "asked" || (newerTurn.errorsCount ?? 0) > 0) segKind = "blocked";
         else if (newerTurn.role === "agent" && (newerTurn.durationSec >= 5 || newerTurn.toolsCount > 0)) segKind = "working";
       }
 
       pushConnector(gapSec, segKind);
 
-      // Day label divider when calendar day changes
       const dayLabel = fmtDayLabel(turn.ts || anchorTs);
       if (dayLabel && dayLabel !== lastDay) {
         lastDay = dayLabel;
@@ -607,18 +1083,23 @@ export class TimelinePanel {
       const isAsked = turn.kind === "asked";
       const toolsOpen = this.expandedTools.has(turn.id);
       const textOpen = this.expandedText.has(turn.id);
-      const hasTools = (turn.toolsCount ?? 0) > 0;
+      const tCount = turn.toolsCount ?? 0;
+      const errCount = turn.errorsCount ?? 0;
+      const hasTools = tCount > 0;
       const canExpandText = Boolean(turn.fullText && turn.fullText.length > (turn.text?.length ?? 0) + 12);
 
       const dotEl = isUser
         ? div().size(7.5).rounded_full().border(1.75).border_color(t.foreground).bg(t.background)
-        : isAsked
+        : isAsked || errCount > 0
           ? div().size(7.5).rounded_full().bg(t.blocked)
           : div().size(7).rounded_full().bg(t.accent);
 
       const roleLabel = isUser ? "You" : isAsked ? "Asked" : "Agent";
       const roleColor = isUser ? t.foreground : isAsked ? t.blocked : t.muted;
       const bodyText = textOpen ? (turn.fullText || turn.text) : turn.text;
+      const toolsPillLabel = errCount > 0
+        ? (toolsOpen ? `−${tCount} · ${errCount}错` : `+${tCount} · ${errCount}错`)
+        : (toolsOpen ? `−${tCount}` : `+${tCount}`);
 
       rows.push(
         h_flex()
@@ -626,31 +1107,20 @@ export class TimelinePanel {
           .flex_none()
           .items_stretch()
           .gap(8)
-          // Col 1: HH:MM timestamp
+          // Col 1: HH:MM
           .child(div()
-            .w(44)
-            .flex_none()
-            .pt(2)
-            .text_right()
-            .font_family(monoFont)
-            .text_size(10)
-            .text_color(t.dim)
+            .w(44).flex_none().pt(2).text_right()
+            .font_family(monoFont).text_size(10).text_color(t.dim)
             .child(fmtClock(turn.ts || anchorTs)))
           // Col 2: Rail + node dot
           .child(v_flex()
-            .w(18)
-            .flex_none()
-            .items_center()
+            .w(18).flex_none().items_center()
             .child(div().w(1.5).h(5).bg(t.border).opacity(0.6))
             .child(dotEl)
             .when(i < desc.length - 1, (c) => c.child(div().w(1.5).flex_1().min_h(8).bg(t.border).opacity(0.6))))
-          // Col 3: Turn content
+          // Col 3: Content
           .child(v_flex()
-            .flex_1()
-            .min_w(0)
-            .pb(6)
-            .gap(2.5)
-            // Turn header row: role + duration + optional `+N` tools pill
+            .flex_1().min_w(0).pb(6).gap(2.5)
             .child(h_flex().items_center().gap(6)
               .child(div()
                 .text_size(11.5)
@@ -659,24 +1129,22 @@ export class TimelinePanel {
                 .text_color(roleColor)
                 .child(roleLabel))
               .when((turn.durationSec ?? 0) >= 8, (e) => e.child(div()
-                .font_family(monoFont)
-                .text_size(10)
-                .text_color(t.dim)
+                .font_family(monoFont).text_size(10).text_color(t.dim)
                 .child(fmtDuration(turn.durationSec))))
               .child(div().flex_1())
               .when(hasTools, (e) => e.child(h_flex()
                 .id(`tl-tools-btn-${turn.id}`)
-                .h(16)
+                .h(16.5)
                 .px(5.5)
                 .rounded_full()
                 .items_center()
                 .cursor_pointer()
-                .bg(toolsOpen ? t.selected : fgHex + "0C")
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .bg(errCount > 0 ? blockedHex + "1E" : (toolsOpen ? t.selected : fgHex + "0C"))
+                .hover((s) => s.bg(t.hover))
                 .font_family(monoFont)
                 .text_size(10)
-                .text_color(toolsOpen ? t.foreground : t.muted)
-                .tooltip(toolsOpen ? "收起工具步骤" : `展开 ${turn.toolsCount} 项工具操作`)
+                .text_color(errCount > 0 ? t.blocked : (toolsOpen ? t.foreground : t.muted))
+                .tooltip(toolsOpen ? "收起工具步骤" : `展开 ${tCount} 项工具操作${errCount > 0 ? `（含 ${errCount} 项失败）` : ""}`)
                 .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                 .on_click((_ev, cx) => {
                   cx.stop_propagation();
@@ -684,8 +1152,7 @@ export class TimelinePanel {
                   else this.expandedTools.add(turn.id);
                   cx.notify();
                 })
-                .child(toolsOpen ? `−${turn.toolsCount}` : `+${turn.toolsCount}`))))
-            // Turn message body (click to toggle full multiline text when truncated)
+                .child(toolsPillLabel))))
             .child(div()
               .id(`tl-text-${turn.id}`)
               .w_full()
@@ -700,28 +1167,36 @@ export class TimelinePanel {
                 cx.notify();
               }))
               .child(bodyText || ""))
-            // Expanded tool calls sub-list
+            // Expanded grouped tool list
             .when(toolsOpen && Array.isArray(turn.tools) && turn.tools.length > 0, (col) => col.child(
               v_flex()
                 .mt(3)
                 .pl(8)
                 .py(3)
-                .gap(3)
+                .gap(3.5)
                 .border_l(1.5)
                 .border_color(t.border)
-                .children(turn.tools.map((tl, tidx) => h_flex()
-                  .id(`tl-tool-${turn.id}-${tidx}`)
-                  .gap(6)
-                  .items_center()
-                  .child(div().flex_none().font_family(monoFont).text_size(10.5).text_color(t.muted).child(tl.name || "tool"))
-                  .when(Boolean(tl.summary), (s) => s.child(div()
-                    .flex_1()
-                    .min_w(0)
-                    .truncate()
-                    .font_family(monoFont)
-                    .text_size(10)
-                    .text_color(t.dim)
-                    .child(tl.summary))))),
+                .children(turn.tools.map((tl, tidx) => {
+                  const isErr = tl.status === "error";
+                  const isReadGroup = tl.kind === "read_group";
+                  const label = isReadGroup && (tl.count ?? 1) > 1
+                    ? `${tl.name} ×${tl.count}`
+                    : (tl.name || "tool");
+                  return v_flex().id(`tl-tool-${turn.id}-${tidx}`).gap(1.5)
+                    .child(h_flex().gap(6).items_center()
+                      .child(div().size(4.5).rounded_full().flex_none()
+                        .bg(isErr ? t.blocked : tl.kind === "edit" ? t.accent : tl.kind === "exec" ? t.done : t.dim))
+                      .child(div().flex_none().font_family(monoFont).text_size(10.5)
+                        .text_color(isErr ? t.blocked : isReadGroup ? t.dim : t.muted)
+                        .child(label))
+                      .when(Boolean(tl.summary), (s) => s.child(div()
+                        .flex_1().min_w(0).truncate()
+                        .font_family(monoFont).text_size(10).text_color(t.dim)
+                        .child(tl.summary))))
+                    .when(isErr && Boolean(tl.errorText), (s) => s.child(div()
+                      .pl(10).text_size(10).line_height("14px").text_color(t.blocked).opacity(0.9)
+                      .child(tl.errorText)));
+                })),
             ))),
       );
 
@@ -746,26 +1221,22 @@ export class TimelinePanel {
     const entry = this.cache.get(target.key) ?? null;
     const loading = this.inFlight.has(target.key);
     const data = entry?.data ?? null;
+    const isUnboundOrShell = Boolean(data && (data.binding === "unbound" || data.binding === "unsupported"));
+    const deck = this.renderStackedDeck(t, monoFont, fgHex, cx);
 
     return v_flex()
       .id("anytime-timeline")
       .size_full()
       .min_h(0)
       .bg(t.background)
+      // 1. Top iOS Stacked Notification Deck (0px when clear)
+      .when(Boolean(deck), (el) => el.child(deck))
+      // 2. 1v1 Focused Window Header
       .child(this.renderHeader(t, target, entry, loading, monoFont, fgHex, cx))
-      .when(Boolean(data), (el) => el.child(this.renderBriefCard(t, target, data, monoFont, fgHex, cx)))
-      .when(!data && loading, (el) => el.child(
-        h_flex().flex_1().items_center().justify_center().gap(8).text_size(12).text_color(t.dim)
-          .child(svg(C("spinner")).size(13).text_color(t.accent).spin(900))
-          .child("正在读取会话时间轴…"),
-      ))
-      .when(!data && !loading, (el) => el.child(
-        v_flex().flex_1().items_center().justify_center().px(20).gap(6)
-          .child(svg(I("timeline")).size(20).text_color(t.dim).opacity(0.6))
-          .child(div().text_size(12).text_color(t.dim).child(entry?.error || "聚焦任意终端即可查看会话简报与时间轴")),
-      ))
-      .when(Boolean(data), (el) => el.child(
-        v_flex()
+      // 3. Body: Brief + Heartbeat Timeline, or Honest Unbound/Shell/Loading state
+      .when(Boolean(data) && !isUnboundOrShell, (el) => el
+        .child(this.renderBriefCard(t, target, data, monoFont, fgHex, cx))
+        .child(v_flex()
           .id("tl-scroll")
           .flex_1()
           .min_h(0)
@@ -774,7 +1245,17 @@ export class TimelinePanel {
           .overflow_y_scrollbar()
           .mode("hover")
           .track_scroll(this.scroll)
-          .children(this.renderTimelineRows(t, target, data, monoFont, fgHex, cx)),
+          .children(this.renderTimelineRows(t, target, data, monoFont, fgHex, cx))))
+      .when(isUnboundOrShell, (el) => el.child(this.renderUnboundOrShell(t, target, data, monoFont, cx)))
+      .when(!data && loading, (el) => el.child(
+        h_flex().flex_1().items_center().justify_center().gap(8).text_size(12).text_color(t.dim)
+          .child(svg(I("refresh")).size(13).text_color(t.accent).spin(900))
+          .child("正在读取当前窗口时间轴…"),
+      ))
+      .when(!data && !loading, (el) => el.child(
+        v_flex().flex_1().items_center().justify_center().px(20).gap(6)
+          .child(svg(I("timeline")).size(20).text_color(t.dim).opacity(0.6))
+          .child(div().text_size(12).text_color(t.dim).child(entry?.error || (isSupportedAgentHint(target) ? "正在准备会话时间轴" : "聚焦任意窗口即可查看会话简报与时间轴"))),
       ));
   }
 }

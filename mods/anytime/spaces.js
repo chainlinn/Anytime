@@ -17,6 +17,9 @@ import {
   helperChoices, saveHelperChoices,
 } from "./agents.js";
 import {
+  publishSummaryMap, readDismissedMap, readInboxState, resolveDoneState,
+} from "./inbox.js";
+import {
   AUTO_CONNECT_FAIL_COOLDOWN_MS,
   DISCOVERY_TTL_MS,
   allScopeTargets,
@@ -1097,6 +1100,7 @@ export class SpaceList {
     if (!checking() && persist) {
       const n = Object.values(this.summaries).filter((v) => v && typeof v.text === "string" && v.text.trim()).length;
       setShared("spaces.summaryCount", n);
+      publishSummaryMap(this.summaries);
     }
 
     if (checking() || !persist) return;
@@ -1182,6 +1186,7 @@ export class SpaceList {
       this.summaryCooldown.clear();
       this.save("card.summaries.v1", {});
       setShared("spaces.summaryCount", 0);
+      publishSummaryMap(this.summaries);
       cx.notify();
     }
     const modelId = activeSummaryModel();
@@ -1244,6 +1249,7 @@ export class SpaceList {
         if (prev && prev.hash === hash && prev.text && (!prev.requestedModel || prev.requestedModel === modelId)) {
           this.summaries[addr] = { ...prev, turn, status, at: Date.now(), requestedModel: modelId };
           this.save("card.summaries.v1", this.summaries);
+          publishSummaryMap(this.summaries);
           return;
         }
 
@@ -1273,6 +1279,7 @@ export class SpaceList {
         }
         this.save("card.summaries.v1", this.summaries);
         setShared("spaces.summaryCount", Object.values(this.summaries).filter((v) => v && typeof v.text === "string" && v.text.trim()).length);
+        publishSummaryMap(this.summaries);
         cx.notify();
       } catch {
         this.summaryCooldown.set(addr, Date.now() + SUMMARY_ERR_COOLDOWN_MS);
@@ -2552,16 +2559,10 @@ export class SpaceList {
       for (const k of kids) nestedAddrs.add(k.terminal.address);
     }
 
-    // Respect explicit `done` resolutions from Central Dispatch Chat (`@reply` or manual `✓`)
-    const rawChatAck = shared("chat.ack");
-    const chatAck = rawChatAck && typeof rawChatAck === "object" && !Array.isArray(rawChatAck) ? rawChatAck : {};
-    const resolveDoneAck = (addr, status) => {
-      if (status !== "done" || !addr) return status;
-      const ackTurn = chatAck[addr];
-      if (typeof ackTurn !== "number") return status;
-      const turn = termByAddr.get(addr)?.turn ?? 0;
-      return ackTurn >= turn ? "idle" : status;
-    };
+    // Unified attention truth with Timeline Notification Deck (explicit `✓` dismissal + latched same-turn done)
+    const inboxDismissed = readDismissedMap();
+    const inboxState = readInboxState();
+    const resolveDoneAck = (addr, status) => resolveDoneState(addr, status, termByAddr.get(addr), inboxDismissed, inboxState);
 
     const effectiveAgentStatus = (a) => {
       const kids = helpersByAddr.get(a.address) ?? [];

@@ -210,7 +210,7 @@
     "in_app_toasts": {
       "kind": "choice",
       "label": "In-app toasts",
-      "description": "Anytime replaces Herdr's agent popups with Central Dispatch & Chat.",
+      "description": "Anytime replaces Herdr's agent popups with the Timeline Notification Deck.",
       "default": "errors",
       "choices": [
         {
@@ -394,8 +394,19 @@
                     {
                       "id": "panel-body",
                       "type": "stack",
-                      "active": "files",
+                      "active": "timeline",
                       "children": [
+                        {
+                          "id": "timeline",
+                          "type": "block",
+                          "content": {
+                            "mod": "anytime",
+                            "props": {
+                              "part": "timeline",
+                              "bare": true
+                            }
+                          }
+                        },
                         {
                           "id": "files",
                           "type": "block",
@@ -412,28 +423,6 @@
                           "content": {
                             "mod": "changes",
                             "props": {
-                              "bare": true
-                            }
-                          }
-                        },
-                        {
-                          "id": "chat",
-                          "type": "block",
-                          "content": {
-                            "mod": "anytime",
-                            "props": {
-                              "part": "chat",
-                              "bare": true
-                            }
-                          }
-                        },
-                        {
-                          "id": "timeline",
-                          "type": "block",
-                          "content": {
-                            "mod": "anytime",
-                            "props": {
-                              "part": "timeline",
                               "bare": true
                             }
                           }
