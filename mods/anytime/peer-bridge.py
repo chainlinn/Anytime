@@ -600,14 +600,10 @@ def find_hc():
 def is_owned(entry, owner_tag):
     if not isinstance(entry, dict):
         return False
+    if entry.get("via") is False:
+        return False
     target = str(entry.get("target") or "")
-    if owner_tag in target:
-        return True
-    if target:
-        return False
-    if entry.get("temporary") is False or entry.get("via") is False:
-        return False
-    return False
+    return bool(owner_tag) and (owner_tag in target)
 
 def check_alias_removed():
     if not armed_alias or not armed_owner:
@@ -1778,10 +1774,12 @@ class PeerHubDaemon:
             f'python3 -u -c "import base64;exec(base64.b64decode(\'{b64_bridge}\'))" '
             f"{rec.remote_port} {shlex.quote(rec.token)}"
         )
+        # Omit `--temp` so Herdr GUI natively syncs existing spaces and supports `space.new` on consumer X.
+        # Lifecycle, ownership verification, UI reverse badge, and auto-removal rely strictly on `ANYTIME_PEER_ID=`.
         add_sh = (
             'p=$(command -v hc 2>/dev/null) || p="$HOME/.local/bin/hc"; '
             '[ -x "$p" ] || { echo "hc not found" >&2; exit 127; }; '
-            f'"$p" machine add --temp --name {shlex.quote(rec.alias)} --via {shlex.quote(via_cmd)} --json'
+            f'"$p" machine add --name {shlex.quote(rec.alias)} --via {shlex.quote(via_cmd)} --json'
         )
 
         # Arm remote watchdog (with unique owner tag!) and wait for `ANYTIME_ARMED=` ack BEFORE invoking

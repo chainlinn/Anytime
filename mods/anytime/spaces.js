@@ -27,6 +27,7 @@ import {
   disconnectRelayMachine,
   dismissedRelayIds,
   isBridgedMachine,
+  isInboundReverseMachine,
   isLiveInboundReverseMachine,
   probeParentDownstream,
   readAllLocalMachines,
@@ -337,7 +338,7 @@ export async function coreMachines() {
   if (result.code !== 0) return null;
   const nowMs = Date.now();
   return (JSON.parse(result.stdout).machines ?? [])
-    .filter((m) => m && m.name && (!m.temporary || isLiveInboundReverseMachine(m, nowMs)))
+    .filter((m) => m && m.name && ((!m.temporary && !isInboundReverseMachine(m)) || isLiveInboundReverseMachine(m, nowMs)))
     .map(sanitizeInboundMachine);
 }
 
@@ -2268,7 +2269,7 @@ export class SpaceList {
   reconnect(machine, cx) {
     const name = machine.name;
     if (this.reconnecting[name]?.busy) return;
-    if (!machine || machine.temporary) return;
+    if (!machine || machine.temporary || isInboundReverseMachine(machine)) return;
     const state = this.reconnecting[name] ??= { machine, removed: false };
     state.busy = true;
     state.error = null;
@@ -4485,11 +4486,11 @@ export class SpaceList {
       // Only a folded active host takes the single sculpted focus card (zero Russian-doll outer boxes on expanded trees!)
       const isFoldedFocusCard = !collapsed && hasActive && folded;
 
-      const inboundReverse = Boolean(!activeScope && machine?.temporary && machine?.via);
+      const inboundReverse = Boolean(!activeScope && isInboundReverseMachine(machine));
       const inboundPeerMeta = inboundReverse
         ? {
             remoteName: m,
-            temporary: true,
+            temporary: Boolean(machine.temporary),
             via: true,
             remoteState: machine.state ?? "connected",
             isManagedChild: false,

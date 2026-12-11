@@ -194,11 +194,19 @@ export function parseAnytimePeerSignature(target) {
   };
 }
 
-// Inbound reverse-mounted temporary HC peer on This Mac (`hc machine add --temp --via ...`).
+// Inbound reverse-mounted Anytime HC peer on This Mac (`hc machine add --name ... --via ...` with `ANYTIME_PEER_ID=`,
+// plus backward compatibility with legacy `--temp --via` entries).
 // Always strips raw `--via` target commands so bearer tokens NEVER reach UI, logs, or shared state.
-export function isLiveInboundReverseMachine(m, nowMs = Date.now()) {
+export function isInboundReverseMachine(m) {
   if (!m || typeof m !== "object" || !m.name) return false;
-  if (!m.temporary || !m.via) return false;
+  if (!m.via) return false;
+  if (m.isInboundReversePeer) return true;
+  const sig = m.peerSig !== undefined ? m.peerSig : parseAnytimePeerSignature(m.target);
+  return Boolean(sig?.peerId || m.temporary);
+}
+
+export function isLiveInboundReverseMachine(m, nowMs = Date.now()) {
+  if (!isInboundReverseMachine(m)) return false;
   if (m.state && m.state !== "connected" && m.state !== "connecting") return false;
   const sig = m.peerSig !== undefined ? m.peerSig : parseAnytimePeerSignature(m.target);
   if (sig?.peerExpMs && sig.peerExpMs <= nowMs) return false;
@@ -207,13 +215,13 @@ export function isLiveInboundReverseMachine(m, nowMs = Date.now()) {
 
 export function sanitizeInboundMachine(m) {
   if (!m || typeof m !== "object") return m;
-  if (!m.temporary) return m;
+  if (!isInboundReverseMachine(m) && !m.temporary) return m;
   const peerSig = m.peerSig !== undefined ? m.peerSig : (m.via ? parseAnytimePeerSignature(m.target) : null);
   return {
     ...m,
     target: m.via ? "" : (m.target ?? ""),
     peerSig,
-    isInboundReversePeer: Boolean(m.temporary && m.via),
+    isInboundReversePeer: Boolean(m.via && (peerSig?.peerId || m.temporary || m.isInboundReversePeer)),
   };
 }
 
@@ -272,13 +280,14 @@ export function directScopeRoots(allMachines = [], allSpaces = []) {
   const byName = new Map(allMachines.map((m) => [m.name, m]));
   const names = new Set();
   for (const m of allMachines) {
-    if (!m?.name || m.temporary) continue;
+    if (!m?.name || m.temporary || isInboundReverseMachine(m)) continue;
     if (isBridgedMachine(m.name, m, allMachines)) continue;
     names.add(m.name);
   }
   for (const s of allSpaces) {
     if (!s?.machine) continue;
     const m = byName.get(s.machine) ?? null;
+    if (m?.temporary || isInboundReverseMachine(m)) continue;
     if (isBridgedMachine(s.machine, m, allMachines)) continue;
     names.add(s.machine);
   }
@@ -293,14 +302,14 @@ export function allScopeTargets(allMachines = [], allSpaces = []) {
   const bridgedMap = new Map();
 
   for (const m of allMachines ?? []) {
-    if (!m?.name || m.temporary || directSet.has(m.name)) continue;
+    if (!m?.name || m.temporary || isInboundReverseMachine(m) || directSet.has(m.name)) continue;
     const route = resolveRelayRoute(m.name, m, allMachines);
     bridgedMap.set(m.name, { name: m.name, parentName: route?.parentName ?? null });
   }
   for (const s of allSpaces ?? []) {
     if (!s?.machine || directSet.has(s.machine) || bridgedMap.has(s.machine)) continue;
     const m = (allMachines ?? []).find((x) => x?.name === s.machine) ?? null;
-    if (m?.temporary) continue;
+    if (m?.temporary || isInboundReverseMachine(m)) continue;
     const route = resolveRelayRoute(s.machine, m, allMachines);
     bridgedMap.set(s.machine, { name: s.machine, parentName: route?.parentName ?? null });
   }
@@ -329,14 +338,14 @@ export function resolveScopeNeighborMap(scope, allLocalMachines = [], localCoreI
   const localById = new Map();
   const localByName = new Map();
   for (const lm of allLocalMachines ?? []) {
-    if (!lm?.name || lm.temporary) continue;
+    if (!lm?.name || lm.temporary || isInboundReverseMachine(lm)) continue;
     localByName.set(lm.name, lm);
     if (lm.id) localById.set(lm.id, lm);
   }
 
   // 1. Managed bridged children directly parented by `scope`
   for (const lm of allLocalMachines ?? []) {
-    if (!lm?.name || lm.temporary || lm.name === scope) continue;
+    if (!lm?.name || lm.temporary || isInboundReverseMachine(lm) || lm.name === scope) continue;
     const route = resolveRelayRoute(lm.name, lm, allLocalMachines);
     if (route && route.parentName === scope) {
       knownPeers.set(lm.name, {
@@ -357,7 +366,8 @@ export function resolveScopeNeighborMap(scope, allLocalMachines = [], localCoreI
   const nowMs = Date.now();
   for (const n of rawNeighbors) {
     if (!n || typeof n !== "object") continue;
-    if (n.temporary && n.peerSig?.peerExpMs && n.peerSig.peerExpMs <= nowMs) continue;
+    const isRevPeer = Boolean(n.isReversePeer || n.temporary || (n.via && n.peerSig?.peerId));
+    if (isRevPeer && n.peerSig?.peerExpMs && n.peerSig.peerExpMs <= nowMs) continue;
     // Herdr shared state can store an unmatched localKey as null. Match self by core identity.
     let localKey;
     if (n.isLocalSelf || (localCoreId && n.id && n.id === localCoreId)) {
@@ -384,10 +394,10 @@ export function resolveScopeNeighborMap(scope, allLocalMachines = [], localCoreI
         via: Boolean(n.via),
         remoteState: n.remoteState ?? "connected",
         isManagedChild: false,
-        isReversePeer: Boolean(n.temporary && n.via),
+        isReversePeer: isRevPeer,
         peerSig: n.peerSig ?? null,
       });
-    } else if (!n.temporary) {
+    } else if (!isRevPeer) {
       const uk = n.id || `${scope}:${n.remoteName}`;
       if (!seenUnreg.has(uk)) {
         seenUnreg.add(uk);
@@ -530,7 +540,7 @@ export async function probeParentDownstream(parentMachine, localCoreId, allLocal
 
   const localById = new Map();
   for (const lm of allLocalMachines ?? []) {
-    if (lm?.id && !lm.temporary) localById.set(lm.id, lm);
+    if (lm?.id && !lm.temporary && !isInboundReverseMachine(lm)) localById.set(lm.id, lm);
   }
 
   const rawMachines = Array.isArray(lsDoc?.machines) ? lsDoc.machines : [];
@@ -552,6 +562,7 @@ export async function probeParentDownstream(parentMachine, localCoreId, allLocal
       const isLocalSelf = Boolean(localCoreId && dId && dId === localCoreId);
       const localMatch = (!isLocalSelf && dId) ? (localById.get(dId) ?? null) : null;
       const peerSig = d.via ? parseAnytimePeerSignature(d.target) : null;
+      const isRevPeer = Boolean(d.via && (d.temporary || peerSig?.peerId));
       neighbors.push({
         remoteName: d.name || d.host || "node",
         id: dId,
@@ -560,6 +571,7 @@ export async function probeParentDownstream(parentMachine, localCoreId, allLocal
         session: d.session ?? null,
         via: Boolean(d.via),
         temporary: Boolean(d.temporary),
+        isReversePeer: isRevPeer,
         remoteState: d.state ?? "unknown",
         isLocalSelf,
         localKey: isLocalSelf ? null : (localMatch ? localMatch.name : undefined),
@@ -567,9 +579,9 @@ export async function probeParentDownstream(parentMachine, localCoreId, allLocal
       });
     }
 
-    // 2. Strict auto-bridge candidate list (ONLY for direct jump hosts; skips temporary, self, via, already-direct)
+    // 2. Strict auto-bridge candidate list (ONLY for direct jump hosts; skips temporary, reverse peer, self, via, already-direct)
     if (parentMachine.via) continue;
-    if (d.temporary || !dId) continue;
+    if (d.temporary || (d.via && parseAnytimePeerSignature(d.target)?.peerId) || !dId) continue;
     if (localCoreId && dId === localCoreId) continue; // Eliminate cycles pointing back to This Mac
     if (seenIds.has(dId)) continue;
     seenIds.add(dId);

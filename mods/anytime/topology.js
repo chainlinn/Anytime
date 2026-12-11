@@ -13,6 +13,7 @@ import { h_flex, v_flex, TextareaState, Textarea } from "gpui-base";
 import { checking, closeOverlay, exec, machines, settings, window } from "herdr";
 import {
   DISCOVERY_TTL_MS,
+  isInboundReverseMachine,
   isLiveInboundReverseMachine,
   isValidHcName,
   probeParentDownstream,
@@ -264,7 +265,7 @@ export class TopologyOverlay {
     const disc = relayDiscoveryState();
     const now = Date.now();
     const toProbe = (this.hcMachines ?? []).filter((m) => {
-      if (!m?.name || m.temporary || m.state !== "connected") return false;
+      if (!m?.name || m.temporary || isInboundReverseMachine(m) || m.state !== "connected") return false;
       if (force) return true;
       const prev = disc[m.name];
       return !(prev?.status === "ok" && Array.isArray(prev.neighbors) && (now - (prev.at ?? 0)) < DISCOVERY_TTL_MS);
@@ -300,10 +301,10 @@ export class TopologyOverlay {
     const nowMs = Date.now();
     const rawHcList = Array.isArray(this.hcMachines) ? this.hcMachines : [];
     const hcList = rawHcList
-      .filter((m) => m && m.name && (!m.temporary || isLiveInboundReverseMachine(m, nowMs)))
+      .filter((m) => m && m.name && ((!m.temporary && !isInboundReverseMachine(m)) || isLiveInboundReverseMachine(m, nowMs)))
       .map(sanitizeInboundMachine);
     const hcByName = new Map(hcList.map((m) => [m.name, m]));
-    const slots = (machines() ?? []).filter((m) => m && m.name && (!m.temporary || hcByName.has(m.name)));
+    const slots = (machines() ?? []).filter((m) => m && m.name && ((!m.temporary && !isInboundReverseMachine(m)) || hcByName.has(m.name)));
     const slotByName = new Map(slots.map((s) => [s.name, s]));
 
     const names = new Set([...slotByName.keys(), ...hcByName.keys()]);
@@ -315,13 +316,14 @@ export class TopologyOverlay {
         : (slot ? slot.layout !== "unavailable" : false);
       const isTemporary = Boolean(hcInfo?.temporary ?? slot?.temporary);
       const isVia = Boolean(hcInfo?.via ?? slot?.via);
+      const isInbound = Boolean(hcInfo?.isInboundReversePeer || isInboundReverseMachine(hcInfo));
       return {
         name,
-        target: (isTemporary && isVia) ? "" : (hcInfo?.target ?? slot?.target ?? ""),
+        target: isInbound ? "" : (hcInfo?.target ?? slot?.target ?? ""),
         host: hcInfo?.host ?? slot?.host ?? "",
         via: isVia,
         temporary: isTemporary,
-        isInboundReversePeer: Boolean(hcInfo?.isInboundReversePeer || (isTemporary && isVia)),
+        isInboundReversePeer: isInbound,
         peerSig: hcInfo?.peerSig ?? null,
         id: hcInfo?.id ?? slot?.id ?? null,
         connected,
@@ -637,7 +639,7 @@ export class TopologyOverlay {
         const pair = `${n.key}->${targetKey}`;
         const isLiveNeighbor = nb.remoteState === "connected" || nb.remoteState === "connecting";
 
-        if (nb.temporary) {
+        if (nb.temporary || nb.isReversePeer || nb.peerSig?.peerId) {
           if (!isLiveNeighbor) continue;
           const expMs = nb.peerSig?.peerExpMs ?? null;
           if (expMs && expMs <= nowMs) continue;
