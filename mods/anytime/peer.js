@@ -220,6 +220,9 @@ export async function connectPeer({
   if (resp.ok && resp.link) {
     const prev = allPeers().filter((l) => l?.linkId !== resp.link.linkId);
     publishPeerList([resp.link, ...prev], peerState().daemonPid);
+  } else {
+    // Sync authoritative hub state in case a slow/timed-out connect is still settling or succeeded in background
+    await refreshPeers();
   }
   return resp;
 }
@@ -236,7 +239,7 @@ export async function refreshPeers() {
 // Disconnect peer link & remove temporary machine from consumer's hc
 export async function disconnectPeer(linkId) {
   if (!linkId) return { ok: false, error: "缺少 linkId" };
-  const resp = await runBridge(["disconnect", String(linkId)], 22000);
+  const resp = await runBridge(["disconnect", String(linkId)], 30000);
   if (resp.ok && resp.link) {
     const next = allPeers().map((l) => (l?.linkId === resp.link.linkId ? resp.link : l));
     publishPeerList(next, peerState().daemonPid);
@@ -245,7 +248,7 @@ export async function disconnectPeer(linkId) {
 }
 
 export async function disconnectAllPeers() {
-  const resp = await runBridge(["disconnect-all"], 25000);
+  const resp = await runBridge(["disconnect-all"], 35000);
   if (resp.ok && Array.isArray(resp.links)) {
     publishPeerList(resp.links, peerState().daemonPid);
   }

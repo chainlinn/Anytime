@@ -455,6 +455,7 @@ export class TopologyOverlay {
       (liveLinks ?? []).map((l) => `${l?.consumer?.machine ?? ""}->${l?.provider?.machine ?? ""}`),
     );
     const localPeerIds = new Set((liveLinks ?? []).map((l) => l?.linkId).filter(Boolean));
+    const nowMs = Date.now();
 
     for (const n of nodes) {
       if (n.key === "local") continue;
@@ -475,6 +476,8 @@ export class TopologyOverlay {
 
         if (nb.temporary) {
           if (!isLiveNeighbor) continue;
+          const expMs = nb.peerSig?.peerExpMs ?? null;
+          if (expMs && expMs <= nowMs) continue;
           existingDirected.add(pair);
           if (nb.remoteName) existingEdgeAlias.set(pair, nb.remoteName);
           if (localPeerPairs.has(pair) || (nb.peerSig?.peerId && localPeerIds.has(nb.peerSig.peerId))) continue;
@@ -495,15 +498,17 @@ export class TopologyOverlay {
             peerId: nb.peerSig?.peerId ?? null,
             hubCoreId,
             hubLabel,
-            expiresAt: nb.peerSig?.peerExpMs ?? null,
+            expiresAt: expMs,
             isAnytimePeer: Boolean(nb.peerSig?.peerId),
             connected: n.connected && isLiveNeighbor,
           });
           continue;
         }
 
-        existingDirected.add(pair);
-        if (nb.remoteName) existingEdgeAlias.set(pair, nb.remoteName);
+        if (n.connected && isLiveNeighbor) {
+          existingDirected.add(pair);
+          if (nb.remoteName) existingEdgeAlias.set(pair, nb.remoteName);
+        }
         if (structuralPairSet.has(pair) || seenCross.has(pair)) continue;
         seenCross.add(pair);
         realCrossEdges.push({
@@ -896,132 +901,6 @@ export class TopologyOverlay {
       .when(Boolean(this.error), (el) => el.child(div().truncate().text_size(10.5).text_color(t.blocked).child(this.error)));
   }
 
-  removeExternalPeer(ext, cx) {
-    if (!ext || !isValidHcName(ext.consumerMachine) || !isValidHcName(ext.alias)) return;
-    this.error = "";
-    this.notice = "";
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        // Ownership-guarded remote removal: verifies `ANYTIME_PEER_ID=<peerId>` (or `temporary == true`)
-        // on consumer before invoking `hc machine rm <alias> --json`.
-        const py = [
-          "import json, os, shutil, subprocess, sys",
-          "alias, peer_id = sys.argv[1], sys.argv[2]",
-          "hc = shutil.which('hc') or os.path.expanduser('~/.local/bin/hc')",
-          "ls = subprocess.run([hc, 'machine', 'ls', '--json'], capture_output=True, text=True, timeout=8)",
-          "if ls.returncode != 0: sys.exit(2)",
-          "items = json.loads(ls.stdout or '{}').get('machines') or []",
-          "ent = next((m for m in items if isinstance(m, dict) and m.get('name') == alias), None)",
-          "if ent is None: sys.exit(0)",
-          "tgt = str(ent.get('target') or '')",
-          "if peer_id and (f'ANYTIME_PEER_ID={peer_id}' not in tgt): sys.exit(3)",
-          "if not peer_id and not ent.get('temporary'): sys.exit(3)",
-          "rm = subprocess.run([hc, 'machine', 'rm', alias, '--json'], capture_output=True, text=True, timeout=8)",
-          "sys.exit(rm.returncode)",
-        ].join("\n");
-        const sq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
-        const sh = `PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" python3 -c ${sq(py)} ${sq(ext.alias)} ${sq(ext.peerId || "")}`;
-        const res = await exec("/bin/sh", ["-c", sh], { on: ext.consumerMachine, timeout: 12000 });
-        if (this.closed) return;
-        if (res.code === 0) {
-          this.selectedExtId = null;
-          this.notice = `已从 ${this.machineDisplayName(ext.consumerMachine)} 移除临时设备「${ext.alias}」`;
-          const mObj = (this.hcMachines ?? []).find((m) => m?.name === ext.consumerMachine);
-          if (mObj) {
-            const p = await probeParentDownstream(mObj, this.localCoreId, this.hcMachines, { allowViaReadOnly: true });
-            if (p?.status === "ok") setParentDiscoveryState(ext.consumerMachine, { ...p, at: Date.now() });
-          }
-        } else if (res.code === 3) {
-          this.error = `远端设备「${ext.alias}」归属已变更，已中止移除`;
-        } else {
-          this.error = `未能从 ${this.machineDisplayName(ext.consumerMachine)} 移除设备「${ext.alias}」`;
-        }
-      } catch {
-        if (!this.closed) this.error = "移除远端临时设备失败";
-      }
-      if (!this.closed) cx.notify();
-    });
-  }
-
-  renderExternalInspectorSheet(t, ext, fgHex, accentHex, monoFont) {
-    if (!ext) return null;
-    const consumerLabel = this.machineDisplayName(ext.consumerMachine);
-    const providerLabel = this.machineDisplayName(ext.providerMachine);
-    const remSec = ext.expiresAt ? Math.max(0, Math.floor((ext.expiresAt - Date.now()) / 1000)) : null;
-    const tone = ext.isAnytimePeer ? t.ansi6 : t.dim;
-    const isCopied = this.copiedLinkId === ext.extId;
-    const hubText = ext.hubLabel
-      ? `由 ${ext.hubLabel} 中枢建立 · 只读同步`
-      : (ext.isAnytimePeer ? "由其他端 Anytime 建立 · 只读同步" : "外部临时 HC 设备 · 只读同步");
-    const usageCmd = `hc machine ls && hc exec --on ${ext.alias} -- hostname`;
-
-    return v_flex()
-      .id("topo-ext-inspector-sheet")
-      .flex_none()
-      .h(this.error ? 114 : SHEET_HEIGHT)
-      .px(16)
-      .py(11)
-      .gap(8)
-      .bg(t.background)
-      .border_t(1)
-      .border_color(t.border)
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .child(h_flex().gap(8).items_center()
-        .child(div().size(7).rounded_full().flex_none().border(1.5).border_color(tone))
-        .child(div().text_size(12.5).font_semibold().text_color(t.foreground)
-          .child(`${consumerLabel} ──▶ ${providerLabel}`))
-        .child(div().px(7).py(1).rounded_full().bg(hex6(tone) + "1a").font_family(monoFont)
-          .text_size(10.5).font_medium().text_color(tone).child(`hc: ${ext.alias}`))
-        .when(remSec !== null, (el) => el.child(div().px(6.5).py(1).rounded_full().bg(fgHex + "09").font_family(monoFont)
-          .text_size(10.5).text_color(t.muted).child(`剩余 ${formatCountdown(remSec)}`)))
-        .child(div().flex_1())
-        .child(div().text_size(10.5).text_color(t.dim).child(hubText))
-        .child(div()
-          .id("topo-ext-close")
-          .size(22).rounded_full().flex().items_center().justify_center().cursor_pointer()
-          .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => { this.selectedExtId = null; cx.notify(); })
-          .child(svg(I("x")).size(10))))
-      .child(h_flex().gap(10).items_center()
-        .child(h_flex().gap(12).items_center().flex_1().min_w(0).font_family(monoFont).text_size(11).text_color(t.muted)
-          .child(`来源中枢 ${ext.hubLabel || "其他端"}`)
-          .child("生命周期由建立端管理"))
-        .child(h_flex().gap(6).items_center().flex_none()
-          .child(h_flex()
-            .id("topo-ext-copy")
-            .h(28).px(11).gap(5).rounded(7.5).items_center().cursor_pointer()
-            .bg(isCopied ? hex6(t.done) + "22" : accentHex + "20")
-            .border_1().border_color(isCopied ? hex6(t.done) + "55" : accentHex + "48")
-            .text_size(11.5).font_medium().text_color(isCopied ? t.done : t.accent)
-            .hover((s) => s.opacity(0.88))
-            .tooltip(`复制验证命令：${usageCmd}`)
-            .on_click((_e, cx) => {
-              cx.write_to_clipboard(usageCmd);
-              this.copiedLinkId = ext.extId;
-              const gen = ++this.copiedGen;
-              cx.timer.after(2000, (cx) => {
-                if (!this.closed && this.copiedGen === gen) {
-                  this.copiedLinkId = null;
-                  cx.notify();
-                }
-              });
-              cx.notify();
-            })
-            .child(isCopied ? "已复制 ✓" : "复制 hc 命令"))
-          .child(h_flex()
-            .id("topo-ext-remove")
-            .h(28).px(10).gap(5).rounded(7.5).items_center().cursor_pointer()
-            .bg(fgHex + "07")
-            .border_1().border_color(t.border)
-            .text_size(11).font_medium().text_color(t.muted)
-            .hover((s) => s.bg(hex6(t.blocked) + "18").border_color(hex6(t.blocked) + "44").text_color(t.blocked))
-            .tooltip(`仅从 ${consumerLabel} 强制移除该临时 HC 条目，不影响建立端进程`)
-            .on_click((_e, cx) => this.removeExternalPeer(ext, cx))
-            .child("移除远端条目"))))
-      .when(Boolean(this.error), (el) => el.child(div().truncate().text_size(10.5).text_color(t.blocked).child(this.error)));
-  }
-
   renderInspectorSheet(t, link, fgHex, accentHex, monoFont) {
     if (!link) return null;
     const consumerLabel = this.machineDisplayName(link.consumer?.machine);
@@ -1219,7 +1098,7 @@ export class TopologyOverlay {
             .border_1().border_color(t.border)
             .text_size(11).font_medium().text_color(t.muted)
             .hover((s) => s.bg(hex6(t.blocked) + "18").border_color(hex6(t.blocked) + "44").text_color(t.blocked))
-            .tooltip(`仅从 ${consumerLabel} 强制移除该临时 HC 条目，不影响建立端进程`)
+            .tooltip(`从 ${consumerLabel} 移除该临时 HC 条目，建立端将在约 10 秒内自动回收对应隧道`)
             .on_click((_e, cx) => this.removeExternalPeer(ext, cx))
             .child("移除远端条目"))))
       .when(Boolean(this.error), (el) => el.child(div().truncate().text_size(10.5).text_color(t.blocked).child(this.error)));

@@ -331,8 +331,10 @@ export function resolveScopeNeighborMap(scope, allLocalMachines = [], localCoreI
   const disc = (discState ?? relayDiscoveryState())?.[scope] ?? null;
   const rawNeighbors = Array.isArray(disc?.neighbors) ? disc.neighbors : [];
   const seenUnreg = new Set();
+  const nowMs = Date.now();
   for (const n of rawNeighbors) {
     if (!n || typeof n !== "object") continue;
+    if (n.temporary && n.peerSig?.peerExpMs && n.peerSig.peerExpMs <= nowMs) continue;
     let localKey;
     if (n.isLocalSelf || (localCoreId && n.id && n.id === localCoreId)) {
       localKey = null;

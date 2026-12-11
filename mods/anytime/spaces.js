@@ -41,7 +41,7 @@ import {
   setRelayIdDismissed,
   setRelayScope,
 } from "./relay.js";
-import { activePeers } from "./peer.js";
+import { activePeers, peerState, refreshPeers } from "./peer.js";
 import { TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 
 const MOD = "anytime";
@@ -407,8 +407,7 @@ function resolveScopeCardMeta({
   const peerHubId = scopePeerMeta?.peerSig?.peerHub ?? null;
   const isLocalOwned = Boolean(
     localPeerLink
-    || (localCoreId && peerHubId && peerHubId === localCoreId)
-    || peerHubId === "local",
+    || (localCoreId && peerHubId && peerHubId === localCoreId),
   );
   const activeJump = localPeerLink?.consumer?.jumpName || routeByName.get(activeScope)?.parentName || null;
   const providerJump = localPeerLink?.provider?.jumpName || (machineKey ? (routeByName.get(machineKey)?.parentName || null) : null);
@@ -1108,6 +1107,25 @@ export class SpaceList {
     cx.timer.every(250, (cx) => { if (window()?.visible) this.checkNew(cx); });
     cx.timer.every(3000, (cx) => { if (window()?.visible) this.refreshSummaries(cx); });
     cx.timer.after(500, (cx) => { if (window()?.visible) this.refreshSummaries(cx); });
+    cx.timer.after(1500, (cx) => { if (window()?.visible) this.syncPeerBadge(cx, true); });
+    cx.timer.every(5000, (cx) => {
+      if (!window()?.visible) return;
+      if (activePeers().length > 0 || peerState().daemonPid != null) this.syncPeerBadge(cx, false);
+    });
+  }
+
+  syncPeerBadge(cx, force = false) {
+    if (this._peerSyncInFlight) return;
+    if (!force && activePeers().length === 0 && peerState().daemonPid == null) return;
+    this._peerSyncInFlight = true;
+    cx.spawn(async (cx) => {
+      try {
+        await refreshPeers();
+      } catch {} finally {
+        this._peerSyncInFlight = false;
+        cx.notify();
+      }
+    });
   }
 
   save(key, value) {

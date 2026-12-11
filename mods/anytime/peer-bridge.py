@@ -585,6 +585,9 @@ deadline_sec = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 deadline = (time.monotonic() + deadline_sec) if deadline_sec > 0 else None
 armed_alias = None
 armed_owner = None
+patrol_enabled = False
+next_patrol = None
+PATROL_INTERVAL_SEC = 10.0
 cleaned_once = False
 
 def find_hc():
@@ -605,6 +608,30 @@ def is_owned(entry, owner_tag):
     if entry.get("temporary") is False or entry.get("via") is False:
         return False
     return False
+
+def check_alias_removed():
+    if not armed_alias or not armed_owner:
+        return False
+    hc_bin = find_hc()
+    if not hc_bin:
+        return False
+    try:
+        ls_res = subprocess.run(
+            [hc_bin, "machine", "ls", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+        if ls_res.returncode != 0:
+            return False
+        items = json.loads(ls_res.stdout or "{}").get("machines") or []
+        entry = next((m for m in items if isinstance(m, dict) and m.get("name") == armed_alias), None)
+        if entry is None:
+            return True
+        return not is_owned(entry, armed_owner)
+    except Exception:
+        return False
 
 def cleanup_alias():
     global cleaned_once
@@ -661,12 +688,26 @@ stdin_fd = sys.stdin.fileno()
 buf = b""
 try:
     while True:
+        now = time.monotonic()
         wait_to = 0.5
         if deadline is not None:
-            rem = deadline - time.monotonic()
+            rem = deadline - now
             if rem <= 0:
                 break
             wait_to = min(wait_to, rem)
+        if patrol_enabled and next_patrol is not None:
+            if now >= next_patrol:
+                next_patrol = now + PATROL_INTERVAL_SEC
+                if check_alias_removed():
+                    armed_alias = None
+                    armed_owner = None
+                    patrol_enabled = False
+                    cleaned_once = True
+                    sys.stdout.write("ANYTIME_WATCHDOG_PEER_GONE=1\n")
+                    sys.stdout.flush()
+                    break
+            else:
+                wait_to = min(wait_to, next_patrol - now)
         ready, _, _ = select.select([stdin_fd], [], [], max(0.05, wait_to))
         if stdin_fd in ready:
             chunk = os.read(stdin_fd, 4096)
@@ -681,11 +722,19 @@ try:
                     if parts and parts[0]:
                         armed_alias = parts[0]
                         armed_owner = parts[1].strip() if len(parts) > 1 else None
+                        patrol_enabled = False
+                        next_patrol = None
                         sys.stdout.write(f"ANYTIME_ARMED={armed_alias}\n")
                         sys.stdout.flush()
+                elif txt == "COMMIT":
+                    if armed_alias and armed_owner:
+                        patrol_enabled = True
+                        next_patrol = time.monotonic() + PATROL_INTERVAL_SEC
                 elif txt == "DISARM":
                     armed_alias = None
                     armed_owner = None
+                    patrol_enabled = False
+                    next_patrol = None
                 elif txt == "STOP":
                     raise SystemExit(0)
 except SystemExit:
@@ -745,10 +794,43 @@ def finish_child():
                 proc.stdin.close()
         except OSError:
             pass
-        # Give C's watchdog up to 4s to finish `hc machine rm` cleanly on EOF
-        end_w = time.monotonic() + 4.0
+        # Give C's watchdog up to 9s to finish `hc machine rm` cleanly on EOF (weak-network resilient)
+        # while forwarding any trailing stdout markers (e.g. ANYTIME_WATCHDOG_CLEANED=1) back to A.
+        end_w = time.monotonic() + 9.0
+        p_out = proc.stdout.fileno() if proc.stdout is not None else None
+        tail_buf = b""
         while proc.poll() is None and time.monotonic() < end_w:
-            time.sleep(0.05)
+            if p_out is not None:
+                try:
+                    ready, _, _ = select.select([p_out], [], [], 0.1)
+                except Exception:
+                    ready = []
+                if p_out in ready:
+                    try:
+                        chunk = os.read(p_out, 4096)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        p_out = None
+                    else:
+                        tail_buf += chunk
+                        while b"\n" in tail_buf:
+                            ln, tail_buf = tail_buf.split(b"\n", 1)
+                            sys.stdout.write(ln.decode("utf-8", errors="replace") + "\n")
+                            sys.stdout.flush()
+            else:
+                time.sleep(0.05)
+        if p_out is not None:
+            try:
+                rem = os.read(p_out, 8192)
+                if rem:
+                    tail_buf += rem
+            except OSError:
+                pass
+        if tail_buf:
+            for ln in tail_buf.decode("utf-8", errors="replace").splitlines():
+                sys.stdout.write(ln + "\n")
+            sys.stdout.flush()
         if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -846,12 +928,21 @@ finally:
 """
 
 
-def wait_for_pattern(proc: subprocess.Popen, streams, pattern: re.Pattern, timeout_sec: float):
+def wait_for_pattern(
+    proc: subprocess.Popen,
+    streams,
+    pattern: re.Pattern,
+    timeout_sec: float,
+    label: str = "SSH reverse port allocation",
+    cancel_check=None,
+):
     """Wait across one or more pipes for `pattern` match; returns (match, diag_lines)."""
     deadline = time.monotonic() + timeout_sec
     fds = {s.fileno(): b"" for s in streams if s is not None}
     diag = []
     while time.monotonic() < deadline:
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError(f"Cancelled while waiting for {label}")
         if proc.poll() is not None:
             for fd in list(fds.keys()):
                 try:
@@ -882,7 +973,7 @@ def wait_for_pattern(proc: subprocess.Popen, streams, pattern: re.Pattern, timeo
                     return m, diag
                 if txt:
                     diag.append(txt)
-    raise TimeoutError(f"Timed out waiting for SSH reverse port allocation: {' | '.join(diag[-3:])}")
+    raise TimeoutError(f"Timed out waiting for {label}: {' | '.join(diag[-3:])}")
 
 
 def terminate_proc_group(proc: subprocess.Popen, grace_sec: float = 2.0) -> bool:
@@ -1375,6 +1466,9 @@ class PeerLinkRecord:
                         )
                         if res.returncode == 0:
                             explicit_rm_ok = True
+                            disarm_watchdog = True
+                            with self._lock:
+                                self.remote_needs_cleanup = False
                     except Exception:
                         pass
 
@@ -1395,7 +1489,7 @@ class PeerLinkRecord:
                 except OSError:
                     pass
                 if was_armed and w_proc.stdout is not None:
-                    end_w = time.monotonic() + 3.5
+                    end_w = time.monotonic() + 9.0
                     buf = b""
                     fd = w_proc.stdout.fileno()
                     while time.monotonic() < end_w:
@@ -1675,10 +1769,11 @@ class PeerHubDaemon:
         # Single-line `--via` command (no embedded newlines) so `hc` stores & invokes it cleanly:
         # `sh -c '<via_cmd> "$1"' sh <remote-line>` passes `<port>` as argv[1], `<token>` as argv[2].
         b64_bridge = base64.b64encode(REMOTE_VIA_BRIDGE_PY.strip().encode("utf-8")).decode("ascii")
-        hub_tag = re.sub(r"[^A-Za-z0-9._-]", "", str(read_local_core_id() or ""))[:32] or "local"
+        raw_hub = re.sub(r"[^A-Za-z0-9._-]", "", str(read_local_core_id() or ""))[:64]
+        hub_part = f"ANYTIME_PEER_HUB={raw_hub} " if raw_hub else ""
         exp_tag = int(rec.expires_at_wall) if rec.expires_at_wall else 0
         via_cmd = (
-            f"{rec.owner_tag} ANYTIME_PEER_HUB={hub_tag} ANYTIME_PEER_EXP={exp_tag} "
+            f"{rec.owner_tag} {hub_part}ANYTIME_PEER_EXP={exp_tag} "
             f'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" '
             f'python3 -u -c "import base64;exec(base64.b64decode(\'{b64_bridge}\'))" '
             f"{rec.remote_port} {shlex.quote(rec.token)}"
@@ -1689,7 +1784,7 @@ class PeerHubDaemon:
             f'"$p" machine add --temp --name {shlex.quote(rec.alias)} --via {shlex.quote(via_cmd)} --json'
         )
 
-        # Arm remote watchdog (with unique owner tag!) and mark cleanup required BEFORE invoking
+        # Arm remote watchdog (with unique owner tag!) and wait for `ANYTIME_ARMED=` ack BEFORE invoking
         # `hc machine add` so uncertain/aborted adds clean up OUR entry without ever touching a foreign alias.
         with rec._lock:
             if rec._cancelled:
@@ -1700,6 +1795,15 @@ class PeerHubDaemon:
             try:
                 w_proc.stdin.write(f"ARM {rec.alias} {rec.owner_tag}\n".encode("utf-8"))
                 w_proc.stdin.flush()
+                if w_proc.stdout is not None:
+                    wait_for_pattern(
+                        w_proc,
+                        [w_proc.stdout],
+                        re.compile(r"ANYTIME_ARMED="),
+                        6.0,
+                        label="remote watchdog ARM ack",
+                        cancel_check=lambda: rec._cancelled,
+                    )
                 with rec._lock:
                     rec.watchdog_armed = True
             except OSError:
@@ -1764,6 +1868,15 @@ class PeerHubDaemon:
 
         if expected_provider_id and added.get("id") and added.get("id") != expected_provider_id:
             raise RuntimeError("Peer core ID mismatch after registration; automatically removed")
+
+        # Enable remote watchdog's lightweight local ownership patrol now that the alias is live on consumer X,
+        # so out-of-band removal by another Anytime client cleanly collapses our reverse SSH tunnel & UI state.
+        if w_proc and w_proc.stdin and not w_proc.stdin.closed:
+            try:
+                w_proc.stdin.write(b"COMMIT\n")
+                w_proc.stdin.flush()
+            except OSError:
+                pass
 
     def connect_peer(self, payload: dict) -> dict:
         self.touch()
@@ -2156,14 +2269,16 @@ def rpc_call(req: dict, auto_start: bool = False, timeout: float = 45.0) -> dict
 
     try:
         return try_once()
+    except (socket.timeout, TimeoutError):
+        # NEVER auto-retry a timed-out RPC (especially `connect`) — the hub daemon may still be settling it!
+        return {"ok": False, "error": f"peer bridge RPC timed out after {int(timeout)}s"}
     except (FileNotFoundError, ConnectionRefusedError):
         if not auto_start:
             if req.get("op") == "list":
                 return {"ok": True, "daemonPid": None, "links": []}
             return {"ok": False, "error": "peer bridge hub daemon is not running"}
     except OSError as e:
-        if not auto_start:
-            return {"ok": False, "error": f"control socket error: {e}"}
+        return {"ok": False, "error": f"control socket error: {e}"}
 
     ensure_private_dir(STATE_DIR)
     start_lock_path = os.path.join(STATE_DIR, "hub.start.lock")
@@ -2171,8 +2286,12 @@ def rpc_call(req: dict, auto_start: bool = False, timeout: float = 45.0) -> dict
     try:
         try:
             return try_once()
-        except (FileNotFoundError, ConnectionRefusedError, OSError):
+        except (socket.timeout, TimeoutError):
+            return {"ok": False, "error": f"peer bridge RPC timed out after {int(timeout)}s"}
+        except (FileNotFoundError, ConnectionRefusedError):
             pass
+        except OSError as e:
+            return {"ok": False, "error": f"control socket error: {e}"}
 
         subprocess.Popen(
             [sys.executable, os.path.abspath(__file__), "_serve"],
