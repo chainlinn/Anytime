@@ -463,7 +463,7 @@ export class TopologyOverlay {
       for (const nb of nbs) {
         if (!nb) continue;
         let targetKey = null;
-        if (nb.isLocalSelf || nb.localKey === null || (this.localCoreId && nb.id === this.localCoreId)) {
+        if (nb.isLocalSelf || (this.localCoreId && nb.id === this.localCoreId)) {
           targetKey = "local";
         } else if (nb.id && byCoreId.has(nb.id)) {
           targetKey = byCoreId.get(nb.id);
