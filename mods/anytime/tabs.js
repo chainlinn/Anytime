@@ -96,6 +96,12 @@ export class AnytimeTabs {
           else if (cmd === "settings.models") openOverlay({ mod: MOD, kind: "popup", frame: "none", width: 492, height: 340, props: { spacesSettings: true, openModelSubmenu: true } });
           else if (cmd === "topology") openOverlay({ mod: MOD, kind: "dialog", frame: "none", width: TOPOLOGY_WIDTH, height: TOPOLOGY_HEIGHT, props: { topology: true } });
           else if (typeof cmd === "string" && cmd.startsWith("topology.")) openOverlay({ mod: MOD, kind: "dialog", frame: "none", width: TOPOLOGY_WIDTH, height: TOPOLOGY_HEIGHT, props: { topology: true, preselect: cmd.slice(9) || "local" } });
+          else if (cmd === "timeline") {
+            const r = layout();
+            const p = findNode(r, "panel"), b = findNode(r, "panel-body");
+            const cur = shownPanel(p, b);
+            this.showPanel(cur === "timeline" ? null : "timeline", cx);
+          }
           else if (cmd === "scope.local") setRelayScope(null);
           else if (typeof cmd === "string" && cmd.startsWith("scope.")) setRelayScope(cmd.slice(6) || null);
         }
@@ -319,7 +325,7 @@ export class AnytimeTabs {
   }
 
   savePanel(space, value) {
-    if (value === "chat") return; // Chat is global across Spaces, never overwrites per-Space Files/Changes memory
+    if (value === "chat" || value === "timeline") return; // Global across Spaces, never overwrites per-Space Files/Changes memory
     const panels = savedPanels();
     if (checking() || panels[space] === value) return;
     localStorage.setItem("tabs.panels", JSON.stringify({ ...panels, [space]: value }));
@@ -342,7 +348,7 @@ export class AnytimeTabs {
   }
 
   choosePanel(space, value, cx) {
-    if (space && value !== "chat") this.savePanel(space.id, value);
+    if (space && value !== "chat" && value !== "timeline") this.savePanel(space.id, value);
     this.showPanel(value, cx);
   }
 
@@ -389,7 +395,7 @@ export class AnytimeTabs {
       const switching = this.space !== undefined;
       this.space = space.id;
       this.pending = null;
-      if (now === "chat") return;
+      if (now === "chat" || now === "timeline") return;
       const want = enabled.includes(stored) ? stored : null;
       if (switching && want !== now) {
         this.showPanel(want, cx);
@@ -398,7 +404,7 @@ export class AnytimeTabs {
     }
     if (this.pending && this.pending.want !== now) return;
     this.pending = null;
-    if (now === "chat") return;
+    if (now === "chat" || now === "timeline") return;
     if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
       this.savePanel(space.id, now);
     }
@@ -646,6 +652,7 @@ export class AnytimeTabs {
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center().gap(2)
         .when(panelIcons, (el) => el.child(panelButton("chat", "Chat", `mods/${MOD}/icons/chat.svg`, pendingCount, blockedCount > 0)))
+        .when(panelIcons, (el) => el.child(panelButton("timeline", "Timeline", `mods/${MOD}/icons/timeline.svg`)))
         .when(panelIcons && enabled.includes("files"), (el) => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), (el) => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
         .when(w?.buttons, (el) => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()

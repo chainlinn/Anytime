@@ -9,6 +9,7 @@ import { activePeers } from "./peer.js";
 import { TopologyOverlay, TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 import { AnytimeTabs } from "./tabs.js";
 import { DispatchChat } from "./chat.js";
+import { TimelinePanel } from "./timeline.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 
 export default class SheetSide extends View {
@@ -56,11 +57,14 @@ export default class SheetSide extends View {
       this.tabs = new AnytimeTabs(cx);
     } else if (this.part === "chat") {
       this.chat = new DispatchChat(cx, persist);
+    } else if (this.part === "timeline") {
+      this.timeline = new TimelinePanel(cx, persist);
     }
   }
 
   close() {
     this.chat?.close?.();
+    this.timeline?.close?.();
     this.topology?.close?.();
   }
 
@@ -391,6 +395,7 @@ export default class SheetSide extends View {
     if (this.menu) return this.menu.render(t);
     if (this.tabs) return this.tabs.render(t, cx);
     if (this.chat) return this.chat.render(t, cx);
+    if (this.timeline) return this.timeline.render(t, cx);
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
     const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;

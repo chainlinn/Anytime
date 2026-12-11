@@ -19,6 +19,11 @@
       "title": "HC network topology & reverse discovery",
       "command": "anytime.topology",
       "words": "topology mesh network hc peer reverse bridge discover"
+    },
+    {
+      "title": "Toggle session timeline & brief",
+      "command": "anytime.timeline",
+      "words": "timeline history brief transcript session turns"
     }
   ]
 }

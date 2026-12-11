@@ -426,6 +426,17 @@
                               "bare": true
                             }
                           }
+                        },
+                        {
+                          "id": "timeline",
+                          "type": "block",
+                          "content": {
+                            "mod": "anytime",
+                            "props": {
+                              "part": "timeline",
+                              "bare": true
+                            }
+                          }
                         }
                       ]
                     }
