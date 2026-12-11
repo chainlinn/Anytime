@@ -335,13 +335,12 @@ export function resolveScopeNeighborMap(scope, allLocalMachines = [], localCoreI
   for (const n of rawNeighbors) {
     if (!n || typeof n !== "object") continue;
     if (n.temporary && n.peerSig?.peerExpMs && n.peerSig.peerExpMs <= nowMs) continue;
+    // Herdr shared state can store an unmatched localKey as null. Match self by core identity.
     let localKey;
     if (n.isLocalSelf || (localCoreId && n.id && n.id === localCoreId)) {
       localKey = null;
     } else if (n.id && localById.has(n.id)) {
       localKey = localById.get(n.id).name;
-    } else if (n.localKey === null) {
-      localKey = null;
     } else if (typeof n.localKey === "string" && localByName.has(n.localKey)) {
       localKey = n.localKey;
     } else {
