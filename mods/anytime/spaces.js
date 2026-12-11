@@ -23,6 +23,7 @@ import {
   AUTO_CONNECT_FAIL_COOLDOWN_MS,
   DISCOVERY_TTL_MS,
   allScopeTargets,
+  cleanupBridgedMachines,
   directScopeRoots,
   disconnectRelayMachine,
   dismissedRelayIds,
@@ -45,6 +46,7 @@ import {
   setParentDiscoveryState,
   setRelayAutoDiscover,
   setRelayIdDismissed,
+  setRelayRoute,
   setRelayScope,
 } from "./relay.js";
 import { activePeers, peerState, refreshPeers } from "./peer.js";
@@ -761,6 +763,7 @@ export class SpacesSettingsMenu {
   render(t) {
     const current = activeSummaryModel();
     const autoDiscover = relayAutoDiscover();
+    const isCleaningBridged = Boolean(shared("relay.cleaning"));
     const dark = luminance(t?.popover) < 0.2;
     const monoFont = settings()?.font_family ?? "JetBrains Mono";
     const fgBase = typeof t?.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
@@ -833,7 +836,11 @@ export class SpacesSettingsMenu {
         "ss-auto-discover",
         I("relay"),
         "自动发现主机",
-        toggleSwitch(autoDiscover),
+        h_flex().gap(6).items_center().flex_none()
+          .when(isCleaningBridged, (el) => el.child(
+            div().flex_none().font_family(monoFont).text_size(11).text_color(t.accent).child("清理中…"),
+          ))
+          .child(toggleSwitch(autoDiscover)),
         {
           onHover: (over, cx) => { if (over) closeSubmenu(cx); },
           onClick: (_e, cx) => {
@@ -1067,10 +1074,12 @@ export class SpaceList {
     this.localCoreId = null;
     this.discoveryInFlight = new Set();
     this.autoBridgeInFlight = new Set();
+    this.cleanupBridgedInFlight = false;
     this.connectingRelayIds = new Set();
     this.bridgeFailCooldown = new Map();
     this.lastRelayRefreshToken = Number(shared("relay.refresh") ?? 0);
     this.lastRelayRescanToken = Number(shared("relay.rescan") ?? 0);
+    this.lastRelayCleanupToken = Number(shared("relay.cleanup") ?? 0);
     this.lastSeenScope = relayScope();
     // Hydrate persisted relay routes & auto-discover flag from localStorage into shared state on boot
     const bootRoutes = relayRoutes();
@@ -2001,6 +2010,11 @@ export class SpaceList {
       const cur = relayScope();
       if (cur) this.ensureScopeDiscovery(cur, cx, true, true);
     }
+    const cleanupTok = Number(shared("relay.cleanup") ?? 0);
+    if (cleanupTok !== this.lastRelayCleanupToken && !this.cleanupBridgedInFlight) {
+      this.lastRelayCleanupToken = cleanupTok;
+      if (!relayAutoDiscover()) this.cleanupAllBridgedMachines(cx);
+    }
     const scope = relayScope();
     if (scope !== this.lastSeenScope) {
       this.lastSeenScope = scope;
@@ -2091,10 +2105,12 @@ export class SpaceList {
     cx.spawn(async (cx) => {
       try {
         for (let i = 0; i < queue.length; i++) {
+          if (!relayAutoDiscover()) break;
           const item = queue[i];
           const failKey = `${scope}:${item.id}`;
           // Re-check latest local machines before each sequential registration
           const allLocal = (await readAllLocalMachines()) ?? this.machines;
+          if (!relayAutoDiscover()) break;
           if (allLocal.some((m) => m.id && m.id === item.id)) continue;
 
           this.connectingRelayIds.add(item.id);
@@ -2103,6 +2119,12 @@ export class SpaceList {
           try {
             const res = await registerRelayMachine(parentMachine, item, allLocal);
             if (res.ok) {
+              if (!relayAutoDiscover()) {
+                await hc(["machine", "rm", res.localName, "--json"]);
+                setRelayRoute(res.localName, null);
+                this.refreshMachines(cx);
+                break;
+              }
               const cur = relayDiscoveryState()[scope];
               if (cur?.items) {
                 setParentDiscoveryState(scope, {
@@ -2119,10 +2141,71 @@ export class SpaceList {
             this.connectingRelayIds.delete(item.id);
             cx.notify();
           }
+          if (!relayAutoDiscover()) break;
           if (i < queue.length - 1) await waitMs(cx, 250);
         }
       } finally {
         this.autoBridgeInFlight.delete(scope);
+      }
+    });
+  }
+
+  cleanupAllBridgedMachines(cx) {
+    if (checking() || !this.persist || this.cleanupBridgedInFlight) return;
+    this.cleanupBridgedInFlight = true;
+    setShared("relay.cleaning", true);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await cleanupBridgedMachines();
+        const removed = Array.isArray(res?.removed) ? res.removed : [];
+        const failed = Array.isArray(res?.failed) ? res.failed : [];
+        if (removed.length > 0) {
+          let recChanged = false;
+          for (const name of removed) {
+            if (Object.hasOwn(this.reconnecting, name)) {
+              delete this.reconnecting[name];
+              recChanged = true;
+            }
+          }
+          if (recChanged) this.save("machines.reconnecting", this.reconnecting);
+          this.bridgeFailCooldown.clear();
+          if (removed.includes(relayScope())) setRelayScope(null);
+        }
+        if (failed.length > 0) {
+          notify({
+            title: "部分借道机清理失败",
+            body: `已清理 ${removed.length} 台，失败 ${failed.length} 台：${failed.map((f) => f.name).join("、")}`,
+            level: "warning",
+            timeout: 5000,
+          });
+        } else if (!res?.ok && res?.error) {
+          notify({
+            title: "借道机清理失败",
+            body: res.error,
+            level: "warning",
+            timeout: 4000,
+          });
+        } else if (removed.length > 0 && !res?.aborted) {
+          notify({
+            title: "已关闭自动发现主机",
+            body: `已清理 ${removed.length} 台借道机`,
+            level: "info",
+            timeout: 3000,
+          });
+        }
+        this.refreshMachines(cx);
+      } catch (e) {
+        notify({
+          title: "借道机清理失败",
+          body: String(e?.message ?? e ?? "清理失败"),
+          level: "warning",
+          timeout: 4000,
+        });
+      } finally {
+        this.cleanupBridgedInFlight = false;
+        setShared("relay.cleaning", false);
+        cx.notify();
       }
     });
   }
@@ -4721,8 +4804,9 @@ export class SpaceList {
     }
 
     // In a remote scope (e.g. `company` / `cloud-dev`), gracefully render pending auto-bridge rows
-    // or read-only 2nd/3rd-hop unregistered 1st-hop neighbors (visible without recursive auto-bridging)
-    if (!collapsed && !filtering && activeScope) {
+    // or read-only 2nd/3rd-hop unregistered 1st-hop neighbors (visible without recursive auto-bridging).
+    // Hidden completely when Auto-Discover is turned off so cleaned bridged hosts don't linger as "准备连接…".
+    if (!collapsed && !filtering && activeScope && relayAutoDiscover()) {
       const disc = discAll[activeScope] ?? null;
       const registeredIds = new Set(this.machines.map((k) => k.id).filter(Boolean));
       const dismissed = dismissedRelayIds();

@@ -44,6 +44,7 @@ export function relayAutoDiscover() {
 }
 
 export function setRelayAutoDiscover(enabled, persist = true) {
+  const prev = relayAutoDiscover();
   const next = Boolean(enabled);
   setShared("relay.autoDiscover", next);
   if (persist) {
@@ -51,7 +52,11 @@ export function setRelayAutoDiscover(enabled, persist = true) {
       if (typeof localStorage !== "undefined") localStorage.setItem(AUTO_DISCOVER_LS_KEY, String(next));
     } catch {}
   }
-  if (next) setShared("relay.rescan", Date.now());
+  if (next) {
+    setShared("relay.rescan", Math.max(Date.now(), Number(shared("relay.rescan") ?? 0) + 1));
+  } else if (persist && prev !== false) {
+    setShared("relay.cleanup", Math.max(Date.now(), Number(shared("relay.cleanup") ?? 0) + 1));
+  }
 }
 
 function readStoredRoutes() {
@@ -727,6 +732,84 @@ export async function registerRelayMachine(parentMachine, item, allLocalMachines
   setRelayRoute(localName, route);
   setRelayIdDismissed(route.expectedCoreId, false);
   return { ok: true, localName, machine: added, route };
+}
+
+export function isManagedBridgedMachine(machine) {
+  if (!machine?.name) return false;
+  if (machine.temporary || isInboundReverseMachine(machine)) return false;
+  return Boolean(machine.via && parseRelayViaTarget(machine.target));
+}
+
+export async function cleanupBridgedMachines() {
+  const allLocal = await readAllLocalMachines();
+  if (!allLocal) return { ok: false, removed: [], failed: [], aborted: false, error: "无法读取本机主机列表" };
+
+  const targets = allLocal.filter((m) => isManagedBridgedMachine(m));
+  const removed = [];
+  const failed = [];
+  let aborted = false;
+
+  for (const m of targets) {
+    if (relayAutoDiscover()) {
+      aborted = true;
+      break;
+    }
+    const res = await hc(["machine", "rm", m.name, "--json"]);
+    if (res.code === 0) {
+      removed.push(m.name);
+    } else {
+      failed.push({ name: m.name, error: parseHcErr(res) });
+    }
+  }
+
+  // Re-verify any failed removals in case they disappeared concurrently
+  if (failed.length > 0) {
+    const after = await readAllLocalMachines();
+    if (after) {
+      const stillPresent = new Set(after.map((m) => m?.name).filter(Boolean));
+      for (let i = failed.length - 1; i >= 0; i--) {
+        if (!stillPresent.has(failed[i].name)) {
+          removed.push(failed[i].name);
+          failed.splice(i, 1);
+        }
+      }
+    }
+  }
+
+  // Reconcile stored relay routes (remove cleaned & stale entries without touching dismissedRelayIds)
+  const removedSet = new Set(removed);
+  const remainingNames = new Set(
+    allLocal
+      .map((m) => m?.name)
+      .filter((n) => n && !removedSet.has(n)),
+  );
+  const routes = { ...relayRoutes() };
+  let routesChanged = false;
+  for (const key of Object.keys(routes)) {
+    if (removedSet.has(key) || !remainingNames.has(key)) {
+      delete routes[key];
+      routesChanged = true;
+    }
+  }
+  if (routesChanged) saveRelayRoutes(routes);
+
+  // Clear auto-bridge items for removed bridged machines (preserving read-only `neighbors` for known peers)
+  if (removedSet.size > 0) {
+    const disc = relayDiscoveryState();
+    let discChanged = false;
+    const nextDisc = { ...disc };
+    for (const [parentName, entry] of Object.entries(disc)) {
+      if (!entry || !Array.isArray(entry.items) || entry.items.length === 0) continue;
+      const nextItems = entry.items.filter((item) => !item?.localName || !removedSet.has(item.localName));
+      if (nextItems.length !== entry.items.length) {
+        nextDisc[parentName] = { ...entry, items: nextItems };
+        discChanged = true;
+      }
+    }
+    if (discChanged) setShared("relay.discovery", nextDisc);
+  }
+
+  return { ok: failed.length === 0, removed, failed, aborted };
 }
 
 export async function disconnectRelayMachine(localName, expectedCoreId = null) {
