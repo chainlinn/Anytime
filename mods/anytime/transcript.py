@@ -311,26 +311,62 @@ def open_fd_paths(pids: list) -> list:
 
 
 def process_start_ms(pid) -> int:
-    """Return process launch epoch in ms (0 if unavailable)."""
+    """Return process launch epoch in ms (0 if unavailable). Locale-safe on Linux & macOS."""
     try:
         pi = int(pid)
         if pi <= 1:
             return 0
     except Exception:
         return 0
+    if sys.platform.startswith("linux"):
+        try:
+            st = os.stat(f"/proc/{pi}")
+            return int(st.st_ctime * 1000)
+        except Exception:
+            pass
     try:
+        env = dict(os.environ, LC_ALL="C", LANG="C")
         r = subprocess.run(
             ["ps", "-o", "lstart=", "-p", str(pi)],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            env=env,
             timeout=1.0,
         )
         s = (r.stdout or "").strip()
         if s:
-            # Example: 'Fri Dec 11 09:40:52 2026'
             dt = datetime.strptime(s, "%a %b %d %H:%M:%S %Y")
             return int(dt.timestamp() * 1000)
+    except Exception:
+        pass
+    return 0
+
+
+def parent_pid_of(pid: int) -> int:
+    if pid <= 1:
+        return 0
+    if sys.platform.startswith("linux"):
+        try:
+            stat = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace").read()
+            rp = stat.rfind(")")
+            if rp > 0:
+                parts = stat[rp + 2 :].split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1])
+        except Exception:
+            pass
+    try:
+        r = subprocess.run(
+            ["ps", "-o", "ppid=", "-p", str(pid)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=0.8,
+        )
+        s = (r.stdout or "").strip()
+        if s.isdigit():
+            return int(s)
     except Exception:
         pass
     return 0
@@ -353,6 +389,77 @@ def child_pids_of(pid) -> list:
     except Exception:
         pass
     return []
+
+
+def process_tree_pids(pid, root_pid) -> list:
+    """Collect fg pid, ancestors up to root_pid, and direct children of pid/root_pid (handles subcommands)."""
+    out = []
+
+    def add(v):
+        try:
+            iv = int(v)
+            if iv > 1 and iv not in out:
+                out.append(iv)
+        except Exception:
+            pass
+
+    add(pid)
+    # Walk up parent chain from fg pid toward root_pid (max 4 hops) so agent PID is found even during bash subcommands
+    cur = out[0] if out else 0
+    r_int = int(root_pid) if str(root_pid or "").isdigit() else 0
+    for _ in range(4):
+        if cur <= 1 or (r_int and cur == r_int):
+            break
+        pp = parent_pid_of(cur)
+        if pp <= 1 or pp in out:
+            break
+        add(pp)
+        cur = pp
+    add(root_pid)
+    for base_p in list(out[:3]):
+        for cp in child_pids_of(base_p):
+            add(cp)
+            if len(out) >= 10:
+                return out
+    return out[:10]
+
+
+def verify_pinned_path(fp: dict, allowed_root: str):
+    pp = str(fp.get("pinnedPath") or "").strip()
+    if not pp:
+        return None
+    nr = norm_path(allowed_root)
+    np = norm_path(pp)
+    if nr and np.startswith(nr + "/") and os.path.isfile(np):
+        return np
+    return None
+
+
+def preview_first_user(path: str, adapter: str) -> str:
+    """Quick bounded preview from head/tail for unbound candidate picker."""
+    try:
+        objs, _, _ = read_jsonl_window(path, 48 * 1024)
+        for o in reversed(objs):
+            if not isinstance(o, dict):
+                continue
+            if adapter == "pi" and o.get("type") == "message":
+                m = o.get("message") or {}
+                if m.get("role") == "user":
+                    txt = clean_text(extract_text_from_result(m.get("content")), 48)
+                    if txt:
+                        return txt
+            elif adapter == "claude" and o.get("type") == "user" and not o.get("isMeta") and not o.get("isSidechain"):
+                m = o.get("message") or {}
+                txt = clean_text(extract_text_from_result(m.get("content")), 48)
+                if txt:
+                    return txt
+            elif adapter == "antigravity" and o.get("type") == "USER_INPUT":
+                txt = clean_text(o.get("content") or "", 48)
+                if txt and not txt.startswith("/name "):
+                    return txt
+    except Exception:
+        pass
+    return ""
 
 
 # ---------------- Binding ----------------
@@ -378,6 +485,18 @@ def bind_claude(fp: dict):
                     return p
         hits = glob.glob(os.path.join(proj_root, "*", f"{sid}.jsonl"))
         return hits[0] if hits else None
+
+    def locate_by_prefix(prefix: str):
+        if not prefix or len(prefix) < 7 or not re.match(r"^[0-9a-fA-F-]+$", prefix) or not os.path.isdir(proj_root):
+            return None
+        hits = []
+        if cwd:
+            for enc in (cwd.replace("/", "-"), re.sub(r"[/_. ]", "-", cwd)):
+                hits.extend(glob.glob(os.path.join(proj_root, enc, f"{prefix}*.jsonl")))
+        if not hits:
+            hits = glob.glob(os.path.join(proj_root, "*", f"{prefix}*.jsonl"))
+        hits = [h for h in dict.fromkeys(hits) if not os.path.basename(h).startswith("agent-")]
+        return hits[0] if len(hits) == 1 else None
 
     def follow_continuation(path: str, sid: str, hint_cwd: str = ""):
         seen = {sid}
@@ -414,16 +533,15 @@ def bind_claude(fp: dict):
             cur_p, cur_sid = cand, next_sid
         return cur_p, cur_sid
 
-    # 1. Exact PID session registry (~/.claude/sessions/<pid>.json; checks fg pid, root pid, direct children)
-    cand_pids = []
-    for p in (pid, root_pid):
-        if p and p not in cand_pids:
-            cand_pids.append(p)
-    if pid:
-        for cp in child_pids_of(pid):
-            if cp not in cand_pids:
-                cand_pids.append(cp)
-    for cpid in cand_pids:
+    # 0. Local-only manual pin (if user clicked a candidate for this terminal incarnation)
+    pinned = verify_pinned_path(fp, proj_root)
+    if pinned:
+        sid = os.path.basename(pinned)[:-6]
+        pinned, sid = follow_continuation(pinned, sid, cwd)
+        return {"path": pinned, "sessionId": sid, "sessionTitle": "", "binding": "verified", "reason": "local_pin"}
+
+    # 1. Exact PID session registry (~/.claude/sessions/<pid>.json across full fg/ancestor/root-child tree)
+    for cpid in process_tree_pids(pid, root_pid):
         reg_path = os.path.expanduser(f"~/.claude/sessions/{cpid}.json")
         if os.path.isfile(reg_path):
             try:
@@ -445,13 +563,21 @@ def bind_claude(fp: dict):
             except Exception:
                 pass
 
-    # 2. Explicit argv session ID
+    # 2. Explicit argv session ID (`--session-id`, `--resume`, or `claude attach <id-prefix>`)
     arg_sid = parse_argv_value(argv, ("--session-id", "--resume", "-r"))
     if arg_sid and (UUID_RE.match(arg_sid) or len(arg_sid) >= 16):
         p = locate_by_id(arg_sid, cwd)
         if p:
             p, arg_sid = follow_continuation(p, arg_sid, cwd)
             return {"path": p, "sessionId": arg_sid, "sessionTitle": "", "binding": "verified", "reason": "claude_argv_id"}
+    for i, tok in enumerate(argv[:-1]):
+        if tok == "attach":
+            pref = str(argv[i + 1]).strip()
+            p = locate_by_id(pref, cwd) or locate_by_prefix(pref)
+            if p:
+                sid = os.path.basename(p)[:-6]
+                p, sid = follow_continuation(p, sid, cwd)
+                return {"path": p, "sessionId": sid, "sessionTitle": "", "binding": "verified", "reason": "claude_argv_attach"}
 
     # 3. Conservative heuristic in exact encoded cwd directory
     if not cwd or not os.path.isdir(proj_root):
@@ -487,7 +613,11 @@ def bind_claude(fp: dict):
             return {"path": top_p, "sessionId": os.path.basename(top_p)[:-6], "sessionTitle": "", "binding": "tentative", "reason": "claude_status_time"}
     if top_mt - sec_mt >= 120_000 and (created_ms <= 0 or top_mt >= created_ms - 300_000):
         return {"path": top_p, "sessionId": os.path.basename(top_p)[:-6], "sessionTitle": "", "binding": "tentative", "reason": "claude_recent_unique"}
-    return {"path": None, "binding": "unbound", "reason": "claude_ambiguous"}
+    cands = [
+        {"sessionId": os.path.basename(p)[:-6], "path": p, "label": preview_first_user(p, "claude") or os.path.basename(p)[:-6][:12], "updatedAt": mt}
+        for mt, p in files[:5]
+    ]
+    return {"path": None, "binding": "unbound", "reason": "claude_ambiguous", "candidates": cands}
 
 
 def read_pi_session_name(path: str) -> str:
@@ -533,7 +663,13 @@ def bind_pi(fp: dict):
                 return p
         return None
 
-    # 1. Explicit `--session` / `--session-id` (NEVER `--resume` or `--fork`!)
+    # 0. Local-only manual pin (zero remote intrusion)
+    pinned = verify_pinned_path(fp, sess_root)
+    if pinned:
+        hdr = read_first_json(pinned) or {}
+        return {"path": pinned, "sessionId": str(hdr.get("id") or os.path.basename(pinned)[:-6]), "sessionTitle": "", "binding": "verified", "reason": "local_pin"}
+
+    # 1. Explicit `--session` / `--session-id` (NEVER `--resume` or `--fork` as direct path!)
     arg_s = parse_argv_value(argv, ("--session", "--session-id"))
     if arg_s:
         exp = os.path.expanduser(arg_s)
@@ -565,17 +701,25 @@ def bind_pi(fp: dict):
             continue
         if norm_path(hdr.get("cwd") or "") == cwd:
             cts = parse_iso_ms(hdr.get("timestamp"))
-            matched.append((mt, cts, p, str(hdr.get("id") or os.path.basename(p)[:-6])))
+            parent_sess = norm_path(hdr.get("parentSession") or "")
+            matched.append((mt, cts, p, str(hdr.get("id") or os.path.basename(p)[:-6]), parent_sess))
     if not matched:
         return {"path": None, "binding": "unbound", "reason": "pi_no_cwd_match"}
     if len(matched) == 1:
-        _, _, p, sid = matched[0]
+        _, _, p, sid, _ = matched[0]
         return {"path": p, "sessionId": sid, "sessionTitle": "", "binding": "tentative", "reason": "pi_sole_cwd"}
+
+    # 2b. Zero-intrusion `--fork <source>` parentSession header match!
+    fork_src = norm_path(parse_argv_value(argv, ("--fork",)))
+    if fork_src:
+        fork_hits = [(mt, p, sid) for mt, _, p, sid, ps in matched if ps and ps == fork_src]
+        if len(fork_hits) == 1:
+            return {"path": fork_hits[0][1], "sessionId": fork_hits[0][2], "sessionTitle": "", "binding": "verified", "reason": "pi_fork_parent"}
 
     # 3. Zero-intrusion process launch time match (header.timestamp ≈ pi process start ±15s)
     pstart = process_start_ms(pid)
     if pstart > 0:
-        near = sorted([(abs(cts - pstart), p, sid) for _, cts, p, sid in matched if cts > 0], key=lambda x: x[0])
+        near = sorted([(abs(cts - pstart), p, sid) for _, cts, p, sid, _ in matched if cts > 0], key=lambda x: x[0])
         if near and near[0][0] <= 15_000 and (len(near) == 1 or near[1][0] >= near[0][0] + 45_000):
             return {"path": near[0][1], "sessionId": near[0][2], "sessionTitle": "", "binding": "tentative", "reason": "pi_proc_start"}
 
@@ -589,7 +733,7 @@ def bind_pi(fp: dict):
                 name_hints.append(h)
     if name_hints:
         name_hits = []
-        for mt, _, p, sid in matched[:15]:
+        for mt, _, p, sid, _ in matched[:15]:
             sname = read_pi_session_name(p).lower()
             if not sname:
                 continue
@@ -599,13 +743,22 @@ def bind_pi(fp: dict):
             return {"path": name_hits[0][1], "sessionId": name_hits[0][2], "sessionTitle": name_hits[0][3], "binding": "tentative", "reason": "pi_session_name"}
 
     # 5. Status recency / clear active winner
-    top_mt, _, top_p, top_sid = matched[0]
+    top_mt, _, top_p, top_sid, _ = matched[0]
     sec_mt = matched[1][0]
     if status_ms > 0 and abs(top_mt - status_ms) <= 60_000 and abs(sec_mt - status_ms) > abs(top_mt - status_ms) + 90_000:
         return {"path": top_p, "sessionId": top_sid, "sessionTitle": "", "binding": "tentative", "reason": "pi_status_time"}
     if top_mt - sec_mt >= 120_000:
         return {"path": top_p, "sessionId": top_sid, "sessionTitle": "", "binding": "tentative", "reason": "pi_recent_unique"}
-    return {"path": None, "binding": "unbound", "reason": "pi_ambiguous"}
+    cands = [
+        {
+            "sessionId": sid,
+            "path": p,
+            "label": read_pi_session_name(p) or preview_first_user(p, "pi") or sid[:12],
+            "updatedAt": mt,
+        }
+        for mt, _, p, sid, _ in matched[:5]
+    ]
+    return {"path": None, "binding": "unbound", "reason": "pi_ambiguous", "candidates": cands}
 
 
 def decode_file_uri(uri: str) -> str:
@@ -636,8 +789,14 @@ def bind_antigravity(fp: dict):
         tp = os.path.join(brain_root, uid, ".system_generated", "logs", "transcript.jsonl")
         return tp if os.path.isfile(tp) else None
 
-    # 1. Zero-intrusion live process FD inspection: `presence/<uuid>.lock` (beats argv on mid-session /new or /resume!)
-    fd_paths = open_fd_paths([pid, root_pid])
+    # 0. Local-only manual pin (zero remote intrusion)
+    pinned = verify_pinned_path(fp, brain_root)
+    if pinned:
+        cid = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(pinned))))
+        return {"path": pinned, "sessionId": cid, "sessionTitle": "", "binding": "verified", "reason": "local_pin"}
+
+    # 1. Zero-intrusion live process FD inspection across full fg/ancestor/root-child tree: `presence/<uuid>.lock`
+    fd_paths = open_fd_paths(process_tree_pids(pid, root_pid))
     lock_ids = []
     db_ids = []
     for fdp in fd_paths:
@@ -741,13 +900,15 @@ def bind_antigravity(fp: dict):
         return {"path": top[4], "sessionId": top[2], "sessionTitle": top[3], "binding": "tentative", "reason": "agy_title_match"}
     # If the window has a specific non-generic title hint that matched NOTHING, never hijack another titled session
     if hints and top[0] == 0 and top[3]:
-        return {"path": None, "binding": "unbound", "reason": "agy_title_mismatch"}
+        pick = [{"sessionId": x[2], "path": x[4], "label": x[3] or preview_first_user(x[4], "antigravity") or x[2][:12], "updatedAt": x[1]} for x in cands[:5]]
+        return {"path": None, "binding": "unbound", "reason": "agy_title_mismatch", "candidates": pick}
     # Clear recency winner matched to status_ms
     if top[0] == sec[0] and status_ms > 0 and abs(top[1] - status_ms) <= 120_000 and abs(sec[1] - status_ms) > abs(top[1] - status_ms) + 120_000:
         return {"path": top[4], "sessionId": top[2], "sessionTitle": top[3], "binding": "tentative", "reason": "agy_status_time"}
     if top[0] == sec[0] and top[1] - sec[1] >= 180_000:
         return {"path": top[4], "sessionId": top[2], "sessionTitle": top[3], "binding": "tentative", "reason": "agy_recent_unique"}
-    return {"path": None, "binding": "unbound", "reason": "agy_ambiguous"}
+    pick = [{"sessionId": x[2], "path": x[4], "label": x[3] or preview_first_user(x[4], "antigravity") or x[2][:12], "updatedAt": x[1]} for x in cands[:5]]
+    return {"path": None, "binding": "unbound", "reason": "agy_ambiguous", "candidates": pick}
 
 
 # ---------------- Canonical Tool + Event Parsing ----------------
@@ -1558,6 +1719,7 @@ def main():
             "sessionId": "",
             "turns": [],
             "artifacts": [],
+            "candidates": bound.get("candidates") or [],
             "brief": None,
         }, ensure_ascii=False))
         return

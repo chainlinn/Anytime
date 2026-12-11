@@ -32,6 +32,8 @@ const DIGEST_WORKING_COOLDOWN_MS = 45000;
 const DIGEST_ERR_COOLDOWN_MS = 60000;
 const BRIEF_CACHE_STORAGE_KEY = "anytime.timeline.briefs.v1";
 const BRIEF_CACHE_MAX = 60;
+const PIN_CACHE_STORAGE_KEY = "anytime.timeline.pin.v1";
+const PIN_CACHE_MAX = 80;
 
 let cachedPySource = null;
 
@@ -122,11 +124,13 @@ export class TimelinePanel {
     this.digestCooldownUntil = new Map(); // sessKey -> epoch ms
     this.lastDigestAt = new Map(); // sessKey -> epoch ms
     this.lastDigestError = null;
+    this.pinnedSessions = new Map(); // targetKey -> { path, at } (100% local UI memory, zero remote intrusion)
     this.copiedKey = null;
     this.copiedGen = 0;
 
     if (!checking() && persist) {
       this.loadBriefCache();
+      this.loadPinnedSessions();
     }
 
     if (checking() || !persist) return;
@@ -162,6 +166,44 @@ export class TimelinePanel {
         .slice(0, BRIEF_CACHE_MAX);
       localStorage.setItem(BRIEF_CACHE_STORAGE_KEY, JSON.stringify(list));
     } catch {}
+  }
+
+  loadPinnedSessions() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(PIN_CACHE_STORAGE_KEY) ?? "{}");
+      if (!saved || typeof saved !== "object" || Array.isArray(saved)) return;
+      for (const [k, v] of Object.entries(saved)) {
+        if (v && typeof v.path === "string" && v.path) this.pinnedSessions.set(k, v);
+      }
+    } catch {}
+  }
+
+  savePinnedSessions() {
+    if (checking() || !this.persist) return;
+    try {
+      const entries = [...this.pinnedSessions.entries()]
+        .sort((a, b) => (b[1]?.at ?? 0) - (a[1]?.at ?? 0))
+        .slice(0, PIN_CACHE_MAX);
+      localStorage.setItem(PIN_CACHE_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+    } catch {}
+  }
+
+  pinSession(targetKey, path, cx) {
+    if (!targetKey || !path) return;
+    this.pinnedSessions.set(targetKey, { path, at: Date.now() });
+    this.savePinnedSessions();
+    this.cache.delete(targetKey);
+    this.targetBackoffUntil.delete(targetKey);
+    this.syncActive(cx, true, false);
+  }
+
+  unpinSession(targetKey, cx) {
+    if (!targetKey) return;
+    this.pinnedSessions.delete(targetKey);
+    this.savePinnedSessions();
+    this.cache.delete(targetKey);
+    this.targetBackoffUntil.delete(targetKey);
+    this.syncActive(cx, true, false);
   }
 
   digestKeys(target, data) {
@@ -419,6 +461,8 @@ export class TimelinePanel {
 
   async fetchTranscript(target, prevData, forceFp) {
     const fp = await this.getFingerprint(target, forceFp);
+    const pin = this.pinnedSessions.get(target.key);
+    if (pin?.path) fp.pinnedPath = pin.path;
     // Attach conditional file-identity check ONLY when we already have parsed turns AND status didn't flip urgency
     const prevId = prevData?.fileIdentity;
     const prevUrgent = Boolean(prevData?.brief?.urgent);
@@ -837,11 +881,14 @@ export class TimelinePanel {
     const data = entry?.data;
     const srcTag = sourceBadge(data?.source);
     const binding = data?.binding;
-    const bindingHint = binding === "tentative"
-      ? { label: "推测", color: t.dim, tip: `按工作目录与时间推测绑定（${data?.bindingReason || ""}）` }
-      : binding === "unbound"
-        ? { label: "未绑定", color: t.working, tip: `未找到唯一匹配的会话文件（${data?.bindingReason || ""}），不猜测其他窗口` }
-        : null;
+    const isLocalPin = data?.bindingReason === "local_pin";
+    const bindingHint = isLocalPin
+      ? { label: "已指认 ×", color: t.accent, tip: "本机已手动关联此会话（点击解除关联恢复自动探测）", removable: true }
+      : binding === "tentative"
+        ? { label: "推测", color: t.dim, tip: `按工作目录与时间推测绑定（${data?.bindingReason || ""}）`, removable: false }
+        : binding === "unbound"
+          ? { label: "未绑定", color: t.working, tip: `未找到唯一匹配的会话文件（${data?.bindingReason || ""}），不猜测其他窗口`, removable: false }
+          : null;
 
     return h_flex()
       .flex_none()
@@ -862,8 +909,10 @@ export class TimelinePanel {
         .flex_none().font_family(monoFont).text_size(10).text_color(t.dim)
         .child(srcTag)))
       .when(Boolean(bindingHint), (el) => el.child(div()
+        .id("tl-binding-badge")
         .flex_none().px(4.5).h(15).rounded(4).flex().items_center()
         .bg(fgHex + "0A").text_size(9.5).text_color(bindingHint.color)
+        .when(Boolean(bindingHint.removable), (d) => d.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.unpinSession(target.key, cx)))
         .tooltip(bindingHint.tip)
         .child(bindingHint.label)))
       .child(div()
@@ -1046,12 +1095,15 @@ export class TimelinePanel {
 
   renderUnboundOrShell(t, target, data, monoFont, cx) {
     const isShell = data?.binding === "unsupported";
+    const cands = !isShell && Array.isArray(data?.candidates) ? data.candidates : [];
     const headline = isShell
       ? "普通终端窗口"
       : `暂未绑定到 ${sourceBadge(data?.source) || "Agent"} 会话记录`;
     const sub = isShell
       ? (data?.screenTail || "仅支持 Pi / Claude Code / Antigravity 自动解析结构化时间轴")
-      : "未能唯一确认此窗口对应的 JSONL 日志（为避免串台，不会猜测其他会话）";
+      : cands.length > 0
+        ? "同目录存在多个并发会话，点击下方任一条即可关联到此窗口（仅本机记录，0 侵入远端）"
+        : "未能唯一确认此窗口对应的 JSONL 日志（为避免串台，不会猜测其他会话）";
 
     return v_flex()
       .flex_1()
@@ -1071,6 +1123,23 @@ export class TimelinePanel {
           .child(svg(I("timeline")).size(14).text_color(isShell ? t.dim : t.working))
           .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(headline)))
         .child(div().text_size(11.5).line_height("17px").text_color(t.muted).child(sub))
+        .when(cands.length > 0, (el) => el.child(v_flex().w_full().pt(2).gap(4)
+          .children(cands.map((c, idx) => h_flex()
+            .id(`tl-cand-${idx}-${c.sessionId}`)
+            .w_full()
+            .px(8)
+            .py(6)
+            .gap(6)
+            .rounded(7)
+            .items_center()
+            .cursor_pointer()
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.pinSession(target.key, c.path, cx))
+            .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(c.label || c.sessionId))
+            .when(Boolean(c.updatedAt), (x) => x.child(div().flex_none().font_family(monoFont).text_size(10).text_color(t.dim).child(fmtAge(c.updatedAt))))))))
         .when(!isShell && Boolean(data?.bindingReason), (el) => el.child(div()
           .font_family(monoFont).text_size(10).text_color(t.dim)
           .child(`reason: ${data.bindingReason}`)))
