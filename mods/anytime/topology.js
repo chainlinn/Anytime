@@ -32,13 +32,16 @@ const MOD = "anytime";
 const I = (name) => `mods/${MOD}/icons/${name}.svg`;
 const C = (name) => `mods/workspace-chrome/${name}.svg`;
 
-export const TOPOLOGY_WIDTH = 820;
-export const TOPOLOGY_HEIGHT = 516;
+export const TOPOLOGY_WIDTH = 900;
+export const TOPOLOGY_HEIGHT = 580;
 const HEADER_HEIGHT = 46;
 const SHEET_HEIGHT = 96;
-const NODE_W = 166;
-const NODE_H_NORMAL = 48;
-const NODE_H_COMPACT = 42;
+const HUB_W = 154;
+const HUB_H = 52;
+const NODE_W = 152;
+const NODE_H = 44;
+const PAN_LIMIT_X = 720;
+const PAN_LIMIT_Y = 540;
 
 function luminance(hex) {
   if (typeof hex !== "string" || !/^#[0-9a-f]{6}$/i.test(hex)) return 0.2;
@@ -113,98 +116,83 @@ function cubicMidpoint(sx, sy, c1x, c1y, c2x, c2y, ex, ey) {
   };
 }
 
-function computePeerArc(from, to, slotIndex = 0, canvasH = 470) {
-  const sameCol = from.col === to.col;
-  if (sameCol) {
-    const dir = from.col === 2 ? -1 : 1;
-    const sx = dir === 1 ? from.x + from.w : from.x;
-    const sy = from.cy;
-    const ex = dir === 1 ? to.x + to.w : to.x;
-    const ey = to.cy;
-    const arch = 56 + slotIndex * 24;
-    const c1x = sx + dir * arch;
-    const c2x = ex + dir * arch;
-    const mid = cubicMidpoint(sx, sy, c1x, sy, c2x, ey, ex, ey);
-    return { sx, sy, ex, ey, c1x, c1y: sy, c2x, c2y: ey, mid };
+function trimToNodeRim(node, towardX, towardY, pad = 4) {
+  const dx = towardX - node.cx;
+  const dy = towardY - node.cy;
+  const len = Math.hypot(dx, dy);
+  if (len < 1) return { x: node.cx, y: node.cy };
+  const ux = dx / len;
+  const uy = dy / len;
+  const hw = node.w / 2 + pad;
+  const hh = node.h / 2 + pad;
+  const tx = Math.abs(ux) > 0.0001 ? hw / Math.abs(ux) : 1e9;
+  const ty = Math.abs(uy) > 0.0001 ? hh / Math.abs(uy) : 1e9;
+  const t = Math.min(tx, ty);
+  return { x: node.cx + ux * t, y: node.cy + uy * t };
+}
+
+function buildEllipseRingPath(cx, cy, rx, ry, segments = 64) {
+  let pb = PathBuilder.stroke(1);
+  for (let i = 0; i <= segments; i += 1) {
+    const a = (i / segments) * Math.PI * 2;
+    const x = cx + Math.cos(a) * rx;
+    const y = cy + Math.sin(a) * ry;
+    pb = i === 0 ? pb.move_to(x, y) : pb.line_to(x, y);
+  }
+  return pb.dash_array([4, 6]).build();
+}
+
+// Radial smooth arc between any two 360-degree nodes:
+// - `lift === 0`: clean straight radial spoke trimmed neatly to card rims
+// - `lift !== 0`: quadratic Bezier lifted along signed perpendicular normal (A->B and B->A always bow to opposite sides)
+function computeRadialArc(from, to, lift = 0, endPad = 6) {
+  const dx = to.cx - from.cx;
+  const dy = to.cy - from.cy;
+  const len = Math.max(1, Math.hypot(dx, dy));
+  const mx = (from.cx + to.cx) / 2;
+  const my = (from.cy + to.cy) / 2;
+  const nx = -dy / len;
+  const ny = dx / len;
+  const qx = mx + nx * lift;
+  const qy = my + ny * lift;
+
+  const start = trimToNodeRim(from, qx, qy, 3);
+  const end = trimToNodeRim(to, qx, qy, endPad);
+
+  if (Math.abs(lift) < 0.5) {
+    const c1x = start.x + (end.x - start.x) * 0.35;
+    const c1y = start.y + (end.y - start.y) * 0.35;
+    const c2x = start.x + (end.x - start.x) * 0.65;
+    const c2y = start.y + (end.y - start.y) * 0.65;
+    return {
+      sx: start.x, sy: start.y, ex: end.x, ey: end.y,
+      c1x, c1y, c2x, c2y,
+      mid: { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 },
+    };
   }
 
-  const avgY = (from.cy + to.cy) / 2;
-  const goBelow = avgY > canvasH * 0.62 && slotIndex % 2 === 1;
-  if (!goBelow) {
-    const sx = from.cx;
-    const sy = from.y;
-    const ex = to.cx;
-    const ey = to.y;
-    const lift = 46 + slotIndex * 26;
-    const topY = Math.max(18, Math.min(sy, ey) - lift);
-    const c1x = sx + (ex - sx) * 0.18;
-    const c2x = ex - (ex - sx) * 0.18;
-    const mid = cubicMidpoint(sx, sy, c1x, topY, c2x, topY, ex, ey);
-    return { sx, sy, ex, ey, c1x, c1y: topY, c2x, c2y: topY, mid };
-  }
-  const sx = from.cx;
-  const sy = from.y + from.h;
-  const ex = to.cx;
-  const ey = to.y + to.h;
-  const drop = 44 + slotIndex * 24;
-  const botY = Math.min(canvasH - 18, Math.max(sy, ey) + drop);
-  const c1x = sx + (ex - sx) * 0.18;
-  const c2x = ex - (ex - sx) * 0.18;
-  const mid = cubicMidpoint(sx, sy, c1x, botY, c2x, botY, ex, ey);
-  return { sx, sy, ex, ey, c1x, c1y: botY, c2x, c2y: botY, mid };
+  // Exact degree elevation of quadratic Bezier (start, Q, end) -> cubic Bezier (start, c1, c2, end)
+  const c1x = start.x + (2 / 3) * (qx - start.x);
+  const c1y = start.y + (2 / 3) * (qy - start.y);
+  const c2x = end.x + (2 / 3) * (qx - end.x);
+  const c2y = end.y + (2 / 3) * (qy - end.y);
+  const mid = {
+    x: 0.25 * start.x + 0.5 * qx + 0.25 * end.x,
+    y: 0.25 * start.y + 0.5 * qy + 0.25 * end.y,
+  };
+  return { sx: start.x, sy: start.y, ex: end.x, ey: end.y, c1x, c1y, c2x, c2y, mid };
+}
+
+function computePeerArc(from, to, slotIndex = 0) {
+  const dist = Math.hypot(to.cx - from.cx, to.cy - from.cy);
+  const baseLift = Math.max(42, Math.min(72, dist * 0.20));
+  return computeRadialArc(from, to, baseLift + slotIndex * 22, 7);
 }
 
 function computePermanentCrossArc(from, to, hasReverseSibling = false, slotIndex = 0) {
-  if (from.col === to.col) {
-    // Vertical same-column edge (e.g. company -> pve)
-    const goDown = from.cy < to.cy;
-    const sx = from.cx;
-    const sy = goDown ? from.y + from.h : from.y;
-    const ex = to.cx;
-    const ey = goDown ? to.y : to.y + to.h;
-    const dist = Math.abs(ey - sy);
-    if (dist <= 95) {
-      const bow = hasReverseSibling ? (goDown ? -16 : 16) : 0;
-      const mx = sx + bow;
-      const my = (sy + ey) / 2;
-      const mid = cubicMidpoint(sx, sy, mx, sy + (ey - sy) * 0.35, mx, sy + (ey - sy) * 0.65, ex, ey);
-      return { sx, sy, ex, ey: goDown ? ey - 1 : ey + 1, c1x: mx, c1y: sy + (ey - sy) * 0.35, c2x: mx, c2y: sy + (ey - sy) * 0.65, mid: { x: mid.x, y: my } };
-    }
-    const dir = from.col === 2 ? -1 : 1;
-    const bx1 = dir === 1 ? from.x + from.w : from.x;
-    const bx2 = dir === 1 ? to.x + to.w : to.x;
-    const arch = 34 + slotIndex * 16;
-    const mid = cubicMidpoint(bx1, from.cy, bx1 + dir * arch, from.cy, bx2 + dir * arch, to.cy, bx2, to.cy);
-    return { sx: bx1, sy: from.cy, ex: bx2, ey: to.cy, c1x: bx1 + dir * arch, c1y: from.cy, c2x: bx2 + dir * arch, c2y: to.cy, mid };
-  }
-
-  // Right-to-left permanent native reverse edge (e.g. company -> This Mac as `home`)
-  if (from.col > to.col) {
-    const sx = from.x;
-    const sy = from.cy - 9;
-    const ex = to.x + to.w;
-    const ey = to.cy - 9;
-    const lift = 30 + slotIndex * 16;
-    const c1x = sx + (ex - sx) * 0.32;
-    const c2x = sx + (ex - sx) * 0.68;
-    const c1y = sy - lift;
-    const c2y = ey - lift;
-    const mid = cubicMidpoint(sx, sy, c1x, c1y, c2x, c2y, ex, ey);
-    return { sx, sy, ex: ex + 1, ey, c1x, c1y, c2x, c2y, mid };
-  }
-
-  // Left-to-right non-parent permanent edge
-  const sx = from.x + from.w;
-  const sy = from.cy + 9;
-  const ex = to.x;
-  const ey = to.cy + 9;
-  const drop = 28 + slotIndex * 14;
-  const c1x = sx + (ex - sx) * 0.32;
-  const c2x = sx + (ex - sx) * 0.68;
-  const c1y = sy + drop;
-  const c2y = ey + drop;
-  const mid = cubicMidpoint(sx, sy, c1x, c1y, c2x, c2y, ex, ey);
-  return { sx, sy, ex: ex - 1, ey, c1x, c1y, c2x, c2y, mid };
+  const dist = Math.hypot(to.cx - from.cx, to.cy - from.cy);
+  const lift = (hasReverseSibling ? 32 : 24) + Math.min(24, dist * 0.06) + slotIndex * 16;
+  return computeRadialArc(from, to, lift, 6);
 }
 
 export class TopologyOverlay {
@@ -216,6 +204,9 @@ export class TopologyOverlay {
     this.localCoreId = null;
     this.linkSource = preselect || null;
     this.drag = null;
+    this.panX = 0;
+    this.panY = 0;
+    this.panDrag = null;
     this.hoverNode = null;
     this.hoverLinkId = null;
     this.cursor = null;
@@ -345,56 +336,81 @@ export class TopologyOverlay {
       else direct.push({ machine: m, route: null });
     }
 
-    direct.sort((a, b) => (a.machine.connected ? 0 : 1) - (b.machine.connected ? 0 : 1) || a.machine.name.localeCompare(b.machine.name));
-    const directIndex = new Map(direct.map((d, i) => [d.machine.name, i]));
-    bridged.sort((a, b) => {
-      const pa = directIndex.get(a.route.parentName) ?? 99;
-      const pb = directIndex.get(b.route.parentName) ?? 99;
-      if (pa !== pb) return pa - pb;
+    const bridgedByParent = new Map();
+    for (const b of bridged) {
+      const pKey = b.route.parentName;
+      if (!bridgedByParent.has(pKey)) bridgedByParent.set(pKey, []);
+      bridgedByParent.get(pKey).push(b);
+    }
+    for (const list of bridgedByParent.values()) {
+      list.sort((a, b) => (a.machine.connected ? 0 : 1) - (b.machine.connected ? 0 : 1) || a.machine.name.localeCompare(b.machine.name));
+    }
+
+    // Sort direct nodes so the busiest jump host sits cleanly at angle 0 (right) while leaf peers spread smoothly around the hub
+    direct.sort((a, b) => {
+      const ca = bridgedByParent.get(a.machine.name)?.length ?? 0;
+      const cb = bridgedByParent.get(b.machine.name)?.length ?? 0;
+      if (ca !== cb) return cb - ca;
       return (a.machine.connected ? 0 : 1) - (b.machine.connected ? 0 : 1) || a.machine.name.localeCompare(b.machine.name);
     });
 
-    const maxColCount = Math.max(1, direct.length, bridged.length);
-    const nodeH = maxColCount >= 5 || (canvasH < 350 && maxColCount >= 4) ? NODE_H_COMPACT : NODE_H_NORMAL;
-    const hasBridged = bridged.length > 0;
-    const colX = hasBridged ? [34, 316, 616] : [110, 490, 616];
-
-    const placeCol = (count, colIdx) => {
-      if (count <= 0) return [];
-      const topPad = 56;
-      const bottomPad = 24;
-      const avail = Math.max(nodeH, canvasH - topPad - bottomPad);
-      const maxGap = Math.min(28, Math.max(8, (avail - count * nodeH) / Math.max(1, count - 1)));
-      const totalH = count * nodeH + Math.max(0, count - 1) * maxGap;
-      const startY = topPad + Math.max(0, (avail - totalH) / 2);
-      return Array.from({ length: count }, (_, i) => {
-        const x = colX[colIdx];
-        const y = startY + i * (nodeH + maxGap);
-        return { x, y, w: NODE_W, h: nodeH, cx: x + NODE_W / 2, cy: y + nodeH / 2, col: colIdx };
-      });
-    };
-
     const nodes = [];
     const byKey = new Map();
+    const orbitRings = [];
 
-    const rootPos = placeCol(1, 0)[0];
-    const localNode = {
+    // Place everything in world space anchored at This Mac = (0, 0), then auto-frame + apply (panX, panY)
+    const makeNode = (base, cx, cy, w = NODE_W, h = NODE_H) => ({
+      ...base,
+      w,
+      h,
+      cx,
+      cy,
+      x: cx - w / 2,
+      y: cy - h / 2,
+    });
+
+    const localNode = makeNode({
       key: "local",
       label: this.machineDisplayName("local"),
       subtitle: "本机中枢",
       icon: "local",
       connected: true,
       parentKey: null,
-      ...rootPos,
-    };
+      ring: 0,
+    }, 0, 0, HUB_W, HUB_H);
     nodes.push(localNode);
     byKey.set("local", localNode);
 
-    const col1Pos = placeCol(direct.length, 1);
+    const hasBridged = bridged.length > 0;
+    const directCount = direct.length;
+    const r1x = directCount === 1 ? 215 : (hasBridged ? 215 : 245);
+    const r1y = directCount === 1 ? 0 : (hasBridged ? 150 : 170);
+
+    if (directCount >= 2) {
+      orbitRings.push({ cx: 0, cy: 0, rx: r1x, ry: r1y, primary: true });
+    }
+
+    const directWeights = direct.map(({ machine: m }) => {
+      const kids = bridgedByParent.get(m.name)?.length ?? 0;
+      return kids > 0 ? Math.max(1.8, kids * 0.95) : 1.0;
+    });
+    const totalWeight = Math.max(1, directWeights.reduce((acc, w) => acc + w, 0));
+
+    // Align the first (busiest) direct node cleanly centered on angle 0 (right)
+    const firstSpan = (Math.PI * 2) * ((directWeights[0] ?? 1) / totalWeight);
+    let angleCursor = directCount === 1 ? 0 : -firstSpan / 2;
+    const directMeta = [];
+
     direct.forEach(({ machine: m }, idx) => {
+      const span = directCount === 1 ? Math.PI * 2 : (Math.PI * 2) * (directWeights[idx] / totalWeight);
+      const theta = directCount === 1 ? 0 : (angleCursor + span / 2);
+      angleCursor += span;
+
+      const cx = directCount === 1 ? r1x : Math.cos(theta) * r1x;
+      const cy = directCount === 1 ? 0 : Math.sin(theta) * r1y;
       const isInbound = Boolean(m.isInboundReversePeer);
       const ep = isInbound ? (m.host && m.host !== m.name ? m.host : "反向挂载") : (cleanEndpoint(m.target) || m.host || "");
-      const node = {
+      const node = makeNode({
         key: m.name,
         label: m.name,
         subtitle: ep || "直连 SSH",
@@ -403,29 +419,133 @@ export class TopologyOverlay {
         parentKey: isInbound ? null : "local",
         isInboundReversePeer: isInbound,
         peerSig: m.peerSig ?? null,
-        ...col1Pos[idx],
-      };
+        ring: 1,
+      }, cx, cy);
       nodes.push(node);
       byKey.set(node.key, node);
+      directMeta.push({ node, theta, span });
     });
 
-    const col2Pos = placeCol(bridged.length, 2);
-    bridged.forEach(({ machine: m, route }, idx) => {
+    // Fan bridged downstream children outward from each direct jump hub (Star-of-Stars!)
+    const directMetaByKey = new Map(directMeta.map((d) => [d.node.key, d]));
+    const orphanBridged = [];
+    for (const [parentName, kids] of bridgedByParent.entries()) {
+      const pMeta = directMetaByKey.get(parentName);
+      if (!pMeta) {
+        orphanBridged.push(...kids);
+        continue;
+      }
+      const pNode = pMeta.node;
+      const count = kids.length;
+      const childRx = count >= 5 ? 250 : 225;
+      const childRy = count >= 5 ? 205 : 175;
+      const maxFan = directCount === 1
+        ? Math.min(Math.PI * 1.12, Math.max(0.55, (count - 1) * 0.42))
+        : Math.min(Math.PI * 0.88, Math.max(0.45, Math.min(pMeta.span * 0.85, (count - 1) * 0.42)));
+      if (count >= 2) {
+        orbitRings.push({ cx: pNode.cx, cy: pNode.cy, rx: childRx, ry: childRy, primary: false });
+      }
+      kids.forEach(({ machine: m, route }, idx) => {
+        const offset = count === 1 ? 0 : (-maxFan / 2 + (maxFan * idx) / Math.max(1, count - 1));
+        const theta = pMeta.theta + offset;
+        const cx = pNode.cx + Math.cos(theta) * childRx;
+        const cy = pNode.cy + Math.sin(theta) * childRy;
+        const ep = cleanEndpoint(route.displayEndpoint) || m.host || "";
+        const node = makeNode({
+          key: m.name,
+          label: m.name,
+          subtitle: ep || `经 ${route.parentName}`,
+          icon: "relay",
+          connected: m.connected,
+          parentKey: pNode.key,
+          jumpName: route.parentName,
+          ring: 2,
+        }, cx, cy);
+        nodes.push(node);
+        byKey.set(node.key, node);
+      });
+    }
+
+    orphanBridged.forEach(({ machine: m, route }, idx) => {
+      const theta = Math.PI + (idx - (orphanBridged.length - 1) / 2) * 0.42;
+      const cx = Math.cos(theta) * 260;
+      const cy = Math.sin(theta) * 195;
       const ep = cleanEndpoint(route.displayEndpoint) || m.host || "";
-      const parentKey = byKey.has(route.parentName) ? route.parentName : "local";
-      const node = {
+      const node = makeNode({
         key: m.name,
         label: m.name,
         subtitle: ep || `经 ${route.parentName}`,
         icon: "relay",
         connected: m.connected,
-        parentKey,
+        parentKey: "local",
         jumpName: route.parentName,
-        ...col2Pos[idx],
-      };
+        ring: 2,
+      }, cx, cy);
       nodes.push(node);
       byKey.set(node.key, node);
     });
+
+    // 6-pass gentle pairwise repulsion so cards NEVER overlap regardless of node count
+    const minDx = NODE_W + 24;
+    const minDy = NODE_H + 18;
+    for (let iter = 0; iter < 6; iter += 1) {
+      for (let i = 0; i < nodes.length; i += 1) {
+        for (let j = i + 1; j < nodes.length; j += 1) {
+          const a = nodes[i];
+          const b = nodes[j];
+          const dx = b.cx - a.cx;
+          const dy = b.cy - a.cy;
+          const reqX = (a.w + b.w) / 2 + 22;
+          const reqY = (a.h + b.h) / 2 + 16;
+          const ox = reqX - Math.abs(dx);
+          const oy = reqY - Math.abs(dy);
+          if (ox > 0 && oy > 0) {
+            const aFixed = a.key === "local";
+            const bFixed = b.key === "local";
+            if (ox < oy) {
+              const push = ox * 0.55 * (dx >= 0 ? 1 : -1);
+              if (!aFixed && !bFixed) { a.cx -= push; b.cx += push; }
+              else if (aFixed) b.cx += push * 2;
+              else if (bFixed) a.cx -= push * 2;
+            } else {
+              const push = oy * 0.55 * (dy >= 0 ? 1 : -1);
+              if (!aFixed && !bFixed) { a.cy -= push; b.cy += push; }
+              else if (aFixed) b.cy += push * 2;
+              else if (bFixed) a.cy -= push * 2;
+            }
+          }
+        }
+      }
+    }
+    void minDx;
+    void minDy;
+
+    // Auto-frame whole radial star smoothly inside viewport + apply user pan offset
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const n of nodes) {
+      minX = Math.min(minX, n.cx - n.w / 2);
+      maxX = Math.max(maxX, n.cx + n.w / 2);
+      minY = Math.min(minY, n.cy - n.h / 2);
+      maxY = Math.max(maxY, n.cy + n.h / 2);
+    }
+    const boxMidX = Number.isFinite(minX) ? (minX + maxX) / 2 : 0;
+    const boxMidY = Number.isFinite(minY) ? (minY + maxY) / 2 : 0;
+    // Blend 70% bounding-box center + 30% hub origin so the full radial layout frames cleanly on open
+    const focusX = boxMidX * 0.72;
+    const focusY = boxMidY * 0.72;
+    const shiftX = TOPOLOGY_WIDTH / 2 - focusX + this.panX;
+    const shiftY = canvasH / 2 - focusY + this.panY;
+
+    for (const n of nodes) {
+      n.cx += shiftX;
+      n.cy += shiftY;
+      n.x = n.cx - n.w / 2;
+      n.y = n.cy - n.h / 2;
+    }
+    for (const r of orbitRings) {
+      r.cx += shiftX;
+      r.cy += shiftY;
+    }
 
     const byCoreId = new Map();
     if (this.localCoreId) byCoreId.set(this.localCoreId, "local");
@@ -563,7 +683,7 @@ export class TopologyOverlay {
       }
     }
 
-    return { nodes, byKey, structuralEdges, realCrossEdges, externalPeers, existingDirected, existingEdgeAlias };
+    return { nodes, byKey, orbitRings, structuralEdges, realCrossEdges, externalPeers, existingDirected, existingEdgeAlias };
   }
 
   beginDraft(consumerKey, providerKey, cx, existingDirected, existingEdgeAlias, externalPeers = []) {
@@ -659,9 +779,67 @@ export class TopologyOverlay {
     return null;
   }
 
+  clampPan(x, y) {
+    return {
+      x: Math.max(-PAN_LIMIT_X, Math.min(PAN_LIMIT_X, x)),
+      y: Math.max(-PAN_LIMIT_Y, Math.min(PAN_LIMIT_Y, y)),
+    };
+  }
+
+  resetPan(cx) {
+    this.panX = 0;
+    this.panY = 0;
+    this.panDrag = null;
+    cx.notify();
+  }
+
+  handleCanvasMouseDown(e, cx) {
+    const lp = e?.local_position;
+    if (!lp) return;
+    this.panDrag = {
+      startX: lp.x,
+      startY: lp.y,
+      origPanX: this.panX,
+      origPanY: this.panY,
+      moved: false,
+    };
+  }
+
+  handleCanvasWheel(e, cx) {
+    cx.stop_propagation();
+    let dx = 0;
+    let dy = 0;
+    if (e?.delta_lines) {
+      dx = (e.delta_lines.x ?? 0) * 26;
+      dy = (e.delta_lines.y ?? 0) * 26;
+    } else if (e?.delta) {
+      dx = e.delta.x ?? 0;
+      dy = e.delta.y ?? 0;
+    }
+    if (dx === 0 && dy === 0) return;
+    const next = this.clampPan(this.panX + dx, this.panY + dy);
+    if (next.x === this.panX && next.y === this.panY) return;
+    this.panX = next.x;
+    this.panY = next.y;
+    cx.notify();
+  }
+
   handleCanvasMouseMove(e, cx, nodes) {
     const lp = e?.local_position;
-    if (!lp || (!this.drag && !this.linkSource)) return;
+    if (!lp) return;
+    if (this.panDrag) {
+      const dx = lp.x - this.panDrag.startX;
+      const dy = lp.y - this.panDrag.startY;
+      if (Math.hypot(dx, dy) > 3) this.panDrag.moved = true;
+      if (this.panDrag.moved) {
+        const next = this.clampPan(this.panDrag.origPanX + dx, this.panDrag.origPanY + dy);
+        this.panX = next.x;
+        this.panY = next.y;
+        cx.notify();
+      }
+      return;
+    }
+    if (!this.drag && !this.linkSource) return;
     this.cursor = { x: lp.x, y: lp.y };
     if (this.drag) {
       if (Math.hypot(lp.x - this.drag.startX, lp.y - this.drag.startY) > 7) this.drag.moved = true;
@@ -674,6 +852,19 @@ export class TopologyOverlay {
   }
 
   handleCanvasMouseUp(cx, nodes, existingDirected, existingEdgeAlias, externalPeers = []) {
+    if (this.panDrag) {
+      const wasMoved = this.panDrag.moved;
+      this.panDrag = null;
+      if (!wasMoved && (this.linkSource || this.selectedLinkId || this.selectedExtId || this.draft)) {
+        this.linkSource = null;
+        this.selectedLinkId = null;
+        this.selectedExtId = null;
+        this.draft = null;
+        this.error = "";
+        cx.notify();
+      }
+      return;
+    }
     if (!this.drag) return;
     const d = this.drag;
     this.drag = null;
@@ -797,18 +988,26 @@ export class TopologyOverlay {
     const isCandidate = Boolean(activeLinkFrom && activeLinkFrom !== node.key && node.connected);
     const highlighted = isSource || isDraftConsumer || isDraftProvider || (isCandidate && isHovered);
 
+    const isHub = node.ring === 0;
+    const isInbound = Boolean(node.isInboundReversePeer);
     const cardBg = highlighted
       ? mixHex(dark ? t.popover : t.raised, t.accent, dark ? 0.16 : 0.10)
-      : (dark ? mixHex(t.popover, t.selected, 0.25) : t.raised);
+      : isHub
+        ? mixHex(dark ? t.popover : t.raised, t.accent, dark ? 0.11 : 0.06)
+        : (dark ? mixHex(t.popover, t.selected, 0.25) : t.raised);
     const borderCol = isSource || isDraftConsumer
       ? t.accent
       : isDraftProvider
         ? t.done
         : (isCandidate && isHovered)
           ? hex6(t.accent) + "aa"
-          : (dark ? fgHex + "14" : fgHex + "18");
+          : isHub
+            ? hex6(t.accent) + (dark ? "5c" : "55")
+            : isInbound
+              ? hex6(t.ansi6) + (dark ? "52" : "48")
+              : (dark ? fgHex + "16" : fgHex + "1a");
 
-    const dotCol = node.connected ? t.done : t.dim;
+    const dotCol = node.connected ? (isInbound ? t.ansi6 : t.done) : t.dim;
     const badgeText = isSource
       ? "起点"
       : isDraftConsumer
@@ -825,14 +1024,14 @@ export class TopologyOverlay {
       .top(node.y)
       .w(node.w)
       .h(node.h)
-      .px(10.5)
+      .px(11)
       .justify_center()
       .gap(2.5)
-      .rounded(11)
+      .rounded(isHub ? 14 : 11)
       .bg(cardBg)
       .border_1()
       .border_color(borderCol)
-      .when(!dark, (el) => el.shadow_xs())
+      .when(isHub || !dark, (el) => el.shadow_sm())
       .when(!node.connected, (el) => el.opacity(0.42))
       .when(node.connected, (el) => el.cursor_pointer())
       .tooltip(node.connected
@@ -846,15 +1045,10 @@ export class TopologyOverlay {
         cx.notify();
       })
       .on_mouse_down("left", (e, cx) => this.handleNodeMouseDown(node, e, cx))
-      .when(node.col > 0, (el) => el.child(div()
-        .absolute().left(-3).top(node.h / 2 - 2.5).size(5).rounded_full()
-        .bg(node.connected ? (dark ? mixHex(t.background, t.foreground, 0.32) : mixHex(t.raised, t.foreground, 0.28)) : fgHex + "14")))
-      .when(node.hasChildren, (el) => el.child(div()
-        .absolute().right(-3).top(node.h / 2 - 2.5).size(5).rounded_full()
-        .bg(node.connected ? (dark ? mixHex(t.background, t.foreground, 0.32) : mixHex(t.raised, t.foreground, 0.28)) : fgHex + "14")))
       .child(h_flex().gap(6).items_center().min_w(0)
-        .child(svg(I(node.icon)).size(13).flex_none().text_color(highlighted ? t.accent : t.muted))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(node.label))
+        .child(svg(I(node.icon)).size(isHub ? 14 : 13).flex_none()
+          .text_color(highlighted || isHub ? t.accent : (isInbound ? t.ansi6 : t.muted)))
+        .child(div().flex_1().min_w(0).truncate().text_size(isHub ? 12.5 : 12).font_semibold().text_color(t.foreground).child(node.label))
         .when(Boolean(badgeText), (el) => el.child(div()
           .flex_none().px(5).py(0.5).rounded_full().bg(hex6(badgeCol) + "22")
           .text_size(9.5).font_medium().text_color(badgeCol).child(badgeText)))
@@ -1180,25 +1374,33 @@ export class TopologyOverlay {
     const sheetH = (this.draft || selectedLink || selectedExt) ? (this.error ? 114 : SHEET_HEIGHT) : 0;
     const canvasH = TOPOLOGY_HEIGHT - HEADER_HEIGHT - sheetH;
     const {
-      nodes, byKey, structuralEdges, realCrossEdges, externalPeers, existingDirected, existingEdgeAlias,
+      nodes, byKey, orbitRings, structuralEdges, realCrossEdges, externalPeers, existingDirected, existingEdgeAlias,
     } = sheetH === tentativeSheetH ? graph0 : this.buildGraph(canvasH, liveLinks);
     const onlineCount = nodes.filter((n) => n.connected).length;
     const activeLinkFrom = this.drag?.moved ? this.drag.from : this.linkSource;
     const focalKey = activeLinkFrom || this.hoverNode;
+    const isPanned = Math.abs(this.panX) > 2 || Math.abs(this.panY) > 2;
 
     const pathLayers = [];
     const focalAliasPills = [];
 
-    // 1a. Permanent structural SSH/HC edges (illuminate outgoing edges of hovered/active node)
-    const structColor = fgHex + (dark ? "28" : "30");
+    // 0. Subtle concentric orbital guide rings around center hub & multi-child jump hubs
+    for (const ring of orbitRings) {
+      const ringCol = fgHex + (ring.primary ? (dark ? "12" : "16") : (dark ? "0c" : "0f"));
+      const ringPath = buildEllipseRingPath(ring.cx, ring.cy, ring.rx, ring.ry, 64);
+      pathLayers.push(globalThis.window.paint_path(ringPath, ringCol).absolute().top(0).left(0).size_full());
+    }
+
+    // 1a. Permanent structural SSH/HC radial spokes (illuminate outgoing edges of hovered/active node)
+    const structColor = fgHex + (dark ? "2a" : "32");
     const structMutedColor = fgHex + (dark ? "10" : "13");
     const structOfflineColor = fgHex + (dark ? "0e" : "12");
     const pushFocalAliasPill = (id, mid, aliasText) => {
       if (!aliasText) return;
       const pw = Math.min(92, Math.max(42, aliasText.length * 6.5 + 14));
       const ph = 18;
-      const px = Math.max(8, Math.min(TOPOLOGY_WIDTH - pw - 8, mid.x - pw / 2));
-      const py = Math.max(6, Math.min(canvasH - ph - 6, mid.y - ph / 2));
+      const px = mid.x - pw / 2;
+      const py = mid.y - ph / 2;
       focalAliasPills.push(h_flex()
         .id(id)
         .absolute()
@@ -1217,24 +1419,18 @@ export class TopologyOverlay {
     };
 
     for (const e of structuralEdges) {
-      const x1 = e.from.x + e.from.w;
-      const y1 = e.from.cy;
-      const x2 = e.to.x;
-      const y2 = e.to.cy;
-      const c1x = x1 + (x2 - x1) * 0.45;
-      const c2x = x1 + (x2 - x1) * 0.55;
+      const arc = computeRadialArc(e.from, e.to, 0, 6);
       const isFocalOut = Boolean(focalKey && e.from.key === focalKey && e.connected);
       const col = !e.connected ? structOfflineColor : (isFocalOut ? t.accent : (focalKey ? structMutedColor : structColor));
       const strokePath = PathBuilder.stroke(isFocalOut ? 1.85 : 1.35)
-        .move_to(x1, y1)
-        .cubic_bezier_to(x2 - 5, y2, c1x, y1, c2x, y2)
+        .move_to(arc.sx, arc.sy)
+        .cubic_bezier_to(arc.ex, arc.ey, arc.c1x, arc.c1y, arc.c2x, arc.c2y)
         .build();
-      const arrowPath = buildArrowheadPath(x2 - 1, y2, c2x, y2, isFocalOut ? 7 : 6, isFocalOut ? 3.6 : 3.1);
+      const arrowPath = buildArrowheadPath(arc.ex, arc.ey, arc.c2x, arc.c2y, isFocalOut ? 7 : 6, isFocalOut ? 3.6 : 3.1);
       pathLayers.push(globalThis.window.paint_path(strokePath, col).absolute().top(0).left(0).size_full());
       pathLayers.push(globalThis.window.paint_path(arrowPath, col).absolute().top(0).left(0).size_full());
       if (isFocalOut && e.from.key !== "local" && e.alias && e.alias !== e.to.key) {
-        const mid = cubicMidpoint(x1, y1, c1x, y1, c2x, y2, x2 - 5, y2);
-        pushFocalAliasPill(`topo-edge-s-${e.from.key}-${e.to.key}`, mid, e.alias);
+        pushFocalAliasPill(`topo-edge-s-${e.from.key}-${e.to.key}`, arc.mid, e.alias);
       }
     }
 
@@ -1262,7 +1458,7 @@ export class TopologyOverlay {
       const from = byKey.get(l.consumer?.machine);
       const to = byKey.get(l.provider?.machine);
       if (!from || !to) return;
-      const arc = computePeerArc(from, to, idx, canvasH);
+      const arc = computePeerArc(from, to, idx);
       const remSec = l.expiresAt ? Math.max(0, Math.floor((l.expiresAt - Date.now()) / 1000)) : null;
       const isSelected = this.selectedLinkId === l.linkId;
       const isHovered = this.hoverLinkId === l.linkId;
@@ -1279,8 +1475,8 @@ export class TopologyOverlay {
       const pillText = `hc: ${l.alias}`;
       const pillW = remSec !== null ? 138 : 96;
       const pillH = 22;
-      const px = Math.max(10, Math.min(TOPOLOGY_WIDTH - pillW - 10, arc.mid.x - pillW / 2));
-      const py = Math.max(6, Math.min(canvasH - pillH - 6, arc.mid.y - pillH / 2));
+      const px = arc.mid.x - pillW / 2;
+      const py = arc.mid.y - pillH / 2;
       linkPills.push(h_flex()
         .id(`topo-link-pill-${l.linkId}`)
         .absolute()
@@ -1317,7 +1513,7 @@ export class TopologyOverlay {
 
     // 1b-2. Synced external reverse tunnels created by OTHER Anytime hubs (recognized via ANYTIME_PEER_ID)
     externalPeers.forEach((ext, extIdx) => {
-      const arc = computePeerArc(ext.from, ext.to, liveLinks.length + extIdx, canvasH);
+      const arc = computePeerArc(ext.from, ext.to, liveLinks.length + extIdx);
       const remSec = ext.expiresAt ? Math.max(0, Math.floor((ext.expiresAt - Date.now()) / 1000)) : null;
       const isSelected = this.selectedExtId === ext.extId;
       const isHovered = this.hoverLinkId === ext.extId;
@@ -1335,8 +1531,8 @@ export class TopologyOverlay {
       const pillText = `hc: ${ext.alias}`;
       const pillW = remSec !== null ? 138 : 96;
       const pillH = 22;
-      const px = Math.max(10, Math.min(TOPOLOGY_WIDTH - pillW - 10, arc.mid.x - pillW / 2));
-      const py = Math.max(6, Math.min(canvasH - pillH - 6, arc.mid.y - pillH / 2));
+      const px = arc.mid.x - pillW / 2;
+      const py = arc.mid.y - pillH / 2;
       linkPills.push(h_flex()
         .id(`topo-ext-pill-${ext.extId}`)
         .absolute()
@@ -1377,7 +1573,7 @@ export class TopologyOverlay {
       const from = byKey.get(this.draft.consumer);
       const to = byKey.get(this.draft.provider);
       if (from && to) {
-        const arc = computePeerArc(from, to, liveLinks.length + externalPeers.length, canvasH);
+        const arc = computePeerArc(from, to, liveLinks.length + externalPeers.length);
         const strokePath = PathBuilder.stroke(2.2)
           .move_to(arc.sx, arc.sy)
           .cubic_bezier_to(arc.ex, arc.ey, arc.c1x, arc.c1y, arc.c2x, arc.c2y)
@@ -1394,19 +1590,16 @@ export class TopologyOverlay {
       const from = byKey.get(activeLinkFrom);
       if (from) {
         const snapNode = this.hoverNode && this.hoverNode !== activeLinkFrom ? byKey.get(this.hoverNode) : null;
-        const sx = from.cx;
-        const sy = from.y;
-        const ex = snapNode && snapNode.connected ? snapNode.cx : this.cursor.x;
-        const ey = snapNode && snapNode.connected ? snapNode.y : this.cursor.y;
-        const topY = Math.max(16, Math.min(sy, ey) - 36);
-        const c1x = sx + (ex - sx) * 0.2;
-        const c2x = ex - (ex - sx) * 0.2;
+        const targetPt = (snapNode && snapNode.connected)
+          ? snapNode
+          : { cx: this.cursor.x, cy: this.cursor.y, w: 0, h: 0 };
+        const arc = computeRadialArc(from, targetPt, 34, snapNode && snapNode.connected ? 7 : 0);
         const wirePath = PathBuilder.stroke(2.0)
-          .move_to(sx, sy)
-          .cubic_bezier_to(ex, ey, c1x, topY, c2x, topY)
+          .move_to(arc.sx, arc.sy)
+          .cubic_bezier_to(arc.ex, arc.ey, arc.c1x, arc.c1y, arc.c2x, arc.c2y)
           .dash_array([5, 4])
           .build();
-        const arrowPath = buildArrowheadPath(ex, ey, c2x, topY, 8, 4.2);
+        const arrowPath = buildArrowheadPath(arc.ex, arc.ey, arc.c2x, arc.c2y, 8, 4.2);
         pathLayers.push(globalThis.window.paint_path(wirePath, t.accent).absolute().top(0).left(0).size_full());
         pathLayers.push(globalThis.window.paint_path(arrowPath, t.accent).absolute().top(0).left(0).size_full());
       }
@@ -1425,7 +1618,7 @@ export class TopologyOverlay {
       ? `正在从 ${this.machineDisplayName(activeLinkFrom)} 连线 · 点选目标节点（Esc 取消）`
       : this.hoverNode
         ? `${this.machineDisplayName(this.hoverNode)} 当前直达 ${hoverOutCount} 台设备 · 拖曳拉线新增反向发现`
-        : "拖曳或依次点选两台节点，建立双向 / 跨节点 HC 发现";
+        : "拖节点连线建立反向 HC · 拖空白或双指滚动平移画布";
 
     return v_flex()
       .id("anytime-topology")
@@ -1439,6 +1632,11 @@ export class TopologyOverlay {
       .shadow_lg()
       .text_color(t.foreground)
       .on_key_down((e, cx) => {
+        if (e.key === "0") {
+          this.resetPan(cx);
+          cx.stop_propagation();
+          return;
+        }
         if (e.key === "escape") {
           if (this.linkSource || this.drag) {
             this.linkSource = null;
@@ -1477,6 +1675,16 @@ export class TopologyOverlay {
             .child(totalReverseCount > 0 ? `${onlineCount} 台在线 · ${totalReverseCount} 条反向 HC` : `${onlineCount} 台在线`)))
         .child(div().flex_1())
         .child(div().truncate().text_size(11).text_color(activeLinkFrom ? t.accent : t.dim).child(hintText))
+        .when(isPanned, (el) => el.child(h_flex()
+          .id("topo-reset-pan")
+          .h(24).px(8).gap(4).rounded(6).items_center().cursor_pointer()
+          .bg(fgHex + "08").border_1().border_color(t.border)
+          .text_size(11).font_medium().text_color(t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("将画布重置居中（快捷键 0）")
+          .on_click((_e, cx) => this.resetPan(cx))
+          .child(svg(I("crosshair")).size(11))
+          .child("归位")))
         .when(liveLinks.length > 0 || this.busy, (el) => el.child(div()
           .id("topo-disconnect-all")
           .h(24).px(8).rounded(6).flex().items_center().cursor_pointer()
@@ -1499,21 +1707,8 @@ export class TopologyOverlay {
         .bg(canvasBg)
         .on_window_mouse_move((e, cx) => this.handleCanvasMouseMove(e, cx, nodes))
         .on_window_mouse_up("left", (_e, cx) => this.handleCanvasMouseUp(cx, nodes, existingDirected, existingEdgeAlias, externalPeers))
-        .on_mouse_down("left", (_e, cx) => {
-          if (this.linkSource || this.selectedLinkId || this.selectedExtId) {
-            this.linkSource = null;
-            this.selectedLinkId = null;
-            this.selectedExtId = null;
-            cx.notify();
-          }
-        })
-        .child(div().absolute().left(nodes.some((n) => n.col === 2) ? 34 : 110).top(14).text_size(10).font_medium().text_color(t.dim).opacity(0.65).child("本机中枢"))
-        .when(nodes.some((n) => n.col === 1), (el) => el.child(div()
-          .absolute().left(nodes.some((n) => n.col === 2) ? 316 : 490).top(14)
-          .text_size(10).font_medium().text_color(t.dim).opacity(0.65).child("直连节点")))
-        .when(nodes.some((n) => n.col === 2), (el) => el.child(div()
-          .absolute().left(616).top(14)
-          .text_size(10).font_medium().text_color(t.dim).opacity(0.65).child("借道下游")))
+        .on_mouse_down("left", (e, cx) => this.handleCanvasMouseDown(e, cx))
+        .on_scroll_wheel((e, cx) => this.handleCanvasWheel(e, cx))
         .when(!this.draft && !selectedLink && !selectedExt, (el) => el.child(h_flex()
           .absolute().left(16).bottom(12).gap(14).items_center()
           .child(h_flex().gap(5).items_center()
@@ -1524,13 +1719,13 @@ export class TopologyOverlay {
               .child(div().w(4).h(1.5).bg(t.done))
               .child(div().w(4).h(1.5).bg(t.done))
               .child(div().w(4).h(1.5).bg(t.done)))
-            .child(div().text_size(10).text_color(t.dim).child("反向 HC 发现（下线自动移除设备）")))
+            .child(div().text_size(10).text_color(t.dim).child("反向 HC 发现")))
           .when(externalPeers.length > 0, (e) => e.child(h_flex().gap(5).items_center()
             .child(h_flex().gap(2).items_center()
               .child(div().w(4).h(1.5).bg(t.ansi6))
               .child(div().w(4).h(1.5).bg(t.ansi6))
               .child(div().w(4).h(1.5).bg(t.ansi6)))
-            .child(div().text_size(10).text_color(t.dim).child("他端同步链路"))))))
+            .child(div().text_size(10).text_color(t.dim).child("他端同步 / 入站反向"))))))
         .when(Boolean(this.notice), (el) => el.child(h_flex()
           .absolute().right(14).bottom(10).h(24).px(10).gap(6).rounded_full().items_center()
           .bg(t.popover).border_1().border_color(hex6(t.done) + "48").shadow_sm()
