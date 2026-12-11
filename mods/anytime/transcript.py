@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -168,7 +169,7 @@ def detect_adapter(fp: dict) -> str:
         return "claude"
     if app in ("antigravity", "agy") or "antigravity" in prog or prog == "agy" or fg in ("antigravity", "agy"):
         return "antigravity"
-    if app == "pi" or prog in ("pi", "π") or fg == "pi" or str(labels.get("alma.session") or "").startswith("pi:"):
+    if app == "pi" or prog in ("pi", "π") or fg == "pi":
         return "pi"
 
     # Check argv basenames (handles `node .../claude`, `node .../pi`, `agy ...`)
@@ -263,10 +264,102 @@ def read_first_json(path: str):
         return None
 
 
+def open_fd_paths(pids: list) -> list:
+    """Zero-intrusion open file descriptor inspection (Linux /proc/<pid>/fd, macOS lsof)."""
+    clean_pids = []
+    for p in pids:
+        try:
+            pi = int(p)
+            if pi > 1 and pi not in clean_pids:
+                clean_pids.append(pi)
+        except Exception:
+            pass
+    if not clean_pids:
+        return []
+
+    paths = []
+    if sys.platform.startswith("linux"):
+        for pid in clean_pids:
+            fd_dir = f"/proc/{pid}/fd"
+            if not os.path.isdir(fd_dir):
+                continue
+            try:
+                for name in os.listdir(fd_dir):
+                    try:
+                        paths.append(os.readlink(os.path.join(fd_dir, name)))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        return paths
+
+    try:
+        r = subprocess.run(
+            ["lsof", "-n", "-P", "-F", "n", "-p", ",".join(str(x) for x in clean_pids)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.6,
+        )
+        if r.returncode == 0 and r.stdout:
+            for ln in r.stdout.splitlines():
+                if ln.startswith("n/"):
+                    paths.append(ln[1:])
+    except Exception:
+        pass
+    return paths
+
+
+def process_start_ms(pid) -> int:
+    """Return process launch epoch in ms (0 if unavailable)."""
+    try:
+        pi = int(pid)
+        if pi <= 1:
+            return 0
+    except Exception:
+        return 0
+    try:
+        r = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pi)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.0,
+        )
+        s = (r.stdout or "").strip()
+        if s:
+            # Example: 'Fri Dec 11 09:40:52 2026'
+            dt = datetime.strptime(s, "%a %b %d %H:%M:%S %Y")
+            return int(dt.timestamp() * 1000)
+    except Exception:
+        pass
+    return 0
+
+
+def child_pids_of(pid) -> list:
+    try:
+        pi = int(pid)
+        if pi <= 1:
+            return []
+        r = subprocess.run(
+            ["pgrep", "-P", str(pi)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=0.8,
+        )
+        if r.returncode == 0 and r.stdout:
+            return [int(x) for x in r.stdout.split() if x.strip().isdigit()][:6]
+    except Exception:
+        pass
+    return []
+
+
 # ---------------- Binding ----------------
 
 def bind_claude(fp: dict):
     pid = fp.get("pid")
+    root_pid = fp.get("rootPid")
     argv = [str(x) for x in (fp.get("argv") or [])]
     cwd = norm_path(fp.get("cwd") or "")
     status_ms = int(fp.get("statusMs") or 0)
@@ -321,9 +414,17 @@ def bind_claude(fp: dict):
             cur_p, cur_sid = cand, next_sid
         return cur_p, cur_sid
 
-    # 1. Exact PID session registry (~/.claude/sessions/<pid>.json)
+    # 1. Exact PID session registry (~/.claude/sessions/<pid>.json; checks fg pid, root pid, direct children)
+    cand_pids = []
+    for p in (pid, root_pid):
+        if p and p not in cand_pids:
+            cand_pids.append(p)
     if pid:
-        reg_path = os.path.expanduser(f"~/.claude/sessions/{pid}.json")
+        for cp in child_pids_of(pid):
+            if cp not in cand_pids:
+                cand_pids.append(cp)
+    for cpid in cand_pids:
+        reg_path = os.path.expanduser(f"~/.claude/sessions/{cpid}.json")
         if os.path.isfile(reg_path):
             try:
                 with open(reg_path, "r", encoding="utf-8", errors="replace") as f:
@@ -389,13 +490,36 @@ def bind_claude(fp: dict):
     return {"path": None, "binding": "unbound", "reason": "claude_ambiguous"}
 
 
+def read_pi_session_name(path: str) -> str:
+    """Quick tail scan (last 16 KiB) for latest Pi `session_info.name`."""
+    try:
+        with open(path, "rb") as f:
+            sz = os.fstat(f.fileno()).st_size
+            f.seek(max(0, sz - 16384))
+            tail = f.read(16384)
+        if b"session_info" not in tail:
+            return ""
+        for ch in reversed(tail.split(b"\n")):
+            if b"session_info" not in ch:
+                continue
+            try:
+                o = json.loads(ch.decode("utf-8", errors="replace"))
+                if o.get("type") == "session_info" and o.get("name"):
+                    return str(o["name"]).strip()
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return ""
+
+
 def bind_pi(fp: dict):
     argv = [str(x) for x in (fp.get("argv") or [])]
     if "--no-session" in argv:
         return {"path": None, "binding": "unbound", "reason": "pi_no_session"}
-    labels = fp.get("labels") if isinstance(fp.get("labels"), dict) else {}
     cwd = norm_path(fp.get("cwd") or "")
     status_ms = int(fp.get("statusMs") or 0)
+    pid = fp.get("pid")
     sess_root = os.path.expanduser("~/.pi/agent/sessions")
     if not os.path.isdir(sess_root):
         return {"path": None, "binding": "unbound", "reason": "pi_no_root"}
@@ -409,15 +533,7 @@ def bind_pi(fp: dict):
                 return p
         return None
 
-    # 1. Hard label `alma.session` (`pi:id:<uuid>` or `<uuid>`)
-    alma = str(labels.get("alma.session") or "").strip()
-    if alma:
-        uid = alma.split(":")[-1].strip()
-        p = find_by_uuid(uid)
-        if p:
-            return {"path": p, "sessionId": uid, "sessionTitle": "", "binding": "verified", "reason": "pi_alma_label"}
-
-    # 2. Explicit `--session` / `--session-id` (NEVER `--resume` or `--fork`!)
+    # 1. Explicit `--session` / `--session-id` (NEVER `--resume` or `--fork`!)
     arg_s = parse_argv_value(argv, ("--session", "--session-id"))
     if arg_s:
         exp = os.path.expanduser(arg_s)
@@ -428,7 +544,7 @@ def bind_pi(fp: dict):
         if p:
             return {"path": p, "sessionId": arg_s, "sessionTitle": "", "binding": "verified", "reason": "pi_argv_id"}
 
-    # 3. CWD-verified heuristic (must verify header.cwd literally!)
+    # 2. CWD-verified candidates (must verify header.cwd literally!)
     if not cwd:
         return {"path": None, "binding": "unbound", "reason": "pi_no_cwd"}
     encoded = "--" + cwd.lstrip("/").replace("/", "-") + "--"
@@ -443,18 +559,47 @@ def bind_pi(fp: dict):
                 pass
     raw_files.sort(reverse=True)
     matched = []
-    for mt, p in raw_files[:30]:
+    for mt, p in raw_files[:35]:
         hdr = read_first_json(p)
         if not hdr or hdr.get("type") != "session":
             continue
         if norm_path(hdr.get("cwd") or "") == cwd:
-            matched.append((mt, p, str(hdr.get("id") or os.path.basename(p)[:-6])))
+            cts = parse_iso_ms(hdr.get("timestamp"))
+            matched.append((mt, cts, p, str(hdr.get("id") or os.path.basename(p)[:-6])))
     if not matched:
         return {"path": None, "binding": "unbound", "reason": "pi_no_cwd_match"}
     if len(matched) == 1:
-        _, p, sid = matched[0]
+        _, _, p, sid = matched[0]
         return {"path": p, "sessionId": sid, "sessionTitle": "", "binding": "tentative", "reason": "pi_sole_cwd"}
-    top_mt, top_p, top_sid = matched[0]
+
+    # 3. Zero-intrusion process launch time match (header.timestamp ≈ pi process start ±15s)
+    pstart = process_start_ms(pid)
+    if pstart > 0:
+        near = sorted([(abs(cts - pstart), p, sid) for _, cts, p, sid in matched if cts > 0], key=lambda x: x[0])
+        if near and near[0][0] <= 15_000 and (len(near) == 1 or near[1][0] >= near[0][0] + 45_000):
+            return {"path": near[0][1], "sessionId": near[0][2], "sessionTitle": "", "binding": "tentative", "reason": "pi_proc_start"}
+
+    # 4. Session name match (`--name` / tabName / title vs `session_info.name`)
+    arg_name = parse_argv_value(argv, ("--name",))
+    name_hints = []
+    for raw_h in (arg_name, str(fp.get("tabName") or ""), str(fp.get("title") or "")):
+        h = re.sub(r"^(?:π\s*[-·]\s*|pi\s*[-·]\s*)", "", raw_h.strip().lower()).strip()
+        if h and len(h) >= 2 and h not in ("pi", "π", "terminal", "shell") and not h.startswith(("/", "~")):
+            if h not in name_hints:
+                name_hints.append(h)
+    if name_hints:
+        name_hits = []
+        for mt, _, p, sid in matched[:15]:
+            sname = read_pi_session_name(p).lower()
+            if not sname:
+                continue
+            if any(h == sname or h in sname or sname in h for h in name_hints):
+                name_hits.append((mt, p, sid, sname))
+        if len(name_hits) == 1:
+            return {"path": name_hits[0][1], "sessionId": name_hits[0][2], "sessionTitle": name_hits[0][3], "binding": "tentative", "reason": "pi_session_name"}
+
+    # 5. Status recency / clear active winner
+    top_mt, _, top_p, top_sid = matched[0]
     sec_mt = matched[1][0]
     if status_ms > 0 and abs(top_mt - status_ms) <= 60_000 and abs(sec_mt - status_ms) > abs(top_mt - status_ms) + 90_000:
         return {"path": top_p, "sessionId": top_sid, "sessionTitle": "", "binding": "tentative", "reason": "pi_status_time"}
@@ -482,14 +627,46 @@ def bind_antigravity(fp: dict):
     labels = fp.get("labels") if isinstance(fp.get("labels"), dict) else {}
     cwd = norm_path(fp.get("cwd") or "")
     status_ms = int(fp.get("statusMs") or 0)
+    pid = fp.get("pid")
+    root_pid = fp.get("rootPid")
 
-    # 1. Explicit conversation UUID in argv or labels
+    def resolve_agy_uuid(uid: str):
+        if not uid or not UUID_RE.match(uid):
+            return None
+        tp = os.path.join(brain_root, uid, ".system_generated", "logs", "transcript.jsonl")
+        return tp if os.path.isfile(tp) else None
+
+    # 1. Zero-intrusion live process FD inspection: `presence/<uuid>.lock` (beats argv on mid-session /new or /resume!)
+    fd_paths = open_fd_paths([pid, root_pid])
+    lock_ids = []
+    db_ids = []
+    for fdp in fd_paths:
+        m = re.search(r"/presence/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.lock$", fdp)
+        if m and m.group(1) not in lock_ids:
+            lock_ids.append(m.group(1))
+        m2 = re.search(r"/conversations/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.db", fdp)
+        if m2 and m2.group(1) not in db_ids:
+            db_ids.append(m2.group(1))
+    if len(lock_ids) == 1:
+        tp = resolve_agy_uuid(lock_ids[0])
+        if tp:
+            return {"path": tp, "sessionId": lock_ids[0], "sessionTitle": "", "binding": "verified", "reason": "agy_presence_lock"}
+    if len(db_ids) == 1:
+        tp = resolve_agy_uuid(db_ids[0])
+        if tp:
+            return {"path": tp, "sessionId": db_ids[0], "sessionTitle": "", "binding": "verified", "reason": "agy_conv_db_fd"}
+
+    # 2. Explicit `--conversation=<uuid>` / `--conversation <uuid>` or bare UUID in argv/labels
+    arg_cid = parse_argv_value(argv, ("--conversation", "--conversation-id", "-c"))
+    if arg_cid:
+        tp = resolve_agy_uuid(arg_cid)
+        if tp:
+            return {"path": tp, "sessionId": arg_cid, "sessionTitle": "", "binding": "verified", "reason": "agy_argv_conv"}
     for tok in argv + list(labels.values()):
         s = str(tok or "").strip()
-        if UUID_RE.match(s):
-            tp = os.path.join(brain_root, s, ".system_generated", "logs", "transcript.jsonl")
-            if os.path.isfile(tp):
-                return {"path": tp, "sessionId": s, "sessionTitle": "", "binding": "verified", "reason": "agy_explicit_id"}
+        tp = resolve_agy_uuid(s)
+        if tp:
+            return {"path": tp, "sessionId": s, "sessionTitle": "", "binding": "verified", "reason": "agy_explicit_id"}
 
     # 2. Read-only SQLite query strictly scoped to workspace_uris matching cwd
     db_path = os.path.join(root, "conversation_summaries.db")
