@@ -4275,7 +4275,9 @@ export class SpaceList {
 
     const loading = (m) => {
       const layoutState = ms.find((k) => k.name === m)?.layout;
-      return layoutState === "loading" || (!layoutState && this.machines.some((k) => k.name === m && k.state === "connected"))
+      const mInfo = m ? this.machines.find((k) => k.name === m) : null;
+      return layoutState === "loading"
+        || (!layoutState && mInfo && mInfo.state === "connected" && !mInfo.temporary)
         || sp.some((s) => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     const loadingRow = (m) => h_flex().id(`machine-loading-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, (el) => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
@@ -4834,7 +4836,7 @@ export class SpaceList {
     const colors = { ...(shared("space.colors") ?? {}) };
     let changed = false;
     if (sp.length && this.machinesLoaded && ms.length && ms.every((m) => m.layout === "ready")
-      && this.machines.every((m) => m.state === "connected" && ms.some((slot) => slot.name === m.name))) {
+      && this.machines.filter((m) => !m.temporary).every((m) => m.state === "connected" && ms.some((slot) => slot.name === m.name))) {
       const ids = new Set(sp.map((p) => p.id));
       for (const id of Object.keys(colors)) {
         if (ids.has(id)) continue;
