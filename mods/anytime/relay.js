@@ -194,6 +194,29 @@ export function parseAnytimePeerSignature(target) {
   };
 }
 
+// Inbound reverse-mounted temporary HC peer on This Mac (`hc machine add --temp --via ...`).
+// Always strips raw `--via` target commands so bearer tokens NEVER reach UI, logs, or shared state.
+export function isLiveInboundReverseMachine(m, nowMs = Date.now()) {
+  if (!m || typeof m !== "object" || !m.name) return false;
+  if (!m.temporary || !m.via) return false;
+  if (m.state && m.state !== "connected" && m.state !== "connecting") return false;
+  const sig = m.peerSig !== undefined ? m.peerSig : parseAnytimePeerSignature(m.target);
+  if (sig?.peerExpMs && sig.peerExpMs <= nowMs) return false;
+  return true;
+}
+
+export function sanitizeInboundMachine(m) {
+  if (!m || typeof m !== "object") return m;
+  if (!m.temporary) return m;
+  const peerSig = m.peerSig !== undefined ? m.peerSig : (m.via ? parseAnytimePeerSignature(m.target) : null);
+  return {
+    ...m,
+    target: m.via ? "" : (m.target ?? ""),
+    peerSig,
+    isInboundReversePeer: Boolean(m.temporary && m.via),
+  };
+}
+
 // Self-healing fallback: reconstruct parent/endpoint from either the clean short
 // `anytime-via <jump> <dest>` format or legacy quoted absolute `relay-ssh.sh` format.
 export function parseRelayViaTarget(target) {

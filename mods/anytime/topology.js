@@ -13,12 +13,14 @@ import { h_flex, v_flex, TextareaState, Textarea } from "gpui-base";
 import { checking, closeOverlay, exec, machines, settings, window } from "herdr";
 import {
   DISCOVERY_TTL_MS,
+  isLiveInboundReverseMachine,
   isValidHcName,
   probeParentDownstream,
   readAllLocalMachines,
   readLocalCoreId,
   relayDiscoveryState,
   resolveRelayRoute,
+  sanitizeInboundMachine,
   setParentDiscoveryState,
 } from "./relay.js";
 import {
@@ -304,10 +306,14 @@ export class TopologyOverlay {
   }
 
   buildGraph(canvasH, liveLinks = []) {
-    const slots = (machines() ?? []).filter((m) => m && m.name && !m.temporary);
-    const slotByName = new Map(slots.map((s) => [s.name, s]));
-    const hcList = Array.isArray(this.hcMachines) ? this.hcMachines.filter((m) => m && m.name && !m.temporary) : [];
+    const nowMs = Date.now();
+    const rawHcList = Array.isArray(this.hcMachines) ? this.hcMachines : [];
+    const hcList = rawHcList
+      .filter((m) => m && m.name && (!m.temporary || isLiveInboundReverseMachine(m, nowMs)))
+      .map(sanitizeInboundMachine);
     const hcByName = new Map(hcList.map((m) => [m.name, m]));
+    const slots = (machines() ?? []).filter((m) => m && m.name && (!m.temporary || hcByName.has(m.name)));
+    const slotByName = new Map(slots.map((s) => [s.name, s]));
 
     const names = new Set([...slotByName.keys(), ...hcByName.keys()]);
     const allM = [...names].map((name) => {
@@ -316,11 +322,16 @@ export class TopologyOverlay {
       const connected = hcInfo
         ? hcInfo.state === "connected"
         : (slot ? slot.layout !== "unavailable" : false);
+      const isTemporary = Boolean(hcInfo?.temporary ?? slot?.temporary);
+      const isVia = Boolean(hcInfo?.via ?? slot?.via);
       return {
         name,
-        target: hcInfo?.target ?? slot?.target ?? "",
+        target: (isTemporary && isVia) ? "" : (hcInfo?.target ?? slot?.target ?? ""),
         host: hcInfo?.host ?? slot?.host ?? "",
-        via: Boolean(hcInfo?.via ?? slot?.via),
+        via: isVia,
+        temporary: isTemporary,
+        isInboundReversePeer: Boolean(hcInfo?.isInboundReversePeer || (isTemporary && isVia)),
+        peerSig: hcInfo?.peerSig ?? null,
         id: hcInfo?.id ?? slot?.id ?? null,
         connected,
       };
@@ -329,7 +340,7 @@ export class TopologyOverlay {
     const direct = [];
     const bridged = [];
     for (const m of allM) {
-      const route = resolveRelayRoute(m.name, m, allM);
+      const route = m.isInboundReversePeer ? null : resolveRelayRoute(m.name, m, allM);
       if (route && route.parentName) bridged.push({ machine: m, route });
       else direct.push({ machine: m, route: null });
     }
@@ -381,14 +392,17 @@ export class TopologyOverlay {
 
     const col1Pos = placeCol(direct.length, 1);
     direct.forEach(({ machine: m }, idx) => {
-      const ep = cleanEndpoint(m.target) || m.host || "";
+      const isInbound = Boolean(m.isInboundReversePeer);
+      const ep = isInbound ? (m.host && m.host !== m.name ? m.host : "反向挂载") : (cleanEndpoint(m.target) || m.host || "");
       const node = {
         key: m.name,
         label: m.name,
         subtitle: ep || "直连 SSH",
-        icon: "vps",
+        icon: isInbound ? "reverse-relay" : "vps",
         connected: m.connected,
-        parentKey: "local",
+        parentKey: isInbound ? null : "local",
+        isInboundReversePeer: isInbound,
+        peerSig: m.peerSig ?? null,
         ...col1Pos[idx],
       };
       nodes.push(node);
@@ -455,7 +469,36 @@ export class TopologyOverlay {
       (liveLinks ?? []).map((l) => `${l?.consumer?.machine ?? ""}->${l?.provider?.machine ?? ""}`),
     );
     const localPeerIds = new Set((liveLinks ?? []).map((l) => l?.linkId).filter(Boolean));
-    const nowMs = Date.now();
+
+    // Include inbound temporary reverse HC machines mounted ON This Mac by another Anytime hub
+    for (const n of nodes) {
+      if (!n.isInboundReversePeer) continue;
+      const pair = `local->${n.key}`;
+      existingDirected.add(pair);
+      existingEdgeAlias.set(pair, n.key);
+      if (seenExternal.has(pair)) continue;
+      seenExternal.add(pair);
+      const sig = n.peerSig ?? null;
+      const hubCoreId = sig?.peerHub ?? null;
+      const hubNodeKey = hubCoreId ? (byCoreId.get(hubCoreId) ?? null) : null;
+      const hubLabel = hubNodeKey
+        ? this.machineDisplayName(hubNodeKey)
+        : (hubCoreId && hubCoreId !== "local" ? hubCoreId : null);
+      externalPeers.push({
+        extId: `ext:local:${sig?.peerId || n.key}`,
+        from: localNode,
+        to: n,
+        consumerMachine: "local",
+        providerMachine: n.key,
+        alias: n.key,
+        peerId: sig?.peerId ?? null,
+        hubCoreId,
+        hubLabel,
+        expiresAt: sig?.peerExpMs ?? null,
+        isAnytimePeer: Boolean(sig?.peerId),
+        connected: n.connected,
+      });
+    }
 
     for (const n of nodes) {
       if (n.key === "local") continue;
@@ -1004,15 +1047,21 @@ export class TopologyOverlay {
         ].join("\n");
         const sq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
         const sh = `PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" python3 -c ${sq(py)} ${sq(ext.alias)} ${sq(ext.peerId || "")}`;
-        const res = await exec("/bin/sh", ["-c", sh], { on: ext.consumerMachine, timeout: 12000 });
+        const execOpts = ext.consumerMachine === "local" ? { timeout: 12000 } : { on: ext.consumerMachine, timeout: 12000 };
+        const res = await exec("/bin/sh", ["-c", sh], execOpts);
         if (this.closed) return;
         if (res.code === 0) {
           this.selectedExtId = null;
           this.notice = `已从 ${this.machineDisplayName(ext.consumerMachine)} 移除临时设备「${ext.alias}」`;
-          const mObj = (this.hcMachines ?? []).find((m) => m?.name === ext.consumerMachine);
-          if (mObj) {
-            const p = await probeParentDownstream(mObj, this.localCoreId, this.hcMachines, { allowViaReadOnly: true });
-            if (p?.status === "ok") setParentDiscoveryState(ext.consumerMachine, { ...p, at: Date.now() });
+          if (ext.consumerMachine === "local") {
+            const ms = await readAllLocalMachines();
+            if (Array.isArray(ms) && !this.closed) this.hcMachines = ms;
+          } else {
+            const mObj = (this.hcMachines ?? []).find((m) => m?.name === ext.consumerMachine);
+            if (mObj) {
+              const p = await probeParentDownstream(mObj, this.localCoreId, this.hcMachines, { allowViaReadOnly: true });
+              if (p?.status === "ok") setParentDiscoveryState(ext.consumerMachine, { ...p, at: Date.now() });
+            }
           }
         } else if (res.code === 3) {
           this.error = `远端设备「${ext.alias}」归属已变更，已中止移除`;
@@ -1100,7 +1149,7 @@ export class TopologyOverlay {
             .hover((s) => s.bg(hex6(t.blocked) + "18").border_color(hex6(t.blocked) + "44").text_color(t.blocked))
             .tooltip(`从 ${consumerLabel} 移除该临时 HC 条目，建立端将在约 10 秒内自动回收对应隧道`)
             .on_click((_e, cx) => this.removeExternalPeer(ext, cx))
-            .child("移除远端条目"))))
+            .child(ext.consumerMachine === "local" ? "移除本机条目" : "移除远端条目"))))
       .when(Boolean(this.error), (el) => el.child(div().truncate().text_size(10.5).text_color(t.blocked).child(this.error)));
   }
 

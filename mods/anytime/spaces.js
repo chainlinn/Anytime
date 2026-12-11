@@ -27,6 +27,7 @@ import {
   disconnectRelayMachine,
   dismissedRelayIds,
   isBridgedMachine,
+  isLiveInboundReverseMachine,
   probeParentDownstream,
   readAllLocalMachines,
   readLocalCoreId,
@@ -38,6 +39,7 @@ import {
   resolveRelayRoute,
   resolveScopeNeighborMap,
   safeReconnectRelayMachine,
+  sanitizeInboundMachine,
   saveRelayRoutes,
   setParentDiscoveryState,
   setRelayAutoDiscover,
@@ -332,7 +334,11 @@ function helperStatus(k, listed) {
 
 export async function coreMachines() {
   const result = await hc(["machine", "ls", "--json"]);
-  return result.code === 0 ? (JSON.parse(result.stdout).machines ?? []).filter((m) => !m.temporary) : null;
+  if (result.code !== 0) return null;
+  const nowMs = Date.now();
+  return (JSON.parse(result.stdout).machines ?? [])
+    .filter((m) => m && m.name && (!m.temporary || isLiveInboundReverseMachine(m, nowMs)))
+    .map(sanitizeInboundMachine);
 }
 
 export function profiles() {
@@ -434,7 +440,7 @@ function resolveScopeCardMeta({
     viaHost = activeJump;
   }
 
-  const viaAnchor = viaHost || remoteAlias || subText;
+  const viaAnchor = viaHost || (activeScope === null ? "反向挂载" : (remoteAlias || subText));
   let detailText = "";
   if (machineKey === null) {
     detailText = viaHost ? (diffAlias ? remoteAlias : subText) : subText;
@@ -2262,6 +2268,7 @@ export class SpaceList {
   reconnect(machine, cx) {
     const name = machine.name;
     if (this.reconnecting[name]?.busy) return;
+    if (!machine || machine.temporary) return;
     const state = this.reconnecting[name] ??= { machine, removed: false };
     state.busy = true;
     state.error = null;
@@ -4476,7 +4483,21 @@ export class SpaceList {
       // Only a folded active host takes the single sculpted focus card (zero Russian-doll outer boxes on expanded trees!)
       const isFoldedFocusCard = !collapsed && hasActive && folded;
 
-      const scopePeerMeta = (activeScope && m !== activeScope) ? (scopeMap?.knownPeers.get(m) ?? null) : null;
+      const inboundReverse = Boolean(!activeScope && machine?.temporary && machine?.via);
+      const inboundPeerMeta = inboundReverse
+        ? {
+            remoteName: m,
+            temporary: true,
+            via: true,
+            remoteState: machine.state ?? "connected",
+            isManagedChild: false,
+            isReversePeer: true,
+            peerSig: machine.peerSig ?? null,
+          }
+        : null;
+      const scopePeerMeta = inboundReverse
+        ? inboundPeerMeta
+        : ((activeScope && m !== activeScope) ? (scopeMap?.knownPeers.get(m) ?? null) : null);
       const localPeerLink = activeScope ? (localReverseByPeer.get(m) ?? null) : null;
       const scopeCard = resolveScopeCardMeta({
         activeScope,
@@ -4493,12 +4514,13 @@ export class SpaceList {
         subText,
       });
 
+      const reverseTargetLabel = activeScope ?? localLabel;
       const reverseTipNote = scopeCard.isReverse
         ? (scopeCard.isLocalOwned
           ? (scopeCard.viaHost
-            ? `经 ${scopeCard.viaHost}${scopeCard.viaRelayNote ? ` (中转 ${scopeCard.viaRelayNote})` : ""} 反向挂载到 ${activeScope}`
-            : `反向挂载到 ${activeScope}`)
-          : `由 ${scopeCard.viaHost || "其他端"}${scopeCard.peerHubId && scopeCard.peerHubId !== "local" && !coreIdToLabel.has(scopeCard.peerHubId) ? ` (#${scopeCard.peerHubId.slice(0, 8)})` : ""} 反向挂载到 ${activeScope}`)
+            ? `经 ${scopeCard.viaHost}${scopeCard.viaRelayNote ? ` (中转 ${scopeCard.viaRelayNote})` : ""} 反向挂载到 ${reverseTargetLabel}`
+            : `反向挂载到 ${reverseTargetLabel}`)
+          : `由 ${scopeCard.viaHost || "远端中枢"}${scopeCard.peerHubId && scopeCard.peerHubId !== "local" && !coreIdToLabel.has(scopeCard.peerHubId) ? ` (#${scopeCard.peerHubId.slice(0, 8)})` : ""} 反向挂载到 ${reverseTargetLabel}`)
         : null;
       const dedupHostHint = hostHint && hostHint.toLowerCase() !== label.toLowerCase() ? hostHint : null;
 
