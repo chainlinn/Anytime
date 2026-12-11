@@ -227,12 +227,15 @@ export class TimelinePanel {
     };
   }
 
-  getScriptSource() {
+  async getScriptSource() {
     if (cachedPySource) return cachedPySource;
     try {
-      const src = readTextFile(`${appHome()}/mods/${MOD}/transcript.py`) ?? "";
-      if (src.trim()) cachedPySource = src;
-      return src;
+      const src = await readTextFile(`${appHome()}/mods/${MOD}/transcript.py`);
+      if (typeof src === "string" && src.trim()) {
+        cachedPySource = src;
+        return src;
+      }
+      return "";
     } catch {
       return "";
     }
@@ -372,7 +375,7 @@ export class TimelinePanel {
       const scriptPath = `${appHome()}/mods/${MOD}/transcript.py`;
       res = await exec("python3", ["-B", scriptPath, "--fingerprint-json", fpJson, "--max-turns", "24"], { timeout: 6500 });
     } else {
-      const pySrc = this.getScriptSource();
+      const pySrc = await this.getScriptSource();
       if (!pySrc) throw new Error("无法读取本地 transcript.py");
       res = await exec("python3", ["-B", "-c", pySrc, "--fingerprint-json", fpJson, "--max-turns", "24"], {
         on: target.machine,

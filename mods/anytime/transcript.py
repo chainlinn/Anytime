@@ -284,6 +284,41 @@ def bind_claude(fp: dict):
         hits = glob.glob(os.path.join(proj_root, "*", f"{sid}.jsonl"))
         return hits[0] if hits else None
 
+    def follow_continuation(path: str, sid: str, hint_cwd: str = ""):
+        seen = {sid}
+        cur_p, cur_sid = path, sid
+        for _ in range(12):
+            next_sid = ""
+            try:
+                with open(cur_p, "rb") as f:
+                    sz = os.fstat(f.fileno()).st_size
+                    f.seek(max(0, sz - 16384))
+                    tail = f.read(16384)
+                if b"continued-in" not in tail:
+                    break
+                for ch in reversed(tail.split(b"\n")):
+                    if b"continued-in" not in ch:
+                        continue
+                    try:
+                        obj = json.loads(ch.decode("utf-8", errors="replace"))
+                        if obj.get("type") == "continued-in" and obj.get("continuedInSessionId"):
+                            next_sid = str(obj["continuedInSessionId"]).strip()
+                            break
+                    except Exception:
+                        continue
+            except Exception:
+                break
+            if not next_sid or next_sid in seen:
+                break
+            seen.add(next_sid)
+            cand = os.path.join(os.path.dirname(cur_p), f"{next_sid}.jsonl")
+            if not os.path.isfile(cand):
+                cand = locate_by_id(next_sid, hint_cwd)
+            if not cand or not os.path.isfile(cand):
+                break
+            cur_p, cur_sid = cand, next_sid
+        return cur_p, cur_sid
+
     # 1. Exact PID session registry (~/.claude/sessions/<pid>.json)
     if pid:
         reg_path = os.path.expanduser(f"~/.claude/sessions/{pid}.json")
@@ -296,6 +331,7 @@ def bind_claude(fp: dict):
                 if sid:
                     p = locate_by_id(sid, rcwd)
                     if p:
+                        p, sid = follow_continuation(p, sid, rcwd)
                         return {
                             "path": p,
                             "sessionId": sid,
@@ -311,6 +347,7 @@ def bind_claude(fp: dict):
     if arg_sid and (UUID_RE.match(arg_sid) or len(arg_sid) >= 16):
         p = locate_by_id(arg_sid, cwd)
         if p:
+            p, arg_sid = follow_continuation(p, arg_sid, cwd)
             return {"path": p, "sessionId": arg_sid, "sessionTitle": "", "binding": "verified", "reason": "claude_argv_id"}
 
     # 3. Conservative heuristic in exact encoded cwd directory
@@ -1020,7 +1057,8 @@ def collapse_turns(raw_events: list):
                 })
 
     if pending_tools:
-        flush_orphan(int(time.time() * 1000))
+        last_tool_ts = max((t.get("ts") or 0 for t in pending_tools), default=0)
+        flush_orphan(last_tool_ts or pending_ts)
 
     return turns
 
