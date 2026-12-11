@@ -184,16 +184,69 @@ function computeRadialArc(from, to, lift = 0, endPad = 6) {
   return { sx: start.x, sy: start.y, ex: end.x, ey: end.y, c1x, c1y, c2x, c2y, mid };
 }
 
-function computePeerArc(from, to, slotIndex = 0) {
-  const dist = Math.hypot(to.cx - from.cx, to.cy - from.cy);
-  const baseLift = Math.max(42, Math.min(72, dist * 0.20));
-  return computeRadialArc(from, to, baseLift + slotIndex * 22, 7);
+function scoreArcObstacles(arc, fromKey, toKey, allNodes) {
+  if (!Array.isArray(allNodes) || allNodes.length <= 2) return 0;
+  let hits = 0;
+  const pad = 14;
+  const pillHalfW = 36;
+  const pillHalfH = 12;
+  for (const obs of allNodes) {
+    if (!obs || obs.key === fromKey || obs.key === toKey) continue;
+    const x0 = obs.x - pad;
+    const x1 = obs.x + obs.w + pad;
+    const y0 = obs.y - pad;
+    const y1 = obs.y + obs.h + pad;
+    // Check midpoint pill overlap (weighted higher so alias pills never cover card titles)
+    if (
+      arc.mid.x + pillHalfW >= obs.x - 4
+      && arc.mid.x - pillHalfW <= obs.x + obs.w + 4
+      && arc.mid.y + pillHalfH >= obs.y - 4
+      && arc.mid.y - pillHalfH <= obs.y + obs.h + 4
+    ) {
+      hits += 4;
+    }
+    // Sample cubic Bezier along interior t in [0.15..0.85]
+    for (let s = 1; s <= 7; s += 1) {
+      const t = 0.1 + s * 0.1;
+      const u = 1 - t;
+      const px = u * u * u * arc.sx + 3 * u * u * t * arc.c1x + 3 * u * t * t * arc.c2x + t * t * t * arc.ex;
+      const py = u * u * u * arc.sy + 3 * u * u * t * arc.c1y + 3 * u * t * t * arc.c2y + t * t * t * arc.ey;
+      if (px >= x0 && px <= x1 && py >= y0 && py <= y1) {
+        hits += 1;
+      }
+    }
+  }
+  return hits;
 }
 
-function computePermanentCrossArc(from, to, hasReverseSibling = false, slotIndex = 0) {
+function routeObstacleAwareArc(from, to, baseLift, endPad, allNodes, allowFlip = true) {
+  const candidates = allowFlip
+    ? [baseLift, -baseLift, baseLift * 1.65, -baseLift * 1.65, baseLift * 2.35, -baseLift * 2.35]
+    : [baseLift, baseLift * 1.65, baseLift * 2.35, -baseLift * 1.35];
+  let bestArc = null;
+  let bestScore = Infinity;
+  for (const cand of candidates) {
+    const arc = computeRadialArc(from, to, cand, endPad);
+    const score = scoreArcObstacles(arc, from.key, to.key, allNodes);
+    if (score === 0) return arc;
+    if (score < bestScore) {
+      bestScore = score;
+      bestArc = arc;
+    }
+  }
+  return bestArc ?? computeRadialArc(from, to, baseLift, endPad);
+}
+
+function computePeerArc(from, to, slotIndex = 0, allNodes = null) {
   const dist = Math.hypot(to.cx - from.cx, to.cy - from.cy);
-  const lift = (hasReverseSibling ? 32 : 24) + Math.min(24, dist * 0.06) + slotIndex * 16;
-  return computeRadialArc(from, to, lift, 6);
+  const baseLift = Math.max(46, Math.min(76, dist * 0.20)) + slotIndex * 22;
+  return routeObstacleAwareArc(from, to, baseLift, 7, allNodes, true);
+}
+
+function computePermanentCrossArc(from, to, hasReverseSibling = false, slotIndex = 0, allNodes = null) {
+  const dist = Math.hypot(to.cx - from.cx, to.cy - from.cy);
+  const baseLift = (hasReverseSibling ? 36 : 30) + Math.min(28, dist * 0.08) + slotIndex * 16;
+  return routeObstacleAwareArc(from, to, baseLift, 6, allNodes, !hasReverseSibling);
 }
 
 export class TopologyOverlay {
@@ -1439,7 +1492,7 @@ export class TopologyOverlay {
     // 1a-2. Real native cross/reverse permanent edges (e.g. company -> This Mac `home`, company -> pve)
     realCrossEdges.forEach((e, idx) => {
       const hasRev = existingDirected.has(`${e.to.key}->${e.from.key}`);
-      const arc = computePermanentCrossArc(e.from, e.to, hasRev, idx);
+      const arc = computePermanentCrossArc(e.from, e.to, hasRev, idx, nodes);
       const isFocalOut = Boolean(focalKey && e.from.key === focalKey && e.connected);
       const col = !e.connected ? structOfflineColor : (isFocalOut ? t.accent : (focalKey ? structMutedColor : structColor));
       const strokePath = PathBuilder.stroke(isFocalOut ? 1.85 : 1.25)
@@ -1460,7 +1513,7 @@ export class TopologyOverlay {
       const from = byKey.get(l.consumer?.machine);
       const to = byKey.get(l.provider?.machine);
       if (!from || !to) return;
-      const arc = computePeerArc(from, to, idx);
+      const arc = computePeerArc(from, to, idx, nodes);
       const remSec = l.expiresAt ? Math.max(0, Math.floor((l.expiresAt - Date.now()) / 1000)) : null;
       const isSelected = this.selectedLinkId === l.linkId;
       const isHovered = this.hoverLinkId === l.linkId;
@@ -1515,7 +1568,7 @@ export class TopologyOverlay {
 
     // 1b-2. Synced external reverse tunnels created by OTHER Anytime hubs (recognized via ANYTIME_PEER_ID)
     externalPeers.forEach((ext, extIdx) => {
-      const arc = computePeerArc(ext.from, ext.to, liveLinks.length + extIdx);
+      const arc = computePeerArc(ext.from, ext.to, liveLinks.length + extIdx, nodes);
       const remSec = ext.expiresAt ? Math.max(0, Math.floor((ext.expiresAt - Date.now()) / 1000)) : null;
       const isSelected = this.selectedExtId === ext.extId;
       const isHovered = this.hoverLinkId === ext.extId;
@@ -1575,7 +1628,7 @@ export class TopologyOverlay {
       const from = byKey.get(this.draft.consumer);
       const to = byKey.get(this.draft.provider);
       if (from && to) {
-        const arc = computePeerArc(from, to, liveLinks.length + externalPeers.length);
+        const arc = computePeerArc(from, to, liveLinks.length + externalPeers.length, nodes);
         const strokePath = PathBuilder.stroke(2.2)
           .move_to(arc.sx, arc.sy)
           .cubic_bezier_to(arc.ex, arc.ey, arc.c1x, arc.c1y, arc.c2x, arc.c2y)
