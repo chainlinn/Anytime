@@ -17,6 +17,7 @@ import {
   dismissInboxDone, focusInboxItem, readActiveUndo, readInboxState, undoLastDismissal,
 } from "./inbox.js";
 import { findNode } from "./sidebar.js";
+import { activeSummaryModel } from "./spaces.js";
 
 const MOD = "anytime";
 const I = (name) => `mods/${MOD}/icons/${name}.svg`;
@@ -26,8 +27,11 @@ const IDLE_BREAK_SEC = 300; // Collapse idle gaps >= 5 minutes into wavy break
 const REFRESH_ACTIVE_MS = 4500;
 const REFRESH_IDLE_MS = 12000;
 const FP_TTL_MS = 10000;
-const HOST_BACKOFF_MS = 18000;
-const SUMMARY_MODEL_STORAGE_KEY = "anytime.summaryModel.v1";
+const TARGET_BACKOFF_MS = 15000;
+const DIGEST_WORKING_COOLDOWN_MS = 45000;
+const DIGEST_ERR_COOLDOWN_MS = 60000;
+const BRIEF_CACHE_STORAGE_KEY = "anytime.timeline.briefs.v1";
+const BRIEF_CACHE_MAX = 60;
 
 let cachedPySource = null;
 
@@ -84,12 +88,8 @@ function sourceBadge(src) {
   return null;
 }
 
-function activePolishModel() {
-  try {
-    return localStorage.getItem(SUMMARY_MODEL_STORAGE_KEY) || "cpa/deepseek-flash";
-  } catch {
-    return "cpa/deepseek-flash";
-  }
+function safeSlice(str, n) {
+  return Array.from(String(str ?? "")).slice(0, n).join("");
 }
 
 function isSupportedAgentHint(target) {
@@ -107,19 +107,27 @@ export class TimelinePanel {
     this.deckExpanded = false;
     this.cache = new Map(); // targetKey -> { data, at, error, statusSig }
     this.fpCache = new Map(); // addr -> { fp, at, sig }
-    this.hostBackoffUntil = new Map(); // hostKey -> epoch ms
+    this.targetBackoffUntil = new Map(); // targetKey -> epoch ms
     this.inFlight = new Set(); // targetKey
     this.lastTargetKey = null;
     this.focusGen = 0;
     this.reqSeq = 0;
 
-    this.briefCollapsed = false;
+    this.collapsedBriefs = new Set(); // per-window targetKey (defaults to expanded)
     this.expandedTools = new Set();
     this.expandedText = new Set();
-    this.polishedBriefs = new Map(); // `${sessionId}::${updatedAt}` -> { goal, now, next, model }
+    this.polishedBriefs = new Map(); // exactKey -> { sessKey, goal, now, next, model, at }
+    this.latestBriefBySession = new Map(); // sessKey -> { goal, now, next, model, at }
     this.polishingKey = null;
+    this.digestCooldownUntil = new Map(); // sessKey -> epoch ms
+    this.lastDigestAt = new Map(); // sessKey -> epoch ms
+    this.lastDigestError = null;
     this.copiedKey = null;
     this.copiedGen = 0;
+
+    if (!checking() && persist) {
+      this.loadBriefCache();
+    }
 
     if (checking() || !persist) return;
     cx.timer.every(1500, (cx) => {
@@ -127,6 +135,48 @@ export class TimelinePanel {
       if (!this.isVisible()) return;
       this.syncActive(cx, false, false);
     });
+  }
+
+  loadBriefCache() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(BRIEF_CACHE_STORAGE_KEY) ?? "[]");
+      if (!Array.isArray(saved)) return;
+      for (const rec of saved) {
+        if (!rec || typeof rec.key !== "string" || !rec.goal) continue;
+        this.polishedBriefs.set(rec.key, rec);
+        if (rec.sessKey) {
+          const prev = this.latestBriefBySession.get(rec.sessKey);
+          if (!prev || (rec.at ?? 0) >= (prev.at ?? 0)) {
+            this.latestBriefBySession.set(rec.sessKey, rec);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  saveBriefCache() {
+    if (checking() || !this.persist) return;
+    try {
+      const list = [...this.polishedBriefs.values()]
+        .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
+        .slice(0, BRIEF_CACHE_MAX);
+      localStorage.setItem(BRIEF_CACHE_STORAGE_KEY, JSON.stringify(list));
+    } catch {}
+  }
+
+  digestKeys(target, data) {
+    const turns = Array.isArray(data?.turns) ? data.turns : [];
+    const last = turns[turns.length - 1];
+    const lastTs = last?.endTs || last?.ts || data?.updatedAt || 0;
+    const stateBucket = target.status === "blocked" || target.status === "error"
+      ? "urgent"
+      : target.status === "working"
+        ? "work"
+        : "ready";
+    const sessKey = data?.sessionId || target.key;
+    const model = activeSummaryModel();
+    const exactKey = `${sessKey}::${turns.length}:${lastTs}:${stateBucket}:${model}`;
+    return { sessKey, exactKey, stateBucket };
   }
 
   close() {
@@ -309,16 +359,20 @@ export class TimelinePanel {
       if (!fromRender) cx.notify();
     }
 
-    const hostKey = target.machine ?? "local";
     const now = Date.now();
-    if (!force && now < (this.hostBackoffUntil.get(hostKey) ?? 0)) return;
+    if (!force && now < (this.targetBackoffUntil.get(target.key) ?? 0)) return;
 
     const prev = this.cache.get(target.key);
     const sigChanged = Boolean(prev && prev.statusSig !== target.statusSig);
     const ttl = target.status === "working" || target.status === "blocked" ? REFRESH_ACTIVE_MS : REFRESH_IDLE_MS;
 
     if (this.inFlight.has(target.key)) return;
-    if (!force && prev && !sigChanged && (now - prev.at) < ttl) return;
+    if (!force && prev && !sigChanged && (now - prev.at) < ttl) {
+      if (!fromRender && prev.data && this.shouldRunDigest(target, prev.data, false)) {
+        cx.spawn(async (cx) => this.runDigestAsync(target, prev.data, cx, false));
+      }
+      return;
+    }
 
     const myFocusGen = this.focusGen;
     const myReqSeq = ++this.reqSeq;
@@ -326,21 +380,23 @@ export class TimelinePanel {
     if (!fromRender) cx.notify();
 
     cx.spawn(async (cx) => {
+      let freshData = null;
       try {
         const data = await this.fetchTranscript(target, prev?.data ?? null, force || sigChanged);
         if (this.closed) return;
         // ABA guard: only commit if this response is still relevant for the key
         if (myReqSeq < this.reqSeq && myFocusGen !== this.focusGen && target.key === this.lastTargetKey) return;
-        this.hostBackoffUntil.delete(hostKey);
+        this.targetBackoffUntil.delete(target.key);
         this.cache.set(target.key, {
           data,
           at: Date.now(),
           error: null,
           statusSig: target.statusSig,
         });
+        freshData = data;
       } catch (err) {
         if (this.closed) return;
-        this.hostBackoffUntil.set(hostKey, Date.now() + HOST_BACKOFF_MS);
+        this.targetBackoffUntil.set(target.key, Date.now() + TARGET_BACKOFF_MS);
         const existing = this.cache.get(target.key);
         this.cache.set(target.key, {
           data: existing?.data ?? null,
@@ -351,6 +407,10 @@ export class TimelinePanel {
       } finally {
         this.inFlight.delete(target.key);
         if (!this.closed) cx.notify();
+      }
+      // Run AI digest inside this already-spawned async task (never nest cx.spawn inside AsyncCx!)
+      if (!this.closed && freshData && target.key === this.lastTargetKey && this.isVisible()) {
+        await this.runDigestAsync(target, freshData, cx, false);
       }
     });
   }
@@ -433,47 +493,88 @@ export class TimelinePanel {
     return parsed;
   }
 
-  polishBrief(target, data, cx) {
-    if (!data?.turns?.length) return;
-    const pKey = `${data.sessionId || target.key}::${data.updatedAt || 0}`;
-    if (this.polishingKey === pKey) return;
-    this.polishingKey = pKey;
+  shouldRunDigest(target, data, force = false) {
+    if (checking() || !this.persist || this.closed) return false;
+    if (!data?.turns?.length || data.binding === "unbound" || data.binding === "unsupported") return false;
+    const { sessKey, exactKey, stateBucket } = this.digestKeys(target, data);
+    if (!force && this.polishedBriefs.has(exactKey)) return false;
+    if (this.polishingKey) return false;
+    const now = Date.now();
+    if (!force) {
+      if (now < (this.digestCooldownUntil.get(sessKey) ?? 0)) return false;
+      const hasPrior = this.latestBriefBySession.has(sessKey);
+      if (hasPrior && stateBucket === "work" && now - (this.lastDigestAt.get(sessKey) ?? 0) < DIGEST_WORKING_COOLDOWN_MS) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async runDigestAsync(target, data, cx, force = false) {
+    if (!this.shouldRunDigest(target, data, force)) return;
+    const { sessKey, exactKey } = this.digestKeys(target, data);
+    const now = Date.now();
+    this.polishingKey = exactKey;
+    this.lastDigestAt.set(sessKey, now);
+    this.lastDigestError = null;
     cx.notify();
 
-    const excerpt = data.turns.slice(-6).map((t) => {
-      const who = t.role === "user" ? "User" : "Agent";
-      return `${who}: ${(t.text || "").slice(0, 180)}`;
-    }).join("\n");
-
-    cx.spawn(async (cx) => {
-      try {
-        const script = `${appHome()}/mods/${MOD}/summarize.py`;
-        const res = await exec("python3", [
-          script,
-          activePolishModel(),
-          String(target.status || "idle"),
-          String(target.displayTitle || ""),
-          excerpt,
-          "brief",
-        ], { timeout: 14000 });
-        if (this.closed) return;
-        if (res.code === 0 && (res.stdout || "").trim()) {
-          const obj = JSON.parse(res.stdout.trim());
-          if (obj && (obj.goal || obj.now || obj.next)) {
-            this.polishedBriefs.set(pKey, {
-              goal: obj.goal || data.brief?.goal || "",
-              now: obj.now || data.brief?.now || "",
-              next: obj.next || data.brief?.next || "",
-              model: obj.model || "",
-            });
-          }
-        }
-      } catch {}
-      finally {
-        if (this.polishingKey === pKey) this.polishingKey = null;
-        if (!this.closed) cx.notify();
-      }
+    const lines = data.turns.slice(-8).map((t) => {
+      const who = t.role === "user" ? "User" : (t.kind === "asked" ? "Asked" : "Agent");
+      const meta = (t.toolsCount ?? 0) > 0
+        ? ` [${t.toolsCount}工具${(t.errorsCount ?? 0) > 0 ? `,${t.errorsCount}错` : ""}]`
+        : "";
+      return `${who}${meta}: ${safeSlice(t.text || "", 160)}`;
     });
+    const arts = (data.artifacts ?? []).map((a) => `${a.kind}:${a.label}`).join(", ");
+    if (arts) lines.push(`产物: ${arts}`);
+    if (data.activeTool?.name) lines.push(`当前工具: ${data.activeTool.name} ${data.activeTool.summary || ""}`.trim());
+    if (target.statusMsg) lines.push(`状态提示: ${safeSlice(target.statusMsg, 120)}`);
+    const excerpt = lines.join("\n");
+
+    try {
+      const script = `${appHome()}/mods/${MOD}/summarize.py`;
+      const res = await exec("python3", [
+        script,
+        activeSummaryModel(),
+        String(target.status || "idle"),
+        String(target.displayTitle || ""),
+        excerpt,
+        "brief",
+      ], { timeout: 22000 });
+      if (this.closed) return;
+      if (res.code === 0 && (res.stdout || "").trim()) {
+        const obj = JSON.parse(res.stdout.trim());
+        if (obj && (obj.goal || obj.now || obj.next)) {
+          const rec = {
+            key: exactKey,
+            sessKey,
+            goal: obj.goal || data.brief?.goal || "",
+            now: obj.now || data.brief?.now || "",
+            next: obj.next || data.brief?.next || "",
+            model: obj.model || "",
+            at: Date.now(),
+          };
+          this.polishedBriefs.set(exactKey, rec);
+          this.latestBriefBySession.set(sessKey, rec);
+          this.digestCooldownUntil.delete(sessKey);
+          this.lastDigestError = null;
+          this.saveBriefCache();
+        } else {
+          this.lastDigestError = "摘要返回为空";
+          this.digestCooldownUntil.set(sessKey, Date.now() + DIGEST_ERR_COOLDOWN_MS);
+        }
+      } else {
+        this.lastDigestError = (res.stderr || res.stdout || `exit ${res.code}`).trim().slice(0, 80);
+        this.digestCooldownUntil.set(sessKey, Date.now() + DIGEST_ERR_COOLDOWN_MS);
+      }
+    } catch (err) {
+      this.lastDigestError = String(err?.message ?? err ?? "摘要失败").slice(0, 80);
+      this.digestCooldownUntil.set(sessKey, Date.now() + DIGEST_ERR_COOLDOWN_MS);
+    } finally {
+      if (this.polishingKey === exactKey) this.polishingKey = null;
+      if (!this.closed) cx.notify();
+    }
   }
 
   copyValue(key, value, cx) {
@@ -782,11 +883,18 @@ export class TimelinePanel {
   renderBriefCard(t, target, data, monoFont, fgHex, cx) {
     const rawBrief = data?.brief;
     if (!rawBrief) return null;
-    const pKey = `${data.sessionId || target.key}::${data.updatedAt || 0}`;
-    const polished = this.polishedBriefs.get(pKey) ?? null;
-    const polishing = this.polishingKey === pKey;
-    const brief = polished
-      ? { ...rawBrief, goal: polished.goal, now: polished.now, next: polished.next }
+    const { sessKey, exactKey } = this.digestKeys(target, data);
+    const exactDigest = this.polishedBriefs.get(exactKey) ?? null;
+    const digest = exactDigest ?? this.latestBriefBySession.get(sessKey) ?? null;
+    const polishing = this.polishingKey === exactKey;
+    const collapsed = this.collapsedBriefs.has(target.key);
+    const brief = digest
+      ? {
+          ...rawBrief,
+          goal: digest.goal || rawBrief.goal,
+          now: digest.now || rawBrief.now,
+          next: rawBrief.urgent && target.statusMsg ? rawBrief.next : (digest.next || rawBrief.next),
+        }
       : rawBrief;
 
     const artifacts = Array.isArray(data?.artifacts) ? data.artifacts : [];
@@ -800,9 +908,11 @@ export class TimelinePanel {
 
     const epHint = rawBrief.episodeStartKnown === false
       ? "阶段起点超出窗口"
-      : (rawBrief.episodeStartTs && Date.now() - rawBrief.episodeStartTs >= 60_000)
-        ? `本阶段 · ${fmtAge(rawBrief.episodeStartTs)}`
-        : "";
+      : rawBrief.focusSliced
+        ? `近期焦点 · ${fmtAge(rawBrief.episodeStartTs)}`
+        : (rawBrief.episodeStartTs && Date.now() - rawBrief.episodeStartTs >= 60_000)
+          ? `本阶段 · ${fmtAge(rawBrief.episodeStartTs)}`
+          : "";
 
     const iconChip = (bgHex, col, iconPath, spin = false) => h_flex()
       .size(18)
@@ -820,35 +930,41 @@ export class TimelinePanel {
       .mt(8)
       .mb(4)
       .px(11)
-      .py(9.5)
-      .gap(6.5)
+      .py(collapsed ? 7.5 : 9.5)
+      .gap(6)
       .rounded(10)
       .bg(t.raised)
       .border_1()
       .border_color(brief.urgent ? blockedHex + "44" : t.border)
-      // Goal row
+      // Goal row (1-line compact when collapsed; crisp summary when expanded)
       .child(h_flex()
         .id("tl-brief-toggle")
         .gap(7.5)
         .items_start()
         .cursor_pointer()
         .on_click((_e, cx) => {
-          this.briefCollapsed = !this.briefCollapsed;
+          if (this.collapsedBriefs.has(target.key)) this.collapsedBriefs.delete(target.key);
+          else this.collapsedBriefs.add(target.key);
           cx.notify();
         })
         .child(iconChip(accentHex, t.accent, I("target")))
         .child(v_flex().flex_1().min_w(0).gap(2)
           .child(div()
             .w_full()
+            .when(collapsed, (d) => d.truncate())
             .text_size(12.5)
             .line_height("17px")
             .font_semibold()
             .text_color(t.foreground)
             .child(brief.goal || target.displayTitle))
-          .when(Boolean(epHint || polished), (el) => el.child(h_flex().gap(6).items_center()
+          .when(!collapsed && Boolean(epHint || digest || polishing), (el) => el.child(h_flex().gap(6).items_center()
             .when(Boolean(epHint), (x) => x.child(div().text_size(10).text_color(t.dim).child(epHint)))
-            .when(Boolean(polished), (x) => x.child(div().text_size(10).text_color(t.accent).child("✦ AI 润色"))))))
-        // Manual ✦ AI Brief Polish button (0 automatic LLM cost)
+            .when(polishing, (x) => x.child(div().text_size(10).text_color(t.accent).child("✦ 提炼摘要…")))
+            .when(!polishing && Boolean(digest), (x) => x.child(div().text_size(10).text_color(t.accent).opacity(0.85).child("✦ 摘要")))))
+          .when(collapsed, (el) => el.child(div()
+            .w_full().truncate().text_size(11).text_color(brief.urgent ? t.blocked : t.muted)
+            .child(brief.urgent ? brief.next : (brief.now || "")))))
+        // Refresh AI Digest button (auto-runs once per turn; click forces refresh)
         .when((data?.turns?.length ?? 0) > 0, (el) => el.child(h_flex()
           .id("tl-brief-polish")
           .size(20)
@@ -857,18 +973,18 @@ export class TimelinePanel {
           .justify_center()
           .rounded(5)
           .cursor_pointer()
-          .text_color(polishing || polished ? t.accent : t.dim)
+          .text_color(polishing || exactDigest ? t.accent : t.dim)
           .hover((s) => s.bg(t.hover).text_color(t.accent))
-          .tooltip(polished ? "已 AI 润色（点击重新提炼）" : "用 AI 提炼本阶段简报（按需触发）")
+          .tooltip(polishing ? "正在提炼摘要…" : (this.lastDigestError ? `上次摘要失败（${this.lastDigestError}），点击重试` : "刷新本窗口 AI 摘要"))
           .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
           .on_click((_ev, cx) => {
             cx.stop_propagation();
-            this.polishBrief(target, data, cx);
+            cx.spawn(async (cx) => this.runDigestAsync(target, data, cx, true));
           })
           .child(div().text_size(11.5).child(polishing ? "…" : "✦"))))
-        .child(svg(C(this.briefCollapsed ? "chevron-right" : "chevron-down"))
+        .child(svg(C(collapsed ? "chevron-right" : "chevron-down"))
           .size(11).flex_none().mt(3.5).text_color(t.dim)))
-      .when(!this.briefCollapsed, (card) => card
+      .when(!collapsed, (card) => card
         // Now row
         .child(h_flex().gap(7.5).items_start()
           .child(isWorking
@@ -1216,7 +1332,9 @@ export class TimelinePanel {
 
     if (!checking() && this.persist && this.isVisible()) {
       const prev = this.cache.get(target.key);
-      if (target.key !== this.lastTargetKey || !prev) {
+      const ttl = target.status === "working" || target.status === "blocked" ? REFRESH_ACTIVE_MS : REFRESH_IDLE_MS;
+      const stale = Boolean(prev && (prev.statusSig !== target.statusSig || (Date.now() - prev.at) >= ttl));
+      if (target.key !== this.lastTargetKey || !prev || stale) {
         this.syncActive(cx, false, true);
       }
     }

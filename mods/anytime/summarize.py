@@ -30,13 +30,13 @@ SYSTEM_PROMPT_CHAT = (
 )
 
 SYSTEM_PROMPT_BRIEF = (
-    "你是开发会话简报提炼器。根据当前阶段（Episode）的目标与最近几轮对话，输出严格的单行 JSON 对象："
+    "你是极简开发会话简报器。根据当前窗口最近的对话摘录、产物与状态，输出严格的单行 JSON："
     '{"goal":"...","now":"...","next":"..."}。\n'
-    "规则：\n"
-    "- goal：15-32字，本阶段核心目标；\n"
-    "- now：18-44字，目前已完成到哪一步或正在执行什么，保留关键文件名/数字；\n"
-    "- next：15-38字，下一步动作或需要用户确认的卡点；\n"
-    "- 纯中文极简风格，不要 Markdown 代码块、不要多余解释、不要换行。"
+    "严格要求（去掉一切废话、客套、表格符号和代码片段）：\n"
+    "- goal：10-22字，一句话点明这一段正在推进的核心目标；\n"
+    "- now：12-30字，直接说刚完成了什么或正在执行什么，保留关键文件名/数字；\n"
+    "- next：10-24字，直接说下一步或当前卡点（无卡点可写如「可验收或继续下达指令」）；\n"
+    "- 纯中文极简风格，不要 Markdown、不要引号包裹、不要换行。"
 )
 
 ACTION_SAFETY_RE = re.compile(
@@ -149,7 +149,7 @@ def call_anthropic(cfg: dict, system_prompt: str, user_prompt: str) -> str:
     is_deepseek = "deepseek" in cfg["id"].lower()
     body = {
         "model": cfg["id"],
-        "max_tokens": 512 if is_deepseek else 180,
+        "max_tokens": 512 if is_deepseek else 320,
         "system": system_prompt,
         "messages": [{"role": "user", "content": user_prompt}],
     }
@@ -247,9 +247,9 @@ def main():
                 obj = json.loads(m.group(0) if m else cleaned_raw)
                 if isinstance(obj, dict) and (obj.get("goal") or obj.get("now") or obj.get("next")):
                     out_brief = {
-                        "goal": clean_summary(str(obj.get("goal") or ""), 64),
-                        "now": clean_summary(str(obj.get("now") or ""), 96),
-                        "next": clean_summary(str(obj.get("next") or ""), 84),
+                        "goal": clean_summary(str(obj.get("goal") or ""), 38),
+                        "now": clean_summary(str(obj.get("now") or ""), 54),
+                        "next": clean_summary(str(obj.get("next") or ""), 46),
                         "model": model_id,
                     }
                     print(json.dumps(out_brief, ensure_ascii=False))

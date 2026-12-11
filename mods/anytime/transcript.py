@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 TAIL_CHUNK = 512 * 1024
 MAX_BACK_BYTES = 2 * 1024 * 1024
 EPISODE_GAP_MS = 2 * 3600 * 1000
+RECENT_FOCUS_WINDOW_MS = 75 * 60 * 1000
+RECENT_FOCUS_TURNS = 10
 
 ISO_FRAC_RE = re.compile(r"(\.\d+)([+-]\d\d:\d\d|Z)?$")
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:file://|https?://)[^)]+\)")
@@ -560,6 +562,9 @@ def bind_antigravity(fp: dict):
     # Strong title winner
     if top[0] >= 80 and top[0] >= sec[0] + 30:
         return {"path": top[4], "sessionId": top[2], "sessionTitle": top[3], "binding": "tentative", "reason": "agy_title_match"}
+    # If the window has a specific non-generic title hint that matched NOTHING, never hijack another titled session
+    if hints and top[0] == 0 and top[3]:
+        return {"path": None, "binding": "unbound", "reason": "agy_title_mismatch"}
     # Clear recency winner matched to status_ms
     if top[0] == sec[0] and status_ms > 0 and abs(top[1] - status_ms) <= 120_000 and abs(sec[1] - status_ms) > abs(top[1] - status_ms) + 120_000:
         return {"path": top[4], "sessionId": top[2], "sessionTitle": top[3], "binding": "tentative", "reason": "agy_status_time"}
@@ -581,13 +586,28 @@ def tool_category(name: str) -> str:
     return "other"
 
 
+def unwrap_arg_str(v) -> str:
+    if not isinstance(v, str):
+        return ""
+    s = v.strip()
+    # AGY transcript exports JSON-quoted string values inside `args` dicts (e.g. '"/path/to/file"')
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            u = json.loads(s)
+            if isinstance(u, str):
+                s = u.strip()
+        except Exception:
+            s = s[1:-1].strip()
+    return s
+
+
 def extract_tool_path(args) -> str:
     if not isinstance(args, dict):
         return ""
     for k in ("Path", "path", "file_path", "TargetFile", "target_file", "notebook_path"):
-        v = args.get(k)
-        if isinstance(v, str) and v.strip():
-            return v.strip()
+        v = unwrap_arg_str(args.get(k))
+        if v:
+            return v
     return ""
 
 
@@ -599,9 +619,9 @@ def summarize_tool_call(name: str, args, cwd: str) -> dict:
     summary = ""
     if isinstance(args, dict):
         for k in ("CommandLine", "command", "cmd"):
-            v = args.get(k)
-            if isinstance(v, str) and v.strip():
-                cmd = v.strip().splitlines()[0]
+            v = unwrap_arg_str(args.get(k))
+            if v:
+                cmd = v.splitlines()[0]
                 break
         if fpath:
             summary = rel_path(fpath, cwd)
@@ -609,12 +629,12 @@ def summarize_tool_call(name: str, args, cwd: str) -> dict:
             summary = cmd
         else:
             for k in ("query", "Query", "url", "Url", "Pattern", "pattern", "Description", "toolSummary"):
-                v = args.get(k)
-                if isinstance(v, str) and v.strip():
-                    summary = v.strip().splitlines()[0]
+                v = unwrap_arg_str(args.get(k))
+                if v:
+                    summary = v.splitlines()[0]
                     break
     elif isinstance(args, str) and args.strip():
-        summary = args.strip().splitlines()[0]
+        summary = unwrap_arg_str(args).splitlines()[0]
     if len(summary) > 58:
         summary = summary[:57] + "…"
     return {
@@ -1115,15 +1135,53 @@ def extract_verified_artifacts(episode_turns: list, cwd: str) -> list:
                     u = m.group(0).rstrip(".,;:!?`\"'）】>》")
                     if len(u) < 10 or "file://" in u or "127.0.0.1:0" in u or "example.com" in u or u.endswith(".git"):
                         continue
-                    if u not in seen_urls:
-                        seen_urls.add(u)
-                        lbl = re.sub(r"^https?://", "", u)
+                    # Ignore bare low-port host:port noise (e.g. 127.0.0.1:25)
+                    pm = re.search(r"^(?:https?://)?(?:localhost|127\.0\.0\.1):(\d+)", u)
+                    if pm and int(pm.group(1)) < 80:
+                        continue
+                    norm_u = u if u.startswith("http") else f"http://{u}"
+                    if norm_u not in seen_urls:
+                        seen_urls.add(norm_u)
+                        lbl = re.sub(r"^https?://", "", norm_u)
                         if len(lbl) > 30:
                             lbl = lbl[:29] + "…"
-                        urls.append({"kind": "url", "label": lbl, "value": u if u.startswith("http") else f"http://{u}"})
+                        urls.append({"kind": "url", "label": lbl, "value": norm_u})
 
     # Top 3 modified files + up to 2 commits + up to 2 URLs
     return files[:3] + commits[:2] + urls[:2]
+
+
+def compact_snippet(raw: str, max_len: int) -> str:
+    s = clean_text(raw, max_len * 2)
+    # Strip markdown table separators/cells and decorative dashes for crisp brief drafts
+    s = re.sub(r"\|[-:\s|]+\|", " ", s)
+    s = re.sub(r"\s*\|\s*", " · ", s)
+    s = re.sub(r"\s+", " ", s).strip(" ·-")
+    if len(s) > max_len:
+        return s[: max_len - 1].rstrip() + "…"
+    return s
+
+
+def pick_focus_slice(episode_turns: list) -> list:
+    """Keep the brief anchored on recent active work when a continuous chat runs for hours."""
+    if len(episode_turns) <= RECENT_FOCUS_TURNS:
+        return episode_turns
+    last_ts = episode_turns[-1].get("endTs") or episode_turns[-1].get("ts") or 0
+    first_ts = episode_turns[0].get("ts") or 0
+    if not last_ts or (last_ts - first_ts) <= RECENT_FOCUS_WINDOW_MS:
+        return episode_turns
+    cutoff = last_ts - RECENT_FOCUS_WINDOW_MS
+    start = len(episode_turns) - RECENT_FOCUS_TURNS
+    for i in range(len(episode_turns) - 1, -1, -1):
+        ts = episode_turns[i].get("ts") or 0
+        if ts and ts < cutoff and (len(episode_turns) - i) >= 6:
+            start = i + 1
+            break
+    # Prefer starting on a user turn within the recent window
+    for j in range(start, len(episode_turns)):
+        if episode_turns[j].get("role") == "user":
+            return episode_turns[j:]
+    return episode_turns[start:]
 
 
 def build_brief(episode_turns: list, episode_start_known: bool, active_tool, fp: dict, session_title: str) -> dict:
@@ -1131,24 +1189,25 @@ def build_brief(episode_turns: list, episode_start_known: bool, active_tool, fp:
     status_msg = str(fp.get("statusMsg") or "").strip()
     block_kind = str(fp.get("blockKind") or "").strip()
 
-    first_user = next((t for t in episode_turns if t["role"] == "user"), None)
-    goal = clean_text(first_user["text"], 115) if first_user else (session_title or str(fp.get("tabName") or fp.get("title") or "当前会话"))
+    focus_turns = pick_focus_slice(episode_turns)
+    first_user = next((t for t in focus_turns if t["role"] == "user"), None) or next((t for t in episode_turns if t["role"] == "user"), None)
+    goal = compact_snippet(first_user["text"], 56) if first_user else compact_snippet(session_title or str(fp.get("tabName") or fp.get("title") or "当前会话"), 56)
 
-    last_agent = next((t for t in reversed(episode_turns) if t["role"] == "agent" and t.get("fullText")), None)
-    last_any_agent = next((t for t in reversed(episode_turns) if t["role"] == "agent"), None)
-    last_user = next((t for t in reversed(episode_turns) if t["role"] == "user"), None)
+    last_agent = next((t for t in reversed(focus_turns) if t["role"] == "agent" and t.get("fullText")), None)
+    last_any_agent = next((t for t in reversed(focus_turns) if t["role"] == "agent"), None)
+    last_user = next((t for t in reversed(focus_turns) if t["role"] == "user"), None)
 
     if status == "working" and active_tool:
         asum = f" · {active_tool['summary']}" if active_tool.get("summary") else ""
-        now_text = f"执行中：{active_tool['name']}{asum}"
+        now_text = compact_snippet(f"执行中：{active_tool['name']}{asum}", 68)
     elif status == "working" and last_any_agent and not last_any_agent.get("fullText") and last_any_agent.get("toolsCount"):
         now_text = f"执行中 · 已调用 {last_any_agent['toolsCount']} 项工具"
     elif last_agent:
-        now_text = clean_text(last_agent["text"], 135)
+        now_text = compact_snippet(last_agent["text"], 68)
     elif last_any_agent:
-        now_text = clean_text(last_any_agent["text"], 135)
+        now_text = compact_snippet(last_any_agent["text"], 68)
     elif status_msg:
-        now_text = clean_text(status_msg, 135)
+        now_text = compact_snippet(status_msg, 68)
     else:
         now_text = "会话已就绪，等待下一步输出"
 
@@ -1157,34 +1216,35 @@ def build_brief(episode_turns: list, episode_start_known: bool, active_tool, fp:
         next_urgent = True
         if block_kind == "permission" and active_tool:
             asum = f" {active_tool['summary']}" if active_tool.get("summary") else ""
-            next_text = f"待批准：{active_tool['name']}{asum}"
+            next_text = compact_snippet(f"待批准：{active_tool['name']}{asum}", 62)
         elif status_msg:
-            next_text = clean_text(status_msg, 135)
+            next_text = compact_snippet(status_msg, 62)
         elif last_agent and last_agent.get("kind") == "asked":
-            next_text = clean_text(last_agent["text"], 135)
+            next_text = compact_snippet(last_agent["text"], 62)
         else:
             next_text = "等待你的确认或处理"
     elif status == "working":
         if last_user and (not last_agent or (last_user.get("ts") or 0) >= (last_agent.get("ts") or 0)):
-            next_text = f"正在处理：{clean_text(last_user['text'], 110)}"
+            next_text = compact_snippet(f"正在处理：{last_user['text']}", 62)
         else:
             next_text = "Agent 正在持续执行中…"
     elif last_agent and last_agent.get("kind") == "asked":
         next_urgent = True
         ft = last_agent.get("fullText") or last_agent.get("text") or ""
         q_lines = [ln.strip() for ln in ft.splitlines() if "?" in ln or "？" in ln]
-        next_text = clean_text(q_lines[-1] if q_lines else last_agent["text"], 135)
+        next_text = compact_snippet(q_lines[-1] if q_lines else last_agent["text"], 62)
     else:
         next_text = "当前阶段已收敛，可继续下达新指令"
 
-    ep_ts = episode_turns[0].get("ts") or 0 if episode_turns else 0
+    ep_ts = focus_turns[0].get("ts") or 0 if focus_turns else 0
     return {
         "goal": goal,
         "now": now_text,
         "next": next_text,
         "urgent": next_urgent,
         "episodeStartTs": ep_ts,
-        "episodeStartKnown": episode_start_known,
+        "episodeStartKnown": episode_start_known if len(focus_turns) == len(episode_turns) else True,
+        "focusSliced": len(focus_turns) < len(episode_turns),
     }
 
 
