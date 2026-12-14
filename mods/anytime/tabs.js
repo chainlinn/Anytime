@@ -8,7 +8,7 @@ import { markFill } from "./spaces.js";
 import { setRelayScope } from "./relay.js";
 import { TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 import { InboxController, readInboxState } from "./inbox.js";
-import { readTodoBadgeCount } from "./todo.js";
+import { readPlaneBadgeCount, readPlaneSnapshot, runPlaneSync } from "./plane.js";
 
 const MOD = "anytime";
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -45,7 +45,7 @@ function shownPanel(panel, body) {
 }
 
 const PER_SPACE_PANELS = new Set(["files", "changes"]);
-const GLOBAL_PANELS = new Set(["todo", "timeline"]);
+const GLOBAL_PANELS = new Set(["plane", "timeline"]);
 
 function savedPanels() {
   try {
@@ -107,7 +107,7 @@ export class AnytimeTabs {
         if (next.count !== prev.count || next.blocked !== prev.blocked) cx.notify();
       });
 
-      // Clear legacy chat.* shared keys & sanitize stale saved `chat` stack selection
+      // Clear legacy chat.* shared keys & sanitize stale saved `chat` / `todo` stack selection
       if (shared("chat.badge") !== null) setShared("chat.badge", null);
       if (shared("chat.ack") !== null) setShared("chat.ack", null);
       savedPanels();
@@ -115,7 +115,26 @@ export class AnytimeTabs {
       const body = findNode(root, "panel-body");
       if (body?.active === "chat") {
         run("layout.select", { stack: "panel-body", child: "timeline" });
+      } else if (body?.active === "todo") {
+        run("layout.select", { stack: "panel-body", child: "plane" });
       }
+
+      // Quiet background Plane sync so top-bar active count stays live even with drawer closed
+      cx.timer.after(1500, (cx) => {
+        cx.spawn(async (cx) => {
+          await runPlaneSync(false);
+          cx.notify();
+        });
+      });
+      cx.timer.every(180000, (cx) => {
+        if (!window()?.visible) return;
+        const snap = readPlaneSnapshot();
+        if (snap?.status === "unconfigured") return;
+        cx.spawn(async (cx) => {
+          await runPlaneSync(false);
+          cx.notify();
+        });
+      });
 
       // Single authoritative listener for `anytime.*` commands (keybinding, command palette, CLI)
       cx.spawn(async (cx) => {
@@ -132,11 +151,11 @@ export class AnytimeTabs {
             const cur = shownPanel(p, b);
             this.showPanel(cur === "timeline" ? null : "timeline", cx);
           }
-          else if (cmd === "todo") {
+          else if (cmd === "plane" || cmd === "todo") {
             const r = layout();
             const p = findNode(r, "panel"), b = findNode(r, "panel-body");
             const cur = shownPanel(p, b);
-            this.showPanel(cur === "todo" ? null : "todo", cx);
+            this.showPanel(cur === "plane" ? null : "plane", cx);
           }
           else if (cmd === "scope.local") setRelayScope(null);
           else if (typeof cmd === "string" && cmd.startsWith("scope.")) setRelayScope(cmd.slice(6) || null);
@@ -429,6 +448,10 @@ export class AnytimeTabs {
       run("layout.select", { stack: "panel-body", child: "timeline" });
       return;
     }
+    if (body?.active === "todo") {
+      run("layout.select", { stack: "panel-body", child: "plane" });
+      return;
+    }
     const now = shownPanel(panel, body);
     const stored = savedPanels()[space.id];
     if (space.id !== this.space) {
@@ -596,11 +619,11 @@ export class AnytimeTabs {
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     this.syncPanel(space, panel, body, enabled, cx);
 
-    // Authoritative global attention count from always-mounted InboxController + local Daily TODO count
+    // Authoritative global attention count from always-mounted InboxController + Plane active count
     const inboxState = this.inbox ? this.inbox.reconcile() : readInboxState();
     const pendingCount = inboxState.count ?? 0;
     const blockedCount = inboxState.blocked ?? 0;
-    const todoCount = readTodoBadgeCount();
+    const planeCount = readPlaneBadgeCount();
 
     const panelButton = (id, lbl, iconPath, badge = 0, urgent = false, badgeTone = "status") => {
       const on = panel && !panel.hidden && body?.active === id;
@@ -697,7 +720,7 @@ export class AnytimeTabs {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center().gap(2)
-        .when(panelIcons, (el) => el.child(panelButton("todo", "Todo", `mods/${MOD}/icons/todo.svg`, todoCount, false, "neutral")))
+        .when(panelIcons, (el) => el.child(panelButton("plane", "Plane", `mods/${MOD}/icons/plane.svg`, planeCount, false, "neutral")))
         .when(panelIcons, (el) => el.child(panelButton("timeline", "Timeline", `mods/${MOD}/icons/timeline.svg`, pendingCount, blockedCount > 0)))
         .when(panelIcons && enabled.includes("files"), (el) => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), (el) => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))

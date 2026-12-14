@@ -9,7 +9,7 @@ import { activePeers } from "./peer.js";
 import { TopologyOverlay, TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 import { AnytimeTabs } from "./tabs.js";
 import { TimelinePanel } from "./timeline.js";
-import { TodoPanel } from "./todo.js";
+import { PlanePanel } from "./plane.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 
 export default class SheetSide extends View {
@@ -58,14 +58,14 @@ export default class SheetSide extends View {
       this.tabs = new AnytimeTabs(cx);
     } else if (this.part === "timeline" || this.part === "chat") {
       this.timeline = new TimelinePanel(cx, persist);
-    } else if (this.part === "todo") {
-      this.todo = new TodoPanel(cx, persist);
+    } else if (this.part === "plane" || this.part === "todo") {
+      this.plane = new PlanePanel(cx, persist);
     }
   }
 
   close() {
     this.timeline?.close?.();
-    this.todo?.close?.();
+    this.plane?.close?.();
     this.topology?.close?.();
   }
 
@@ -396,7 +396,7 @@ export default class SheetSide extends View {
     if (this.menu) return this.menu.render(t);
     if (this.tabs) return this.tabs.render(t, cx);
     if (this.timeline) return this.timeline.render(t, cx);
-    if (this.todo) return this.todo.render(t, cx);
+    if (this.plane) return this.plane.render(t, cx);
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
     const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;

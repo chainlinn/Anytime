@@ -40,6 +40,7 @@ collect_from_herdr() {
     [[ -f "$REPO_DIR/mods/anytime/summarize.py" ]] && chmod 755 "$REPO_DIR/mods/anytime/summarize.py"
     [[ -f "$REPO_DIR/mods/anytime/transcript.py" ]] && chmod 755 "$REPO_DIR/mods/anytime/transcript.py"
     [[ -f "$REPO_DIR/mods/anytime/peer-bridge.py" ]] && chmod 755 "$REPO_DIR/mods/anytime/peer-bridge.py"
+    [[ -f "$REPO_DIR/mods/anytime/plane.py" ]] && chmod 755 "$REPO_DIR/mods/anytime/plane.py"
     [[ -f "$REPO_DIR/mods/anytime/relay-ssh.sh" ]] && chmod 755 "$REPO_DIR/mods/anytime/relay-ssh.sh"
   else
     echo "Warning: $HERDR_HOME/mods/anytime not found" >&2
@@ -116,6 +117,7 @@ install_to_herdr() {
   [[ -f "$HERDR_HOME/mods/anytime/summarize.py" ]] && chmod 755 "$HERDR_HOME/mods/anytime/summarize.py"
   [[ -f "$HERDR_HOME/mods/anytime/transcript.py" ]] && chmod 755 "$HERDR_HOME/mods/anytime/transcript.py"
   [[ -f "$HERDR_HOME/mods/anytime/peer-bridge.py" ]] && chmod 755 "$HERDR_HOME/mods/anytime/peer-bridge.py"
+  [[ -f "$HERDR_HOME/mods/anytime/plane.py" ]] && chmod 755 "$HERDR_HOME/mods/anytime/plane.py"
   if [[ -f "$HERDR_HOME/mods/anytime/relay-ssh.sh" ]]; then
     chmod 755 "$HERDR_HOME/mods/anytime/relay-ssh.sh"
     mkdir -p "$HOME/.local/bin"

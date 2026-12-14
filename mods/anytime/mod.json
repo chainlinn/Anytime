@@ -21,9 +21,9 @@
       "words": "topology mesh network hc peer reverse bridge discover"
     },
     {
-      "title": "Toggle daily TODO",
-      "command": "anytime.todo",
-      "words": "todo task daily checklist today focus"
+      "title": "Toggle Plane tasks (read-only)",
+      "command": "anytime.plane",
+      "words": "plane tasks issues work items todo daily"
     },
     {
       "title": "Toggle session timeline & brief",
