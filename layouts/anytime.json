@@ -397,6 +397,17 @@
                       "active": "timeline",
                       "children": [
                         {
+                          "id": "todo",
+                          "type": "block",
+                          "content": {
+                            "mod": "anytime",
+                            "props": {
+                              "part": "todo",
+                              "bare": true
+                            }
+                          }
+                        },
+                        {
                           "id": "timeline",
                           "type": "block",
                           "content": {

@@ -8,6 +8,7 @@ import { markFill } from "./spaces.js";
 import { setRelayScope } from "./relay.js";
 import { TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 import { InboxController, readInboxState } from "./inbox.js";
+import { readTodoBadgeCount } from "./todo.js";
 
 const MOD = "anytime";
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -44,6 +45,7 @@ function shownPanel(panel, body) {
 }
 
 const PER_SPACE_PANELS = new Set(["files", "changes"]);
+const GLOBAL_PANELS = new Set(["todo", "timeline"]);
 
 function savedPanels() {
   try {
@@ -129,6 +131,12 @@ export class AnytimeTabs {
             const p = findNode(r, "panel"), b = findNode(r, "panel-body");
             const cur = shownPanel(p, b);
             this.showPanel(cur === "timeline" ? null : "timeline", cx);
+          }
+          else if (cmd === "todo") {
+            const r = layout();
+            const p = findNode(r, "panel"), b = findNode(r, "panel-body");
+            const cur = shownPanel(p, b);
+            this.showPanel(cur === "todo" ? null : "todo", cx);
           }
           else if (cmd === "scope.local") setRelayScope(null);
           else if (typeof cmd === "string" && cmd.startsWith("scope.")) setRelayScope(cmd.slice(6) || null);
@@ -427,7 +435,7 @@ export class AnytimeTabs {
       const switching = this.space !== undefined;
       this.space = space.id;
       this.pending = null;
-      if (now === "timeline") return;
+      if (GLOBAL_PANELS.has(now)) return;
       const want = enabled.includes(stored) ? stored : null;
       if (switching && want !== now) {
         this.showPanel(want, cx);
@@ -436,7 +444,7 @@ export class AnytimeTabs {
     }
     if (this.pending && this.pending.want !== now) return;
     this.pending = null;
-    if (now === "timeline") return;
+    if (GLOBAL_PANELS.has(now)) return;
     if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
       this.savePanel(space.id, now);
     }
@@ -507,8 +515,8 @@ export class AnytimeTabs {
     const right = compact ? 4 : 12;
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
     const tabRoom = rowWidth - left - right - restore - backWidth - captionWidth - 28;
-    const panelWidths = 88 + (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
-    const iconWidths = (1 + enabled.filter((panel) => panel === "files" || panel === "changes").length) * 32;
+    const panelWidths = 68 + 88 + (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
+    const iconWidths = (2 + enabled.filter((panel) => panel === "files" || panel === "changes").length) * 32;
     const panelLabels = tabRoom >= 110 + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
     const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
@@ -588,13 +596,24 @@ export class AnytimeTabs {
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     this.syncPanel(space, panel, body, enabled, cx);
 
-    // Authoritative global attention count from always-mounted InboxController
+    // Authoritative global attention count from always-mounted InboxController + local Daily TODO count
     const inboxState = this.inbox ? this.inbox.reconcile() : readInboxState();
     const pendingCount = inboxState.count ?? 0;
     const blockedCount = inboxState.blocked ?? 0;
+    const todoCount = readTodoBadgeCount();
 
-    const panelButton = (id, lbl, iconPath, badge = 0, urgent = false) => {
+    const panelButton = (id, lbl, iconPath, badge = 0, urgent = false, badgeTone = "status") => {
       const on = panel && !panel.hidden && body?.active === id;
+      const fgHex = typeof t.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
+      const badgeBg = badgeTone === "neutral"
+        ? fgHex + "14"
+        : (urgent ? t.blocked + "26" : t.done + "24");
+      const badgeInk = badgeTone === "neutral"
+        ? (on ? t.foreground : t.muted)
+        : (urgent ? t.blocked : t.done);
+      const dotBg = badgeTone === "neutral"
+        ? t.accent
+        : (urgent ? t.blocked : t.done);
       return h_flex().id(`panel-${id}`).relative().h(28).px(9).gap(6).flex_none().items_center().rounded(7).cursor_pointer()
         .accessibility_label(lbl).when(!panelLabels, (el) => el.tooltip(lbl))
         .text_size(12.5).when(on, (el) => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
@@ -603,12 +622,12 @@ export class AnytimeTabs {
         .child(svg(iconPath).size(14))
         .when(panelLabels, (el) => el.child(lbl))
         .when(badge > 0 && panelLabels, (el) => el.child(div().px(4.5).h(15).rounded_full().flex().items_center().justify_center()
-          .bg(urgent ? t.blocked + "26" : t.done + "24")
+          .bg(badgeBg)
           .text_size(10).font_semibold()
-          .text_color(urgent ? t.blocked : t.done)
+          .text_color(badgeInk)
           .child(String(badge))))
         .when(badge > 0 && !panelLabels, (el) => el.child(div().absolute().top(4).right(4).size(5.5).rounded_full()
-          .bg(urgent ? t.blocked : t.done)));
+          .bg(dotBg)));
     };
     const windowIcon = (name) => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
@@ -678,6 +697,7 @@ export class AnytimeTabs {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center().gap(2)
+        .when(panelIcons, (el) => el.child(panelButton("todo", "Todo", `mods/${MOD}/icons/todo.svg`, todoCount, false, "neutral")))
         .when(panelIcons, (el) => el.child(panelButton("timeline", "Timeline", `mods/${MOD}/icons/timeline.svg`, pendingCount, blockedCount > 0)))
         .when(panelIcons && enabled.includes("files"), (el) => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), (el) => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
