@@ -77,6 +77,11 @@ def load_config():
     for p in CONFIG_PATHS:
         if os.path.isfile(p):
             try:
+                try:
+                    if (os.stat(p).st_mode & 0o077) != 0:
+                        os.chmod(p, 0o600)
+                except OSError:
+                    pass
                 with open(p, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
