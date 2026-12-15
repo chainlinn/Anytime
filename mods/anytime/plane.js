@@ -113,7 +113,8 @@ export async function runPlaneSync(force = false) {
     }
     if (!parsed || typeof parsed !== "object") {
       const prev = readPlaneSnapshot();
-      const errMsg = (res.stderr || "").trim().split("\n")[0] || "Plane 同步返回异常";
+      // The exception message is at the end of a Python traceback.
+      const errMsg = (res.stderr || "").trim().split(/\r?\n/).pop() || "Plane 同步返回异常";
       const next = prev?.status === "ok" && !force
         ? { ...prev, lastError: errMsg }
         : { status: "error", error: errMsg };
