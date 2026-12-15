@@ -17,6 +17,7 @@ import json
 import os
 import ssl
 import sys
+from typing import Optional
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -145,7 +146,7 @@ class PlaneClient:
             handlers.append(urllib.request.HTTPSHandler(context=self.ssl_ctx))
         self.opener = urllib.request.build_opener(*handlers)
 
-    def get_json(self, path: str, query: dict | None = None):
+    def get_json(self, path: str, query: Optional[dict] = None):
         url = f"{self.api_root}{path}"
         if query:
             qs = urllib.parse.urlencode({k: v for k, v in query.items() if v is not None and v != ""})
@@ -196,7 +197,7 @@ def local_today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-def iso_to_local_day(ts: str | None) -> str:
+def iso_to_local_day(ts: Optional[str]) -> str:
     if not ts or not isinstance(ts, str):
         return ""
     s = ts.strip()
