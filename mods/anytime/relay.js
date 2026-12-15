@@ -14,6 +14,7 @@ const SPLIT_MARK = "__ANYTIME_SPLIT__";
 const NO_HC_MARK = "__ANYTIME_NO_HC__";
 const ROUTES_LS_KEY = "anytime.relay.routes.v1";
 const AUTO_DISCOVER_LS_KEY = "anytime.relay.autoDiscover.v1";
+const HIDDEN_MACHINES_LS_KEY = "anytime.machines.hidden.v1";
 
 const HC_NAME_RE = /^[a-z0-9][a-z0-9_.-]{0,31}$/;
 const TERM_ID_RE = /^t[0-9a-z]+$/;
@@ -118,6 +119,69 @@ export function setRelayIdDismissed(coreId, dismissed) {
   if (dismissed) all[coreId] = Date.now();
   else delete all[coreId];
   setShared("relay.dismissed", all);
+}
+
+function readStoredHiddenMachines() {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(HIDDEN_MACHINES_LS_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    }
+  } catch {}
+  return {};
+}
+
+export function hiddenMachinesMap() {
+  const s = shared("machines.hidden");
+  if (s && typeof s === "object" && !Array.isArray(s)) return s;
+  return readStoredHiddenMachines();
+}
+
+export function isMachineHidden(name) {
+  return Boolean(typeof name === "string" && name.length > 0 && hiddenMachinesMap()[name]);
+}
+
+export function hiddenMachinesCount() {
+  return Object.keys(hiddenMachinesMap()).length;
+}
+
+export function showHiddenMachines() {
+  return Boolean(shared("machines.showHidden"));
+}
+
+export function setShowHiddenMachines(show) {
+  setShared("machines.showHidden", Boolean(show));
+}
+
+export function isMachineEffectivelyHidden(name) {
+  return Boolean(typeof name === "string" && name.length > 0 && !showHiddenMachines() && isMachineHidden(name));
+}
+
+export function hydrateHiddenMachines() {
+  if (shared("machines.hidden") && typeof shared("machines.hidden") === "object") return;
+  const stored = readStoredHiddenMachines();
+  setShared("machines.hidden", stored);
+}
+
+export function setMachineHidden(name, hidden, persist = true) {
+  if (typeof name !== "string" || !name.trim()) return;
+  const key = name.trim();
+  const next = { ...hiddenMachinesMap() };
+  if (hidden) next[key] = Date.now();
+  else delete next[key];
+  setShared("machines.hidden", next);
+  if (persist) {
+    try {
+      if (typeof localStorage !== "undefined") localStorage.setItem(HIDDEN_MACHINES_LS_KEY, JSON.stringify(next));
+    } catch {}
+  }
+  if (hidden && relayScope() === key && !showHiddenMachines()) {
+    setRelayScope(null);
+  }
+  if (!hidden && Object.keys(next).length === 0 && showHiddenMachines()) {
+    setShowHiddenMachines(false);
+  }
 }
 
 export function isValidHcName(name) {

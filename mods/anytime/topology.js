@@ -15,6 +15,8 @@ import {
   DISCOVERY_TTL_MS,
   isInboundReverseMachine,
   isLiveInboundReverseMachine,
+  isMachineEffectivelyHidden,
+  isMachineHidden,
   isValidHcName,
   probeParentDownstream,
   readAllLocalMachines,
@@ -362,7 +364,9 @@ export class TopologyOverlay {
     const slotByName = new Map(slots.map((s) => [s.name, s]));
 
     const names = new Set([...slotByName.keys(), ...hcByName.keys()]);
-    const allM = [...names].map((name) => {
+    const allM = [...names]
+      .filter((name) => !isMachineEffectivelyHidden(name))
+      .map((name) => {
       const slot = slotByName.get(name) ?? null;
       const hcInfo = hcByName.get(name) ?? null;
       const connected = hcInfo
@@ -1101,14 +1105,17 @@ export class TopologyOverlay {
               : (dark ? fgHex + "16" : fgHex + "1a");
 
     const dotCol = node.connected ? (isInbound ? t.ansi6 : t.done) : t.dim;
+    const isHiddenNode = node.key !== "local" && isMachineHidden(node.key);
     const badgeText = isSource
       ? "起点"
       : isDraftConsumer
         ? "挂载到"
         : isDraftProvider
           ? "被发现"
-          : null;
-    const badgeCol = isDraftProvider ? t.done : t.accent;
+          : isHiddenNode
+            ? "已隐藏"
+            : null;
+    const badgeCol = isDraftProvider ? t.done : (isHiddenNode ? t.dim : t.accent);
 
     return v_flex()
       .id(`topo-node-${node.key}`)
@@ -1126,6 +1133,7 @@ export class TopologyOverlay {
       .border_color(borderCol)
       .when(isHub || !dark, (el) => el.shadow_sm())
       .when(!node.connected, (el) => el.opacity(0.42))
+      .when(node.connected && isHiddenNode, (el) => el.opacity(0.56))
       .when(node.connected, (el) => el.cursor_pointer())
       .tooltip(node.connected
         ? (activeLinkFrom && activeLinkFrom !== node.key

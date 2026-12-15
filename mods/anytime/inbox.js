@@ -9,6 +9,7 @@
 
 import { agents, checking, focused, panes, run, setShared, shared, spaces, terminals } from "herdr";
 import { clean } from "./agents.js";
+import { isMachineEffectivelyHidden } from "./relay.js";
 
 const INBOX_STATE_KEY = "inbox.state";
 const INBOX_DISMISSED_KEY = "inbox.dismissed";
@@ -310,6 +311,7 @@ export class InboxController {
       const tab = tabById.get(p.tab);
       const spObj = spaceByTab.get(p.tab);
       if (!tab || !spObj) continue;
+      if (isMachineEffectivelyHidden(spObj.machine)) continue;
 
       const coreTerm = termByAddr.get(p.terminal);
       if (coreTerm && coreTerm.state !== "live") continue;

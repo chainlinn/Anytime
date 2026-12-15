@@ -4,7 +4,7 @@ import { agents, checking, closeOverlay, keys, layout, layoutOptions, openOverla
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList, SpacesSettingsMenu, renderMachineMenu, renderSubMenu } from "./spaces.js";
-import { relayScope } from "./relay.js";
+import { hiddenMachinesCount, hydrateHiddenMachines, relayScope, setShowHiddenMachines, showHiddenMachines } from "./relay.js";
 import { activePeers } from "./peer.js";
 import { TopologyOverlay, TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 import { AnytimeTabs } from "./tabs.js";
@@ -49,6 +49,7 @@ export default class SheetSide extends View {
     this.lastNarrow = null;
     this.swipeBack = { dx: 0, at: 0, fired: false, vertical: false };
     const persist = !checking();
+    if (persist) hydrateHiddenMachines();
     if (this.part === "spaces") {
       this.spaces = new SpaceList(cx, persist);
       this.scroll = ScrollHandle.new();
@@ -153,12 +154,45 @@ export default class SheetSide extends View {
       ? `当前视角：${scope} 及一级直连设备（点击切换视角）`
       : "当前视角：本机及一级直连设备（点击切换视角）";
 
+    const hiddenCount = hiddenMachinesCount();
+    const showingHidden = showHiddenMachines();
+    const hiddenTip = hiddenCount === 0
+      ? "暂无隐藏设备（悬停设备点击小眼睛可全局隐藏）"
+      : showingHidden
+        ? `正在显示 ${hiddenCount} 台已隐藏设备（点击重新隐藏）`
+        : `显示 ${hiddenCount} 台已隐藏设备`;
+    const hiddenBtn = h_flex()
+      .id("sheet-hidden-machines")
+      .relative()
+      .h(24)
+      .when(!narrow && hiddenCount > 0, el => el.px(6).gap(3.5))
+      .when(narrow || hiddenCount === 0, el => el.w(narrow ? 20 : 24))
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .when(showingHidden, el => el.bg(t.selected).text_color(t.accent))
+      .when(!showingHidden, el => el.text_color(hiddenCount > 0 ? t.muted : t.dim).when(hiddenCount === 0, d => d.opacity(0.65)))
+      .when(hiddenCount > 0 || showingHidden, el => el.cursor_pointer().hover(s => s.bg(t.hover).text_color(showingHidden ? t.accent : t.foreground)))
+      .tooltip(hiddenTip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(() => {
+        if (hiddenCount > 0 || showingHidden) setShowHiddenMachines(!showingHidden);
+      })
+      .child(svg(`mods/anytime/icons/${showingHidden ? "eye" : "eye-off"}.svg`).size(13.5).flex_none())
+      .when(!narrow && hiddenCount > 0, el => el.child(div().text_size(10.5)
+        .when(showingHidden, d => d.font_medium())
+        .text_color(showingHidden ? t.accent : t.muted)
+        .child(String(hiddenCount))))
+      .when(narrow && hiddenCount > 0, el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(showingHidden ? t.accent : t.muted)));
+
     const { app, mode } = updates();
     const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
       .relative().when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
     if (narrow) return h_flex().size_full().items_center().justify_center()
       .child(this.button(t, "sheet-machines", scope ? "server" : "monitor", scopeTip, openMachines).w(20))
       .when(width >= 60, el => el.child(topoBtn))
+      .when(width >= 82 || hiddenCount > 0, el => el.child(hiddenBtn))
       .child(settings.w(20));
 
     // A hairline like the one over Agents: a long list ends here instead of running into the footer.
@@ -169,6 +203,7 @@ export default class SheetSide extends View {
         .child(div().min_w(0).truncate().when(Boolean(scope), d => d.font_medium()).child(label)).child(icon("chevron-down", 13)))
       .child(h_flex().flex_none().gap(2).items_center()
         .child(topoBtn)
+        .child(hiddenBtn)
         .child(settings));
   }
 

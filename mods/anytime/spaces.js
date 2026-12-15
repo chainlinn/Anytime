@@ -27,9 +27,12 @@ import {
   directScopeRoots,
   disconnectRelayMachine,
   dismissedRelayIds,
+  hydrateHiddenMachines,
   isBridgedMachine,
   isInboundReverseMachine,
   isLiveInboundReverseMachine,
+  isMachineEffectivelyHidden,
+  isMachineHidden,
   probeParentDownstream,
   readAllLocalMachines,
   readLocalCoreId,
@@ -43,11 +46,13 @@ import {
   safeReconnectRelayMachine,
   sanitizeInboundMachine,
   saveRelayRoutes,
+  setMachineHidden,
   setParentDiscoveryState,
   setRelayAutoDiscover,
   setRelayIdDismissed,
   setRelayRoute,
   setRelayScope,
+  showHiddenMachines,
 } from "./relay.js";
 import { activePeers, peerState, refreshPeers } from "./peer.js";
 import { TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
@@ -566,6 +571,18 @@ export function renderMachineMenu(t, info, overlayId) {
       updateProfile(key, !isPinned ? { pinned: true } : { pinned: null });
       closeOverlay(overlayId);
     }))
+    .when(Boolean(m), (el) => {
+      const hidden = isMachineHidden(m);
+      return el.child(item(
+        "mm-toggle-hidden",
+        I(hidden ? "eye" : "eye-off"),
+        hidden ? "显示设备（取消隐藏）" : "隐藏设备（全局隐藏）",
+        () => {
+          setMachineHidden(m, !hidden);
+          closeOverlay(overlayId);
+        },
+      ));
+    })
     .when(Boolean(copyTarget), (el) => el.child(item("mm-copy-target", C("terminal"), "Copy SSH target", (_e, cx) => {
       cx.write_to_clipboard(copyTarget);
       closeOverlay(overlayId);
@@ -1081,10 +1098,11 @@ export class SpaceList {
     this.lastRelayRescanToken = Number(shared("relay.rescan") ?? 0);
     this.lastRelayCleanupToken = Number(shared("relay.cleanup") ?? 0);
     this.lastSeenScope = relayScope();
-    // Hydrate persisted relay routes & auto-discover flag from localStorage into shared state on boot
+    // Hydrate persisted relay routes, hidden devices & auto-discover flag from localStorage into shared state on boot
     const bootRoutes = relayRoutes();
     if (!shared("relay.routes") && Object.keys(bootRoutes).length > 0) saveRelayRoutes(bootRoutes, false);
     if (typeof shared("relay.autoDiscover") !== "boolean") setRelayAutoDiscover(relayAutoDiscover(), false);
+    if (persist) hydrateHiddenMachines();
 
     try {
       const saved = JSON.parse(localStorage.getItem("recent.completed.v1") ?? "[]");
@@ -2717,6 +2735,7 @@ export class SpaceList {
 
     for (const { agent: a } of navOrder) {
       const spObj = spaceById.get(a.space);
+      if (isMachineEffectivelyHidden(spObj?.machine)) continue;
       if (a.status === "blocked") {
         pushAttn({
           kind: "agent",
@@ -2801,6 +2820,7 @@ export class SpaceList {
       const tab = tabById.get(p.tab);
       const spObj = spaceByTab.get(p.tab);
       if (!tab || !spObj) continue;
+      if (isMachineEffectivelyHidden(spObj.machine)) continue;
 
       const ag = agentByPane.get(p.pane);
       const coreTerm = p.terminal ? termByAddr.get(p.terminal) : null;
@@ -2963,7 +2983,7 @@ export class SpaceList {
 
     // Rail mini agents: blocked / pinned / done / working (compact top rail strip)
     const railAgents = navOrder
-      .filter(({ agent: a, state }) => a.pinned || (state && state !== "idle"))
+      .filter(({ agent: a, state }) => !isMachineEffectivelyHidden(spaceById.get(a.space)?.machine) && (a.pinned || (state && state !== "idle")))
       .slice(0, 6);
 
     return {
@@ -4436,7 +4456,10 @@ export class SpaceList {
     // - null ("This computer"): local machine + direct 1st-hop HC machines
     // - "<machine>" (e.g. "company" / "pve" / "cloud-dev"): that machine + ALL of its 1st-hop HC neighbors
     //   (managed bridged children + already-direct peers like `This Mac`/`pve` + live reverse-mounted peers)
+    const showHidden = showHiddenMachines();
+    // Global override: hidden machines are unconditionally excluded everywhere unless reveal toggle is active.
     const inActiveScope = (m) => {
+      if (m && isMachineHidden(m) && !showHidden) return false;
       if (filtering) return true;
       if (activeScope === null) {
         if (m === null) return true;
@@ -4449,8 +4472,13 @@ export class SpaceList {
     };
 
     const primaryMachines = filtering
-      ? allMachines.filter((m) => rows.some((r) => (r.w.machine ?? null) === m))
+      ? allMachines.filter((m) => !(m && isMachineHidden(m) && !showHidden) && rows.some((r) => (r.w.machine ?? null) === m))
       : allMachines.filter(inActiveScope);
+    const primarySet = new Set(primaryMachines);
+    // When reveal toggle is active, also surface hidden machines outside the current scope (e.g. bridged VPSes)
+    const extraHiddenMachines = !filtering && showHidden
+      ? allMachines.filter((m) => m && isMachineHidden(m) && !primarySet.has(m))
+      : [];
 
     const dark = luminance(t?.chrome) < 0.2;
     const monoFont = settings()?.font_family ?? "JetBrains Mono";
@@ -4688,6 +4716,7 @@ export class SpaceList {
                   .child(subText))
                 .when(Boolean(m && connected && !stateText && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight, null)));
 
+      const isHiddenDev = Boolean(m && isMachineHidden(m));
       const head = h_flex()
         .id(`machine-${m ?? "local"}`)
         .h(collapsed ? 30 : 46)
@@ -4700,7 +4729,8 @@ export class SpaceList {
         .tooltip(tip)
         .when(collapsed, (el) => el.mt(3).w(RAIL_CELL).justify_center().rounded(8))
         .when(collapsed && hasActive && folded, (el) => el.bg(t.selected))
-        .when(!connected && !rebuilt && !login && !hasActive, (el) => el.opacity(0.68))
+        .when(isHiddenDev, (el) => el.opacity(0.62))
+        .when(!isHiddenDev && !connected && !rebuilt && !login && !hasActive, (el) => el.opacity(0.68))
         .when(isFoldedFocusCard, (el) => el
           .bg(dark ? t.raised : t.background)
           .border_color(dark ? fgBase + "18" : t.border)
@@ -4733,6 +4763,9 @@ export class SpaceList {
                 .text_color(hasActive || !folded ? t.foreground : (dark ? fgBase + "D4" : t.foreground))
                 .child(label))
               .child(div().size(5.5).rounded_full().flex_none().bg(pipColor))
+              .when(isHiddenDev, (e) => e.child(div()
+                .flex_none().px(4.5).h(14.5).rounded(3.5).bg(fgBase + "12")
+                .flex().items_center().text_size(9.5).text_color(t.dim).child("已隐藏")))
               .when(lingerWarn, (e) => e.child(div().id(`machine-logout-${m}`).flex_none().text_size(11).text_color(t.blocked)
                 .tooltip("Agents stop when you disconnect. Click for the fix.")
                 .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
@@ -4740,17 +4773,34 @@ export class SpaceList {
                 .child("⚠"))))
             // Line 2: Pure monospace lineage + endpoint + clickable Core RPC RTT (zero pills/bars)
             .child(line2))
-          .when(rebuilt, (e) => e.child(div().id(`machine-connect-${m}`).flex_none().px(8).h(22).rounded_full()
-            .flex().items_center().justify_center()
-            .bg(t.raised).border_1().border_color(t.border)
-            .text_size(11).font_medium().text_color(repair?.error ? t.blocked : t.foreground)
-            .hover((s) => s.bg(t.hover))
-            .tooltip(repair?.error || "This machine was rebuilt or replaced. Click to connect to the new one.")
-            .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-            .on_click((_ev, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
-            .child(repair?.busy ? "Connecting…" : "Connect")))
-          .when(!rebuilt, (e) => e.child(h_flex().flex_none().gap(6).items_center()
+          .when(rebuilt, (e) => e.child(h_flex().flex_none().gap(4).items_center()
+            .when(Boolean(m) && (isHovered || isHiddenDev), (c) => c.child(div().id(`machine-vis-${m}`).flex_none().size(20).rounded_full()
+              .flex().items_center().justify_center()
+              .text_color(isHiddenDev ? t.accent : t.dim)
+              .hover((s) => s.bg(t.hover).text_color(isHiddenDev ? t.accent : t.foreground))
+              .tooltip(isHiddenDev ? "显示设备（取消隐藏）" : "隐藏设备（全局隐藏）")
+              .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+              .on_click((_ev, cx) => { cx.stop_propagation(); setMachineHidden(m, !isHiddenDev); cx.notify(); })
+              .child(svg(I(isHiddenDev ? "eye-off" : "eye")).size(12.5))))
+            .child(div().id(`machine-connect-${m}`).flex_none().px(8).h(22).rounded_full()
+              .flex().items_center().justify_center()
+              .bg(t.raised).border_1().border_color(t.border)
+              .text_size(11).font_medium().text_color(repair?.error ? t.blocked : t.foreground)
+              .hover((s) => s.bg(t.hover))
+              .tooltip(repair?.error || "This machine was rebuilt or replaced. Click to connect to the new one.")
+              .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+              .on_click((_ev, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
+              .child(repair?.busy ? "Connecting…" : "Connect"))))
+          .when(!rebuilt, (e) => e.child(h_flex().flex_none().gap(4).items_center()
             .when(Boolean(urgencyStatus) && folded, (u) => u.child(div().mr(2).child(mark(t, urgencyStatus, true))))
+            .when(Boolean(m) && (isHovered || isHiddenDev), (c) => c.child(div().id(`machine-vis-${m}`).flex_none().size(20).rounded_full()
+              .flex().items_center().justify_center()
+              .text_color(isHiddenDev ? t.accent : t.dim)
+              .hover((s) => s.bg(t.hover).text_color(isHiddenDev ? t.accent : t.foreground))
+              .tooltip(isHiddenDev ? "显示设备（取消隐藏）" : "隐藏设备（全局隐藏）")
+              .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+              .on_click((_ev, cx) => { cx.stop_propagation(); setMachineHidden(m, !isHiddenDev); cx.notify(); })
+              .child(svg(I(isHiddenDev ? "eye-off" : "eye")).size(12.5))))
             .when(connected && isHovered, (c) => c.child(div().id(`machine-add-${m ?? "local"}`).flex_none().size(18).rounded_full()
               .flex().items_center().justify_center().text_color(t.muted)
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -4758,7 +4808,7 @@ export class SpaceList {
               .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
               .on_click((_ev, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); })
               .child(svg(C("plus")).size(11.5))))
-            .when(!isHovered && mine.length > 0, (c) => c.child(div().flex_none().text_size(11).text_color(t.dim).child(String(mine.length))))
+            .when(!isHovered && !isHiddenDev && mine.length > 0, (c) => c.child(div().flex_none().text_size(11).text_color(t.dim).child(String(mine.length))))
             .child(svg(C(`chevron-${folded ? "right" : "down"}`)).size(11).flex_none().text_color(t.dim)))));
 
       const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(26).flex_none().ml(collapsed ? 0 : 8).px(collapsed ? 0 : 6).gap(7).items_center().rounded(6)
@@ -4803,6 +4853,27 @@ export class SpaceList {
       prevBottomHighlighted = renderMachine(primaryMachines[idx], idx, prevBottomHighlighted);
     }
 
+    if (extraHiddenMachines.length > 0) {
+      if (!collapsed) {
+        out.push(h_flex()
+          .id("sheet-extra-hidden-header")
+          .mt(10)
+          .mb(2)
+          .px(8)
+          .h(22)
+          .gap(5.5)
+          .items_center()
+          .text_size(10.5)
+          .font_medium()
+          .text_color(t.dim)
+          .child(svg(I("eye-off")).size(11).flex_none().text_color(t.accent))
+          .child(`已隐藏设备 · ${extraHiddenMachines.length}`));
+      }
+      for (let idx = 0; idx < extraHiddenMachines.length; idx++) {
+        prevBottomHighlighted = renderMachine(extraHiddenMachines[idx], idx === 0 ? 0 : idx + 1, prevBottomHighlighted);
+      }
+    }
+
     // In a remote scope (e.g. `company` / `cloud-dev`), gracefully render pending auto-bridge rows
     // or read-only 2nd/3rd-hop unregistered 1st-hop neighbors (visible without recursive auto-bridging).
     // Hidden completely when Auto-Discover is turned off so cleaned bridged hosts don't linger as "准备连接…".
@@ -4813,11 +4884,13 @@ export class SpaceList {
       const pendingItems = (disc?.items ?? []).filter((it) => it
         && !it.localName
         && !registeredIds.has(it.id)
-        && it.eligibility !== "offline_remote");
+        && it.eligibility !== "offline_remote"
+        && !isMachineEffectivelyHidden(it.remoteName));
       const pendingIds = new Set(pendingItems.map((it) => it.id).filter(Boolean));
       const readOnlyUnreg = (scopeMap?.unregistered ?? []).filter((n) => n
         && n.remoteState === "connected"
-        && (!n.id || (!registeredIds.has(n.id) && !pendingIds.has(n.id))));
+        && (!n.id || (!registeredIds.has(n.id) && !pendingIds.has(n.id)))
+        && !isMachineEffectivelyHidden(n.remoteName));
       const displayPending = [
         ...pendingItems,
         ...readOnlyUnreg.map((n) => ({

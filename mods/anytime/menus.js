@@ -2,7 +2,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
 import { coreMachines, DEFAULT_COLOR, PALETTE, inkFor, markFill, place } from "./spaces.js";
-import { allScopeTargets, isInboundReverseMachine, readLocalCoreId, relayDiscoveryState, relayScope, resolveScopeNeighborMap, setRelayScope } from "./relay.js";
+import { allScopeTargets, isInboundReverseMachine, isMachineEffectivelyHidden, isMachineHidden, readLocalCoreId, relayDiscoveryState, relayScope, resolveScopeNeighborMap, setRelayScope } from "./relay.js";
 import { activePeers } from "./peer.js";
 
 export function formatShortcut(keys, mac) {
@@ -113,18 +113,21 @@ export class SidebarMenu {
     const slotList = machines().map((m) => ({ name: m.name, via: false }));
     const mergedList = coreList.length ? coreList : slotList;
     const allSpaces = spaces();
-    const { direct, bridged } = allScopeTargets(mergedList, allSpaces);
+    const { direct: rawDirect, bridged: rawBridged } = allScopeTargets(mergedList, allSpaces);
+    const direct = rawDirect.filter((name) => !isMachineEffectivelyHidden(name));
+    const bridged = rawBridged.filter(({ name }) => !isMachineEffectivelyHidden(name));
     const discovery = relayDiscoveryState();
     const livePeerLinks = activePeers();
 
     // Count truthful 1st-hop direct neighbors per device perspective
     const countNeighbors = (machineName) => {
       const map = resolveScopeNeighborMap(machineName, mergedList, this.localCoreId, discovery, livePeerLinks);
-      const unregOnline = map.unregistered.filter((n) => n?.remoteState === "connected").length;
-      return map.knownPeers.size + unregOnline;
+      const knownVisible = [...map.knownPeers.keys()].filter((k) => !isMachineEffectivelyHidden(k)).length;
+      const unregOnline = map.unregistered.filter((n) => n?.remoteState === "connected" && !isMachineEffectivelyHidden(n.remoteName)).length;
+      return knownVisible + unregOnline;
     };
 
-    const inboundReverseCount = mergedList.filter((m) => isInboundReverseMachine(m)).length;
+    const inboundReverseCount = mergedList.filter((m) => isInboundReverseMachine(m) && !isMachineEffectivelyHidden(m.name)).length;
     const localDirectCount = direct.length + inboundReverseCount;
 
     const items = [
@@ -140,11 +143,12 @@ export class SidebarMenu {
       },
       ...direct.map((name) => {
         const subCount = countNeighbors(name);
+        const hiddenTag = isMachineHidden(name) ? "已隐藏" : "";
         return {
           label: name,
           icon: "server",
           checked: currentScope === name,
-          hint: subCount > 0 ? `+${subCount}` : "",
+          hint: [hiddenTag, subCount > 0 ? `+${subCount}` : ""].filter(Boolean).join(" · "),
           action: () => {
             setRelayScope(name);
             close();
@@ -153,11 +157,12 @@ export class SidebarMenu {
       }),
       ...bridged.map(({ name }) => {
         const subCount = countNeighbors(name);
+        const hiddenTag = isMachineHidden(name) ? "已隐藏" : "";
         return {
           label: name,
           customIcon: "mods/anytime/icons/relay.svg",
           checked: currentScope === name,
-          hint: subCount > 0 ? `+${subCount}` : "",
+          hint: [hiddenTag, subCount > 0 ? `+${subCount}` : ""].filter(Boolean).join(" · "),
           action: () => {
             setRelayScope(name);
             close();
