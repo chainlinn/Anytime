@@ -483,6 +483,110 @@ function resolveScopeCardMeta({
   };
 }
 
+const KNOWN_SCREEN_LS_KEY = "anytime.screen.known.v1";
+
+function knownScreenMachines() {
+  const s = shared("screen.known");
+  if (s && typeof s === "object" && !Array.isArray(s)) return s;
+  try {
+    const raw = JSON.parse(localStorage.getItem(KNOWN_SCREEN_LS_KEY) ?? "{}");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  } catch {}
+  return {};
+}
+
+function markKnownScreenMachine(name) {
+  if (!name) return;
+  const next = { ...knownScreenMachines(), [name]: Date.now() };
+  setShared("screen.known", next);
+  try { localStorage.setItem(KNOWN_SCREEN_LS_KEY, JSON.stringify(next)); } catch {}
+}
+
+function activeScreenTunnels() {
+  const s = shared("screen.tunnels");
+  return s && typeof s === "object" && !Array.isArray(s) ? s : {};
+}
+
+function openingScreenMachines() {
+  const s = shared("screen.opening");
+  return s && typeof s === "object" && !Array.isArray(s) ? s : {};
+}
+
+function setScreenOpening(name, busy) {
+  if (!name) return;
+  const next = { ...openingScreenMachines() };
+  if (busy) next[name] = Date.now();
+  else delete next[name];
+  setShared("screen.opening", next);
+}
+
+async function refreshScreenTunnels() {
+  if (checking()) return {};
+  try {
+    const script = `${appHome()}/mods/${MOD}/screen-bridge.py`;
+    const res = await exec("python3", [script, "--status"], { timeout: 4500 });
+    const parsed = JSON.parse((res.stdout || "{}").trim() || "{}");
+    const map = {};
+    for (const t of parsed?.tunnels ?? []) {
+      if (t?.machine) map[t.machine] = t;
+    }
+    setShared("screen.tunnels", map);
+    return map;
+  } catch {
+    return activeScreenTunnels();
+  }
+}
+
+async function openRemoteScreen(machineName, rawTarget = null) {
+  if (!machineName || checking()) return;
+  if (openingScreenMachines()[machineName]) return;
+  setScreenOpening(machineName, true);
+  try {
+    const script = `${appHome()}/mods/${MOD}/screen-bridge.py`;
+    const args = [script, "--open", machineName];
+    if (rawTarget && typeof rawTarget === "string" && !rawTarget.includes("ANYTIME_PEER_ID=")) {
+      args.push("--target", rawTarget);
+    }
+    const res = await exec("python3", args, { timeout: 22000 });
+    let parsed = null;
+    try { parsed = JSON.parse((res.stdout || "").trim()); } catch {}
+    if (!parsed?.ok) {
+      const err = parsed?.error || (res.stderr || "").trim().split(/\r?\n/).pop() || "无法连接远程屏幕";
+      notify({ title: `无法打开 ${machineName} 远程屏幕`, body: err, level: "warning", timeout: 4500 });
+      return;
+    }
+    markKnownScreenMachine(machineName);
+    if (parsed.mode === "tunnel") {
+      const next = {
+        ...activeScreenTunnels(),
+        [machineName]: {
+          machine: machineName,
+          port: parsed.port,
+          pid: parsed.pid,
+          activeConns: 0,
+          startedAt: Date.now(),
+        },
+      };
+      setShared("screen.tunnels", next);
+    }
+  } catch (e) {
+    notify({ title: `无法打开 ${machineName} 远程屏幕`, body: String(e?.message ?? e ?? "连接失败"), level: "warning", timeout: 4500 });
+  } finally {
+    setScreenOpening(machineName, false);
+  }
+}
+
+async function stopRemoteScreen(machineName) {
+  if (!machineName || checking()) return;
+  try {
+    const script = `${appHome()}/mods/${MOD}/screen-bridge.py`;
+    await exec("python3", [script, "--stop", machineName], { timeout: 6000 });
+    const next = { ...activeScreenTunnels() };
+    delete next[machineName];
+    setShared("screen.tunnels", next);
+  } catch {}
+}
+
 export function renderMachineMenu(t, info, overlayId) {
   const m = info.name;
   const key = foldKey(m);
@@ -558,6 +662,18 @@ export function renderMachineMenu(t, info, overlayId) {
       closeOverlay(overlayId);
       run("space.new", { machine: m ?? "" });
     }))
+    .when(Boolean(m && !isInboundReverseMachine(info.machine)), (el) => {
+      const activeTunnel = activeScreenTunnels()[m] ?? null;
+      return el
+        .child(item("mm-screen-open", C("monitor"), activeTunnel ? "远程屏幕（重新聚焦）" : "远程屏幕（原生）", (_e, cx) => {
+          closeOverlay(overlayId);
+          cx.spawn(async () => { await openRemoteScreen(m, info.machine?.target ?? null); });
+        }))
+        .when(Boolean(activeTunnel), (sub) => sub.child(item("mm-screen-stop", I("x"), "断开远程屏幕隧道", (_e, cx) => {
+          closeOverlay(overlayId);
+          cx.spawn(async () => { await stopRemoteScreen(m); });
+        }, true)));
+    })
     .when(canOpenScope, (el) => el.child(item(
       "mm-scope",
       I("relay"),
@@ -1149,10 +1265,29 @@ export class SpaceList {
     cx.timer.every(250, (cx) => { if (window()?.visible) this.checkNew(cx); });
     cx.timer.every(3000, (cx) => { if (window()?.visible) this.refreshSummaries(cx); });
     cx.timer.after(500, (cx) => { if (window()?.visible) this.refreshSummaries(cx); });
-    cx.timer.after(1500, (cx) => { if (window()?.visible) this.syncPeerBadge(cx, true); });
+    cx.timer.after(1500, (cx) => {
+      if (!window()?.visible) return;
+      this.syncPeerBadge(cx, true);
+      this.syncScreenStatus(cx, true);
+    });
     cx.timer.every(5000, (cx) => {
       if (!window()?.visible) return;
       if (activePeers().length > 0 || peerState().daemonPid != null) this.syncPeerBadge(cx, false);
+      if (Object.keys(activeScreenTunnels()).length > 0) this.syncScreenStatus(cx, false);
+    });
+  }
+
+  syncScreenStatus(cx, force = false) {
+    if (this._screenSyncInFlight) return;
+    if (!force && Object.keys(activeScreenTunnels()).length === 0) return;
+    this._screenSyncInFlight = true;
+    cx.spawn(async (cx) => {
+      try {
+        await refreshScreenTunnels();
+      } catch {} finally {
+        this._screenSyncInFlight = false;
+        cx.notify();
+      }
     });
   }
 
@@ -4717,6 +4852,35 @@ export class SpaceList {
                 .when(Boolean(m && connected && !stateText && machine), (e) => e.child(latencyReadout(machine, lat, latInFlight, null)));
 
       const isHiddenDev = Boolean(m && isMachineHidden(m));
+      const activeScreen = m ? (activeScreenTunnels()[m] ?? null) : null;
+      const screenBusy = Boolean(m && openingScreenMachines()[m]);
+      const showQuickScreen = Boolean(
+        m
+        && !isInboundReverseMachine(machine)
+        && (activeScreen || screenBusy || (connected && isHovered && (machine?.keeps_running_after_logout === null || knownScreenMachines()[m]))),
+      );
+      const screenBtnEl = showQuickScreen
+        ? div().id(`machine-screen-${m}`).flex_none().size(20).rounded_full()
+            .flex().items_center().justify_center()
+            .text_color(screenBusy ? t.accent : (activeScreen ? t.done : t.dim))
+            .hover((s) => s.bg(t.hover).text_color(activeScreen ? t.done : t.foreground))
+            .tooltip(screenBusy
+              ? `正在连接 ${label} 远程屏幕…`
+              : activeScreen
+                ? `远程屏幕隧道活跃（127.0.0.1:${activeScreen.port}）· 点击重新打开，关窗后自动清理`
+                : `打开 ${label} 原生远程屏幕`)
+            .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+            .on_click((_ev, cx) => {
+              cx.stop_propagation();
+              cx.spawn(async (cx) => {
+                await openRemoteScreen(m, machine?.target ?? null);
+                cx.notify();
+              });
+            })
+            .child(screenBusy
+              ? svg(I("refresh")).size(11.5).spin(900)
+              : svg(C("monitor")).size(12.5))
+        : null;
       const head = h_flex()
         .id(`machine-${m ?? "local"}`)
         .h(collapsed ? 30 : 46)
@@ -4793,6 +4957,7 @@ export class SpaceList {
               .child(repair?.busy ? "Connecting…" : "Connect"))))
           .when(!rebuilt, (e) => e.child(h_flex().flex_none().gap(4).items_center()
             .when(Boolean(urgencyStatus) && folded, (u) => u.child(div().mr(2).child(mark(t, urgencyStatus, true))))
+            .when(Boolean(screenBtnEl), (c) => c.child(screenBtnEl))
             .when(Boolean(m) && (isHovered || isHiddenDev), (c) => c.child(div().id(`machine-vis-${m}`).flex_none().size(20).rounded_full()
               .flex().items_center().justify_center()
               .text_color(isHiddenDev ? t.accent : t.dim)
