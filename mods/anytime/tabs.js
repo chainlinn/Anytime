@@ -8,7 +8,7 @@ import { markFill } from "./spaces.js";
 import { setRelayScope } from "./relay.js";
 import { TOPOLOGY_WIDTH, TOPOLOGY_HEIGHT } from "./topology.js";
 import { InboxController, readInboxState } from "./inbox.js";
-import { readPlaneBadgeCount, readPlaneSnapshot, runPlaneSync } from "./plane.js";
+import { readPlaneSnapshot, runPlaneSync } from "./plane.js";
 
 const MOD = "anytime";
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -538,11 +538,15 @@ export class AnytimeTabs {
     const right = compact ? 4 : 12;
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
     const tabRoom = rowWidth - left - right - restore - backWidth - captionWidth - 28;
-    const panelWidths = 68 + 88 + (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
-    const iconWidths = (2 + enabled.filter((panel) => panel === "files" || panel === "changes").length) * 32;
-    const panelLabels = tabRoom >= 110 + panelWidths;
-    const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
-    const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
+    // Authoritative global attention count from always-mounted InboxController.
+    // Only Timeline carries a live status badge; Plane stays quiet and badge-free.
+    const inboxState = this.inbox ? this.inbox.reconcile() : readInboxState();
+    const pendingCount = inboxState.count ?? 0;
+    const blockedCount = inboxState.blocked ?? 0;
+    const panelCount = 2 + enabled.filter((panel) => panel === "files" || panel === "changes").length;
+    const iconWidths = panelCount * 30 + (pendingCount > 0 ? 22 : 0);
+    const panelIcons = tabRoom >= 110 + iconWidths;
+    const tabWidth = tabRoom - (panelIcons ? iconWidths : 0);
     const narrowTab = tabWidth < 145;
 
     const stop = (_e, cx) => cx.stop_propagation();
@@ -619,38 +623,33 @@ export class AnytimeTabs {
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     this.syncPanel(space, panel, body, enabled, cx);
 
-    // Authoritative global attention count from always-mounted InboxController + Plane active count
-    const inboxState = this.inbox ? this.inbox.reconcile() : readInboxState();
-    const pendingCount = inboxState.count ?? 0;
-    const blockedCount = inboxState.blocked ?? 0;
-    const planeCount = readPlaneBadgeCount();
-
-    const panelButton = (id, lbl, iconPath, badge = 0, urgent = false, badgeTone = "status") => {
+    const panelButton = (id, lbl, iconPath, badge = 0, urgent = false) => {
       const on = panel && !panel.hidden && body?.active === id;
-      const fgHex = typeof t.foreground === "string" && t.foreground.length >= 7 ? t.foreground.slice(0, 7) : "#ffffff";
-      const badgeBg = badgeTone === "neutral"
-        ? fgHex + "14"
-        : (urgent ? t.blocked + "26" : t.done + "24");
-      const badgeInk = badgeTone === "neutral"
-        ? (on ? t.foreground : t.muted)
-        : (urgent ? t.blocked : t.done);
-      const dotBg = badgeTone === "neutral"
-        ? t.accent
-        : (urgent ? t.blocked : t.done);
-      return h_flex().id(`panel-${id}`).relative().h(28).px(9).gap(6).flex_none().items_center().rounded(7).cursor_pointer()
-        .accessibility_label(lbl).when(!panelLabels, (el) => el.tooltip(lbl))
-        .text_size(12.5).when(on, (el) => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
-        .hover((s) => s.bg(t.hover)).on_mouse_down("left", stop)
+      const tip = badge > 0 ? `${lbl} · ${badge} 待处理` : lbl;
+      const hasBadge = badge > 0;
+      return h_flex()
+        .id(`panel-${id}`)
+        .relative()
+        .h(28)
+        .when(!hasBadge, (el) => el.w(28).justify_center())
+        .when(hasBadge, (el) => el.px(7).gap(4.5))
+        .flex_none()
+        .items_center()
+        .rounded(7)
+        .cursor_pointer()
+        .accessibility_label(lbl)
+        .tooltip(tip)
+        .when(on, (el) => el.bg(t.selected))
+        .text_color(on ? t.foreground : t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_mouse_down("left", stop)
         .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx))
-        .child(svg(iconPath).size(14))
-        .when(panelLabels, (el) => el.child(lbl))
-        .when(badge > 0 && panelLabels, (el) => el.child(div().px(4.5).h(15).rounded_full().flex().items_center().justify_center()
-          .bg(badgeBg)
+        .child(svg(iconPath).size(14.5))
+        .when(hasBadge, (el) => el.child(div().px(4.5).h(15).rounded_full().flex().items_center().justify_center()
+          .bg(urgent ? t.blocked + "26" : t.done + "24")
           .text_size(10).font_semibold()
-          .text_color(badgeInk)
-          .child(String(badge))))
-        .when(badge > 0 && !panelLabels, (el) => el.child(div().absolute().top(4).right(4).size(5.5).rounded_full()
-          .bg(dotBg)));
+          .text_color(urgent ? t.blocked : t.done)
+          .child(String(badge))));
     };
     const windowIcon = (name) => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
@@ -720,7 +719,7 @@ export class AnytimeTabs {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center().gap(2)
-        .when(panelIcons, (el) => el.child(panelButton("plane", "Plane", `mods/${MOD}/icons/plane.svg`, planeCount, false, "neutral")))
+        .when(panelIcons, (el) => el.child(panelButton("plane", "Plane", `mods/${MOD}/icons/plane.svg`)))
         .when(panelIcons, (el) => el.child(panelButton("timeline", "Timeline", `mods/${MOD}/icons/timeline.svg`, pendingCount, blockedCount > 0)))
         .when(panelIcons && enabled.includes("files"), (el) => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), (el) => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
